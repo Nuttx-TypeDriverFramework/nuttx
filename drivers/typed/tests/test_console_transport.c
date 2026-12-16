@@ -537,7 +537,7 @@ static int boot_mock_uart_console(const char *board_name,
 {
   static const os_driver_entry drvs[] =
   {
-    { "test,uart", &g_mock_uart_drv, NULL, 0u, NULL, 0u, 0u }
+    { .compatible = "test,uart", .driver = &g_mock_uart_drv, .family = OS_FAMILY_UART }
   };
   static const os_provider_entry provs[] =
   {
@@ -959,7 +959,7 @@ static int test_console_over_mock_non_uart_ops(void)
   static uint32_t s_fake_usb_serial_inst[1];
   static const os_driver_entry drvs[] =
   {
-    { "test,mock-cdc", &g_mock_noop_drv, NULL, 0u, NULL, 0u, 0u }
+    { .compatible = "test,mock-cdc", .driver = &g_mock_noop_drv, .family = OS_FAMILY_USB_SERIAL }
   };
   static const os_provider_entry provs[] =
   {
@@ -1387,8 +1387,8 @@ static int test_console_over_real_usb_serial_ops(void)
 {
   static const os_driver_entry drvs[] =
   {
-    { "test,usb-udc", &g_console_udc_drv, NULL, 0u, NULL, 0u, 0u },
-    { "typed,usb-cdc-acm", &g_console_usb_ser_drv, NULL, 0u, NULL, 0u, 0u }
+    { .compatible = "test,usb-udc",      .driver = &g_console_udc_drv,     .family = OS_FAMILY_USB_DEV },
+    { .compatible = "typed,usb-cdc-acm", .driver = &g_console_usb_ser_drv, .family = OS_FAMILY_USB_SERIAL }
   };
   static const os_family_entry fams[] =
   {
@@ -1646,7 +1646,7 @@ static int test_dtb_decode_console_capability_gate(void)
   static uint32_t s_spi_inst[1];
   static const os_driver_entry drvs[] =
   {
-    { "test,spi", &g_mock_noop_drv, NULL, 0u, NULL, 0u, 0u }
+    { .compatible = "test,spi", .driver = &g_mock_noop_drv, .family = OS_FAMILY_SPI }
   };
   static const os_family_entry fam_no_flag[] =
   {
@@ -1755,9 +1755,9 @@ static int test_external_device_alias_resolution(void)
 {
   static const os_driver_entry drvs[] =
   {
-    { "focaltech,ft5446u", &g_mock_noop_drv, NULL, 0u, NULL, 0u, 0u },
-    { "st,stm32h7-fmc-sdram", &g_mock_noop_drv, NULL, 0u, NULL, 0u, 0u },
-    { "focaltech,ft5446u-broken", &g_fail_drv, NULL, 0u, NULL, 0u, 0u }
+    { .compatible = "focaltech,ft5446u",        .driver = &g_mock_noop_drv, .family = OS_FAMILY_NONE },
+    { .compatible = "st,stm32h7-fmc-sdram",     .driver = &g_mock_noop_drv, .family = OS_FAMILY_NONE },
+    { .compatible = "focaltech,ft5446u-broken", .driver = &g_fail_drv,      .family = OS_FAMILY_NONE }
   };
   static const os_device_alias alias_touch0 =
   {
@@ -2663,7 +2663,7 @@ static int w6_boot_console(bool hold_clk, bool do_late_init)
   static uint32_t s_w6_inst[1];
   static const os_driver_entry drvs[] =
   {
-    { "test,w6-con", &g_mock_noop_drv, NULL, 0u, NULL, 0u, 0u }
+    { .compatible = "test,w6-con", .driver = &g_mock_noop_drv, .family = OS_FAMILY_USB_SERIAL }
   };
   static const os_provider_entry provs[] =
   {

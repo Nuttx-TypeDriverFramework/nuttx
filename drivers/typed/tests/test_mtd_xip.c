@@ -602,10 +602,18 @@ static const os_dtb_field_desc g_mtd_fam_fields[] =
 static const os_driver_entry g_drivers[] =
 {
   {
-    "mock,spi-mtd", &g_mock_spi_mtd_driver, g_mtd_hw_fields, 1u, NULL, 0u, 0u
+    .compatible = "mock,spi-mtd",
+    .driver = &g_mock_spi_mtd_driver,
+    .hw_fields = g_mtd_hw_fields,
+    .hw_field_count = 1u,
+    .family = OS_FAMILY_MTD
   },
   {
-    "mock,ospi-mtd", &g_mock_ospi_mtd_driver, g_mtd_hw_fields, 1u, NULL, 0u, 0u
+    .compatible = "mock,ospi-mtd",
+    .driver = &g_mock_ospi_mtd_driver,
+    .hw_fields = g_mtd_hw_fields,
+    .hw_field_count = 1u,
+    .family = OS_FAMILY_MTD
   }
 };
 
@@ -629,8 +637,8 @@ static const os_family_entry g_families[] =
 
 static os_alias_entry g_aliases[] =
 {
-  { "spi_flash", OS_FAMILY_MTD, false, NULL },
-  { "ospi_flash", OS_FAMILY_MTD, false, NULL }
+  { .alias = "spi_flash",  .family = OS_FAMILY_MTD, .optional = false, .target = NULL, .compatible = NULL },
+  { .alias = "ospi_flash", .family = OS_FAMILY_MTD, .optional = false, .target = NULL, .compatible = NULL }
 };
 
 static const os_mtd_alias g_alias_spi = { "spi_flash", false };

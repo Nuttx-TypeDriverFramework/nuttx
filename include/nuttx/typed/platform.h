@@ -1,6 +1,10 @@
 #ifndef __INCLUDE_NUTTX_TYPED_PLATFORM_H
 #define __INCLUDE_NUTTX_TYPED_PLATFORM_H
 
+#ifdef __NuttX__
+#  include <nuttx/config.h>
+#endif
+
 #include <nuttx/typed/dma.h>
 #include <nuttx/typed/driver.h>
 #include <nuttx/typed/provider.h>
@@ -18,7 +22,22 @@ extern "C" {
 #  define OS_DTB_FORMAT_VERSION    UINT32_C(2)
 #endif
 #define OS_DTB_FINGERPRINT_BYTES   32u
+#define OS_DTB_CLOCK_HASH_BYTES    32u
 #define OS_DTB_BYTES_MAX_LEN       16384u
+
+#ifdef CONFIG_OS_PLATFORM_OVERLAY_MAX_BYTES
+#  define OS_PLATFORM_OVERLAY_MAX_BYTES \
+     ((uint32_t)CONFIG_OS_PLATFORM_OVERLAY_MAX_BYTES)
+#else
+#  define OS_PLATFORM_OVERLAY_MAX_BYTES UINT32_C(16384)
+#endif
+
+#ifdef CONFIG_OS_PLATFORM_OVERLAY_MAX_DEVICES
+#  define OS_PLATFORM_OVERLAY_MAX_DEVICES \
+     ((uint32_t)CONFIG_OS_PLATFORM_OVERLAY_MAX_DEVICES)
+#else
+#  define OS_PLATFORM_OVERLAY_MAX_DEVICES UINT32_C(64)
+#endif
 
 typedef struct os_dtb_bytes
 {
@@ -30,7 +49,8 @@ typedef enum os_boot_flags
 {
   OS_BOOT_FLAG_NONE                 = 0u,
   OS_BOOT_FLAG_FALLBACK_DTB         = 1u << 0,
-  OS_BOOT_FLAG_FINGERPRINT_MISMATCH = 1u << 1
+  OS_BOOT_FLAG_FINGERPRINT_MISMATCH = 1u << 1,
+  OS_BOOT_FLAG_OVERLAY_APPLIED      = 1u << 2
 } os_boot_flags;
 
 typedef enum os_dtb_field_kind
@@ -125,6 +145,7 @@ typedef struct os_driver_entry
   uint8_t  *priv_pool;
   uint32_t  priv_pool_cap;
   uint32_t  priv_stride;
+  os_family_kind family;
 } os_driver_entry;
 
 typedef struct os_provider_entry
@@ -172,6 +193,7 @@ typedef struct os_alias_entry
   os_family_kind family;
   bool optional;
   const os_device_desc *target;
+  const char *compatible;
 } os_alias_entry;
 
 typedef struct os_platform_boot_desc
@@ -240,6 +262,8 @@ os_result os_platform_boot_late(const uint8_t *partition_blob,
                                 uint32_t partition_bytes,
                                 const os_platform_boot_desc *boot_desc);
 
+os_result os_platform_apply_dtb(const uint8_t *blob, uint32_t blob_bytes);
+
 const os_memory_window *os_platform_memory_windows(uint32_t *out_count);
 
 void os_platform_note_boot_flags(uint32_t flags);
@@ -250,6 +274,8 @@ const os_platform_boot_desc *os_platform_current_boot_desc(void);
 uint32_t os_platform_device_count(void);
 const os_device_desc *os_platform_device_at(uint32_t index);
 const os_device_desc *os_platform_find_by_name(const char *name);
+uint32_t os_platform_alias_count(void);
+bool os_platform_alias_at(uint32_t index, os_alias_entry *out_entry);
 const os_family_entry *os_platform_find_family(os_family_kind family);
 const os_device_desc *os_platform_chosen_console(void);
 const struct os_console_transport_ops *os_platform_chosen_console_ops(void);
@@ -257,6 +283,7 @@ const struct os_console_transport_ops *os_platform_chosen_console_ops(void);
  * os_platform_boot() / os_platform_boot_partition() / os_platform_boot_late()).
  */
 const char *os_platform_last_boot_error(void);
+size_t os_platform_last_overlay_error(char *buf, size_t cap);
 
 /* Acquire-load a device's published lifecycle state (paired with release store
  * in platform/boot.c). Safe locklessly from thread and ISR contexts.

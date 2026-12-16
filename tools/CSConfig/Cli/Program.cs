@@ -16,20 +16,43 @@ internal static class Program
 
         var hostOpt = new Option<string?>("--host")
         {
-            Description = "Host plugin id, directory, or assembly path (overrides automatic discovery).",
+            Description = "Host plugin id, directory, assembly path, or 'none' to bypass host plugins (overrides automatic discovery).",
             Recursive = true
         };
         rootCommand.Add(hostOpt);
 
-        IHostAdapter RequireHost(ParseResult parseResult) =>
-            HostPluginLoader.DiscoverRequired(parseResult.GetValue(hostOpt));
+        static bool IsNoHostSelector(string? selector) =>
+            string.Equals(selector?.Trim(), "none", StringComparison.OrdinalIgnoreCase);
+
+        string? ResolveHostSelector(ParseResult parseResult)
+        {
+            string? cliSelector = parseResult.GetValue(hostOpt);
+            if (!string.IsNullOrWhiteSpace(cliSelector))
+                return cliSelector.Trim();
+
+            string? envSelector = Environment.GetEnvironmentVariable(HostPluginLoader.PluginEnvironmentVariable);
+            return string.IsNullOrWhiteSpace(envSelector) ? null : envSelector.Trim();
+        }
+
+        IHostAdapter RequireHost(ParseResult parseResult)
+        {
+            string? selector = ResolveHostSelector(parseResult);
+            if (IsNoHostSelector(selector))
+                throw new ArgumentException($"Host selector 'none' ('--host none' or {HostPluginLoader.PluginEnvironmentVariable}=none) is only valid for host-agnostic commands such as 'compile-dtb', 'decode-dtb', and standalone 'export-standalone'.");
+            return HostPluginLoader.DiscoverRequired(selector);
+        }
 
         IHostAdapter? TryHost(ParseResult parseResult)
         {
-            string? selector = parseResult.GetValue(hostOpt);
-            return string.IsNullOrWhiteSpace(selector)
-                ? HostPluginLoader.TryDiscover()
-                : HostPluginLoader.DiscoverRequired(selector);
+            string? selector = ResolveHostSelector(parseResult);
+            if (selector is not null)
+            {
+                return IsNoHostSelector(selector)
+                    ? null
+                    : HostPluginLoader.DiscoverRequired(selector);
+            }
+
+            return HostPluginLoader.TryDiscover();
         }
 
         // 1. configure-selected
@@ -344,21 +367,22 @@ internal static class Program
 
                 ConvertedConfig model;
                 IHostAdapter? exporterHost = null;
+                string? effectiveHost = ResolveHostSelector(parseResult);
+                bool noHost = IsNoHostSelector(effectiveHost);
                 if (source == "authoring-example")
                 {
                     if (baseline != null)
                         throw new ArgumentException("The authoring-example source does not accept a --baseline file.");
-                    if (!string.IsNullOrWhiteSpace(parseResult.GetValue(hostOpt)))
+                    if (effectiveHost is not null && !noHost)
                         _ = RequireHost(parseResult);
                     model = AuthoringExampleLoader.Load();
                 }
                 else
                 {
-                    string? explicitHost = parseResult.GetValue(hostOpt);
                     if (source != "compiled" && !Directory.Exists(source))
                         throw new DirectoryNotFoundException($"Source directory not found: {source}");
 
-                    if (source != "compiled" && string.IsNullOrWhiteSpace(explicitHost) &&
+                    if (source != "compiled" && (effectiveHost is null || noHost) &&
                         File.Exists(Path.Combine(source, "CSConfig.cs")) && baseline == null)
                     {
                         string fullRoot = Path.GetFullPath(source);
@@ -370,7 +394,7 @@ internal static class Program
                     }
                     else
                     {
-                        exporterHost = TryHost(parseResult) ?? RequireHost(parseResult);
+                        exporterHost = RequireHost(parseResult);
                         model = exporterHost.Workspace.LoadCatalog(source == "compiled" ? null : source, baseline);
                     }
                 }
@@ -423,6 +447,76 @@ internal static class Program
                 }
                 session.SaveBaseline(config, target);
                 Console.WriteLine(Path.GetFullPath(target));
+            }));
+            rootCommand.Add(cmd);
+        }
+
+        // 10. compile-dtb
+        {
+            var sourceOpt = new Option<string>("--source", "-s")
+            {
+                Description = "C# BoardDefinition (early-boot) or OverlayDefinition (when --base-board is set) source file.",
+                Required = true
+            };
+            var baseBoardOpt = new Option<string?>("--base-board")
+            {
+                Description = "Published base <board>.board.dll SDK assembly; switches compilation to incremental runtime overlay mode."
+            };
+            var sdkOpt = new Option<string?>("--sdk")
+            {
+                Description = "Directory containing published *.soc.dll and *.device.dll SDK assemblies (defaults to --base-board directory)."
+            };
+            var refOpt = new Option<string[]>("--ref")
+            {
+                Description = "Additional reference assembly DLL path (may be repeated).",
+                AllowMultipleArgumentsPerToken = false
+            };
+            var outputOpt = new Option<string>("--output", "-o")
+            {
+                Description = "Destination standard FDT .dtb output path.",
+                Required = true
+            };
+            var emitBoardDllOpt = new Option<string?>("--emit-board-dll")
+            {
+                Description = "Optional destination path to emit a pure-IL <board>.board.dll SDK assembly (early-boot mode only)."
+            };
+
+            var cmd = new Command(
+                "compile-dtb",
+                "Compile a standalone early-boot board DTB or an incremental runtime overlay DTB against published Board-SDK DLLs.")
+            {
+                sourceOpt, baseBoardOpt, sdkOpt, refOpt, outputOpt, emitBoardDllOpt
+            };
+            cmd.SetAction(RunSafely(parseResult =>
+            {
+                string source = parseResult.GetValue(sourceOpt)!;
+                string? baseBoard = parseResult.GetValue(baseBoardOpt);
+                string? sdkDir = parseResult.GetValue(sdkOpt);
+                string[] refs = parseResult.GetValue(refOpt) ?? [];
+                string output = parseResult.GetValue(outputOpt)!;
+                string? emitBoardDll = parseResult.GetValue(emitBoardDllOpt);
+
+                if (!string.IsNullOrWhiteSpace(baseBoard) && !string.IsNullOrWhiteSpace(emitBoardDll))
+                {
+                    throw new ArgumentException(
+                        "Options '--base-board' and '--emit-board-dll' cannot be combined; overlay mode compiles an OverlayDefinition, not a base BoardDefinition.");
+                }
+
+                IHostAdapter? host = TryHost(parseResult);
+                IDtbCompilePolicy? policy = host?.FirmwareGenerator.CreateDtbCompilePolicy();
+                var result = StandaloneDtbCompiler.Compile(new DtbCompileRequest(
+                    SourcePath: source,
+                    OutputDtbPath: output,
+                    BaseBoardDllPath: baseBoard,
+                    SdkDirectory: sdkDir,
+                    ExtraReferenceDlls: refs,
+                    EmitBoardDllPath: emitBoardDll,
+                    Policy: policy));
+
+                string modeLabel = result.IsOverlay ? "overlay" : "board";
+                Console.WriteLine($"Compiled {modeLabel} DTB ({result.DtbBytes.Length} bytes) -> {result.OutputDtbPath}");
+                if (result.EmittedBoardDllPath is not null)
+                    Console.WriteLine($"Emitted board SDK DLL -> {result.EmittedBoardDllPath}");
             }));
             rootCommand.Add(cmd);
         }

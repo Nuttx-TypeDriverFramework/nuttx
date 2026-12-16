@@ -2708,7 +2708,7 @@ static int test_usb_families_reset_and_msc_cancel(void)
     static const uint8_t k_zero_fp[OS_DTB_FINGERPRINT_BYTES] = { 0u };
     static const os_driver_entry drvs[] =
     {
-      { "rt,msc-blk", &g_rt_msc_blk_drv, NULL, 0u, NULL, 0u, 0u }
+      { .compatible = "rt,msc-blk", .driver = &g_rt_msc_blk_drv, .family = OS_FAMILY_BLOCK }
     };
     static const os_family_entry fams[] =
     {
@@ -9967,7 +9967,14 @@ static os_result r6_clk_disable(const os_clock_provider *self,
 
 static const os_clock_provider g_r6_mock_clk_provider =
 {
-  .base = { "r6_clk", OS_RESOURCE_CLOCK, 0u, 1u },
+  .base = {
+    .symbol = "r6_clk",
+    .kind = OS_RESOURCE_CLOCK,
+    .config_size = 0u,
+    .config_align = 1u,
+    .validate_config = NULL,
+    .conflicts = NULL
+  },
   .enable = r6_clk_enable,
   .disable = r6_clk_disable,
   .get_rate_hz = NULL
@@ -10016,7 +10023,14 @@ static os_result r6_irq_disable(const os_irq_provider *self,
 
 static const os_irq_provider g_r6_mock_irq_provider =
 {
-  .base = { "r6_irq", OS_RESOURCE_IRQ, 0u, 1u },
+  .base = {
+    .symbol = "r6_irq",
+    .kind = OS_RESOURCE_IRQ,
+    .config_size = 0u,
+    .config_align = 1u,
+    .validate_config = NULL,
+    .conflicts = NULL
+  },
   .enable = r6_irq_enable,
   .disable = r6_irq_disable,
   .attach = NULL

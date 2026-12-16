@@ -323,6 +323,9 @@ static bool decode_platform_dtb(const uint8_t *buf, size_t len,
   const fdt_prop_item *crc_prop;
   const fdt_prop_item *ver_prop;
   const fdt_prop_item *fp_prop;
+  const fdt_prop_item *ov_prop;
+  const fdt_prop_item *der_prop;
+  const fdt_prop_item *ch_prop;
   uint32_t expected_crc;
   uint32_t actual_crc;
 
@@ -655,6 +658,9 @@ static bool decode_platform_dtb(const uint8_t *buf, size_t len,
   crc_prop = find_prop(out->root, "crc32");
   ver_prop = find_prop(out->root, "format-version");
   fp_prop = find_prop(out->root, "firmware-fingerprint");
+  ov_prop = find_prop(out->root, "is-overlay");
+  der_prop = find_prop(out->root, "is-derived");
+  ch_prop = find_prop(out->root, "clock-hash");
   if (crc_prop == NULL || crc_prop->len != 4u)
     {
       snprintf(err, err_cap, "missing or invalid root crc32");
@@ -682,9 +688,35 @@ static bool decode_platform_dtb(const uint8_t *buf, size_t len,
       return false;
     }
 
-  if (fp_prop == NULL || fp_prop->len != OS_DTB_FINGERPRINT_BYTES)
+  if (ch_prop != NULL && ch_prop->len != OS_DTB_CLOCK_HASH_BYTES)
     {
-      snprintf(err, err_cap, "missing or invalid firmware-fingerprint");
+      snprintf(err, err_cap, "invalid clock-hash length");
+      free_node(out->root);
+      out->root = NULL;
+      return false;
+    }
+
+  if (ov_prop != NULL)
+    {
+      if (ov_prop->len != 4u || read_be32(ov_prop->data) != 1u)
+        {
+          snprintf(err, err_cap, "invalid is-overlay value");
+          free_node(out->root);
+          out->root = NULL;
+          return false;
+        }
+      if (fp_prop != NULL || der_prop != NULL)
+        {
+          snprintf(err, err_cap,
+                   "overlay DTB forbids firmware-fingerprint and is-derived");
+          free_node(out->root);
+          out->root = NULL;
+          return false;
+        }
+    }
+  else if (fp_prop != NULL && fp_prop->len != OS_DTB_FINGERPRINT_BYTES)
+    {
+      snprintf(err, err_cap, "invalid firmware-fingerprint length");
       free_node(out->root);
       out->root = NULL;
       return false;
@@ -737,6 +769,7 @@ static bool is_known_non_string_prop(const char *name)
   static const char *const k_non_str[] =
   {
     "crc32", "format-version", "firmware-fingerprint",
+    "is-overlay", "clock-hash",
     "phandle", "parent", "console-phandle", "count",
     "init-level", "is-derived", "provider", "kind",
     "bytes", "align", "access", "cache-policy",
@@ -1187,6 +1220,70 @@ static int run_selftest(void)
   fb_word(&fb, FDT_END);
   bad_len = finalize_selftest_fdt(&fb, mutated, sizeof(mutated), NULL);
   expect_reject_with(mutated, bad_len, "empty property name", "invalid FDT_PROP string");
+
+  /* Valid overlay DTB (is-overlay = 1, clock-hash 32 B, no firmware-fingerprint) */
+  {
+    uint8_t ch[OS_DTB_CLOCK_HASH_BYTES];
+    uint32_t i;
+    for (i = 0u; i < OS_DTB_CLOCK_HASH_BYTES; i++) ch[i] = (uint8_t)(0x30u + i);
+
+    memset(&fb, 0, sizeof(fb));
+    fb_begin(&fb, "");
+    fb_prop_u32(&fb, "format-version", OS_DTB_FORMAT_VERSION);
+    fb.crc_sblk_off = (uint32_t)(fb.slen + 12u);
+    fb.has_crc_slot = true;
+    fb_prop_u32(&fb, "crc32", 0u);
+    fb_prop_u32(&fb, "is-overlay", 1u);
+    fb_prop_bytes(&fb, "clock-hash", ch, sizeof(ch));
+    fb_prop_str(&fb, "board", "selftest-board");
+    fb_end(&fb);
+    fb_word(&fb, FDT_END);
+    bad_len = finalize_selftest_fdt(&fb, mutated, sizeof(mutated), NULL);
+    if (bad_len == 0u || !decode_platform_dtb(mutated, bad_len, &d, err, sizeof(err)))
+      {
+        fprintf(stderr, "FAIL: valid overlay DTB rejected: %s\n", err);
+        return 1;
+      }
+    free_node(d.root);
+
+    /* Overlay DTB with firmware-fingerprint must be rejected */
+    memset(&fb, 0, sizeof(fb));
+    fb_begin(&fb, "");
+    fb_add_root_integrity(&fb);
+    fb_prop_u32(&fb, "is-overlay", 1u);
+    fb_end(&fb);
+    fb_word(&fb, FDT_END);
+    bad_len = finalize_selftest_fdt(&fb, mutated, sizeof(mutated), NULL);
+    expect_reject_with(mutated, bad_len, "overlay with fingerprint", "forbids");
+
+    /* Overlay DTB with is-derived must be rejected */
+    memset(&fb, 0, sizeof(fb));
+    fb_begin(&fb, "");
+    fb_prop_u32(&fb, "format-version", OS_DTB_FORMAT_VERSION);
+    fb.crc_sblk_off = (uint32_t)(fb.slen + 12u);
+    fb.has_crc_slot = true;
+    fb_prop_u32(&fb, "crc32", 0u);
+    fb_prop_u32(&fb, "is-overlay", 1u);
+    fb_prop_u32(&fb, "is-derived", 1u);
+    fb_end(&fb);
+    fb_word(&fb, FDT_END);
+    bad_len = finalize_selftest_fdt(&fb, mutated, sizeof(mutated), NULL);
+    expect_reject_with(mutated, bad_len, "overlay with is-derived", "forbids");
+
+    /* Invalid clock-hash length must be rejected */
+    memset(&fb, 0, sizeof(fb));
+    fb_begin(&fb, "");
+    fb_prop_u32(&fb, "format-version", OS_DTB_FORMAT_VERSION);
+    fb.crc_sblk_off = (uint32_t)(fb.slen + 12u);
+    fb.has_crc_slot = true;
+    fb_prop_u32(&fb, "crc32", 0u);
+    fb_prop_u32(&fb, "is-overlay", 1u);
+    fb_prop_bytes(&fb, "clock-hash", ch, 16u);
+    fb_end(&fb);
+    fb_word(&fb, FDT_END);
+    bad_len = finalize_selftest_fdt(&fb, mutated, sizeof(mutated), NULL);
+    expect_reject_with(mutated, bad_len, "short clock-hash", "clock-hash");
+  }
 
   printf("typed_dtb_roundtrip: PASS\n");
   return 0;

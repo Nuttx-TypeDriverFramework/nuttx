@@ -1329,8 +1329,21 @@ static os_result s4_smp_sync(const s4_irq_cfg *c)
   return OS_RESULT_OK;
 }
 
+static bool s4_smp_val(const s4_irq_cfg *c)
+{
+  return c != NULL && c->line < 2u;
+}
+
+static bool s4_smp_conf(const s4_irq_cfg *a, const s4_irq_cfg *b)
+{
+  return a->line == b->line;
+}
+
 OS_IRQ_PROVIDER_SMP(g_s4_smp_irq_prov, s4_irq_cfg,
                     s4_smp_en, s4_smp_dis, s4_smp_att, s4_smp_sync);
+OS_IRQ_PROVIDER_SMP_EX(g_s4_smp_irq_prov_ex, s4_irq_cfg,
+                       s4_smp_en, s4_smp_dis, s4_smp_att, s4_smp_sync,
+                       s4_smp_val, s4_smp_conf);
 
 typedef struct s4_flood_listener
 {
@@ -1601,6 +1614,18 @@ static int test_s4_irq_smp_slot_and_platform_irq(void)
     up_dev.name = "up_irq_dev";
     up_dev.resources = up_res;
     up_dev.resource_count = 1u;
+
+    TEST_CHECK(g_s4_smp_irq_prov_ex.synchronize != NULL &&
+               g_s4_smp_irq_prov_ex.base.validate_config != NULL &&
+               g_s4_smp_irq_prov_ex.base.conflicts != NULL);
+    TEST_CHECK(g_s4_smp_irq_prov_ex.base.validate_config(
+                 &g_s4_smp_irq_prov_ex.base, (const uint8_t *)&c0));
+    TEST_CHECK(g_s4_smp_irq_prov_ex.base.conflicts(
+                 &g_s4_smp_irq_prov_ex.base,
+                 (const uint8_t *)&c0, (const uint8_t *)&c0));
+    TEST_CHECK(!g_s4_smp_irq_prov_ex.base.conflicts(
+                 &g_s4_smp_irq_prov_ex.base,
+                 (const uint8_t *)&c0, (const uint8_t *)&c1));
 
     TEST_CHECK(os_device_irq_attach(&up_dev, 0u, &dummy_l).code == OS_UNSUPPORTED);
     TEST_CHECK(os_device_irq_enable(&up_dev).code == OS_UNSUPPORTED);
@@ -4344,7 +4369,7 @@ static int test_s10_console_smp_lowputc_handoff_poll(void)
   static const uint8_t k_zero_fp[OS_DTB_FINGERPRINT_BYTES] = { 0u };
   static const os_driver_entry k_drvs[] =
   {
-    { "test,s10-uart", &g_s10_uart_drv, NULL, 0u, NULL, 0u, 0u }
+    { .compatible = "test,s10-uart", .driver = &g_s10_uart_drv, .family = OS_FAMILY_UART }
   };
   static const os_family_entry k_fams[] =
   {

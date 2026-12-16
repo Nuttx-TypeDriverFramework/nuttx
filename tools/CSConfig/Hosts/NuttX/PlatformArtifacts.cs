@@ -1,5 +1,6 @@
 using System.Text;
 using CSConfig.Codegen;
+using CSConfig.Hardware;
 
 namespace CSConfig.NuttX;
 
@@ -54,14 +55,15 @@ public static class PlatformArtifacts
         var ctx = FirmwareEmitContext.Create(profile);
         byte[] fingerprint = FirmwareFingerprintEmitter.ComputeBytes(ctx);
         string fingerprintHex = Convert.ToHexStringLower(fingerprint);
-        byte[] mainDtb = NuttXDtbEmitter.EmitDtb(profile.MainPlatform, fingerprint);
+        byte[] mainClockHash = ClockHash.Compute(profile.MainPlatform);
+        byte[] mainDtb = NuttXDtbEmitter.EmitDtb(profile.MainPlatform, fingerprint, mainClockHash);
         string mainHex = NuttXDtbEmitter.EmitHex(profile.MainPlatform, mainDtb);
 
         var derivedList = new List<DerivedDtbArtifact>(profile.DerivedBoards.Count);
         foreach (var derived in profile.DerivedBoards)
         {
             string stem = HardwareProfile.SanitizeFileName(derived.Platform.BoardName);
-            byte[] derivedDtb = NuttXDtbEmitter.EmitDtb(derived.Platform, fingerprint);
+            byte[] derivedDtb = NuttXDtbEmitter.EmitDtb(derived.Platform, fingerprint, mainClockHash);
             string derivedHex = NuttXDtbEmitter.EmitHex(derived.Platform, derivedDtb);
             derivedList.Add(new DerivedDtbArtifact(stem, derivedDtb, derivedHex));
         }
@@ -138,6 +140,8 @@ public static class PlatformArtifacts
                 File.WriteAllBytes(Path.Combine(staging, derived.FileStem + ".dtb"), derived.DtbBytes);
                 File.WriteAllText(Path.Combine(staging, derived.FileStem + "-dtb.hex"), derived.IntelHex, Utf8NoBom);
             }
+
+            WriteSdkAssemblies(staging, bundle.Profile.SdkAssemblies);
         }, retireOnFailure: true);
     }
 
@@ -161,7 +165,24 @@ public static class PlatformArtifacts
                 File.WriteAllBytes(Path.Combine(staging, derived.FileStem + ".dtb"), derived.DtbBytes);
                 File.WriteAllText(Path.Combine(staging, derived.FileStem + "-dtb.hex"), derived.IntelHex, Utf8NoBom);
             }
+
+            WriteSdkAssemblies(staging, bundle.Profile.SdkAssemblies);
         }, retireOnFailure: true);
+    }
+
+    private static void WriteSdkAssemblies(string stagingDirectory, IReadOnlyList<SdkAssemblyArtifact> sdkAssemblies)
+    {
+        if (sdkAssemblies.Count == 0)
+            return;
+
+        string sdkDir = Path.Combine(stagingDirectory, "board-sdk");
+        Directory.CreateDirectory(sdkDir);
+        foreach (var artifact in sdkAssemblies)
+        {
+            if (string.IsNullOrWhiteSpace(artifact.FileName) || string.IsNullOrWhiteSpace(artifact.SourcePath))
+                continue;
+            File.Copy(artifact.SourcePath, Path.Combine(sdkDir, artifact.FileName), overwrite: true);
+        }
     }
 
     public static void Invalidate(string outputDirectory)

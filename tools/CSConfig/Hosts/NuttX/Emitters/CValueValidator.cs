@@ -1,12 +1,9 @@
-using System.Text;
 using CSConfig.Hardware;
 
 namespace CSConfig.NuttX;
 
 internal static class CValueValidator
 {
-    private static readonly UTF8Encoding StrictUtf8 = new(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true);
-
     public static void ValidateCValue(
         CValue? value,
         SourceRef source,
@@ -15,137 +12,185 @@ internal static class CValueValidator
         IReadOnlyDictionary<string, IProviderNode>? validProviders,
         IReadOnlySet<StorageRequest>? validStorage,
         Dictionary<string, (ulong Value, CIntKind Kind)>? numericIdents,
-        ValidationContext ctx)
+        ValidationContext ctx,
+        bool validateNeutralCValues = true)
     {
         ArgumentNullException.ThrowIfNull(source);
         ArgumentNullException.ThrowIfNull(ctx);
 
-        if (value is null)
+        if (!validateNeutralCValues)
         {
-            ctx.Error(source, "OSCFG_CONFIG_MISSING", $"{subjectLabel} must not be null.");
+            if (numericIdents is not null)
+                CValueValidation.TrackNumericIdents(value, source, subjectLabel, numericIdents, ctx);
             return;
         }
 
-        switch (value)
+        CValueValidation.ValidateCValue(
+            value,
+            source,
+            subjectLabel,
+            ctx,
+            validDevices: validDevices,
+            validProviders: validProviders,
+            validStorage: validStorage,
+            numericIdents: numericIdents);
+    }
+
+    public static void ValidateFirmwareSchemaCValues(
+        IPlatform platform,
+        string sourceFile,
+        Dictionary<string, (ulong Value, CIntKind Kind)> numericIdents,
+        ValidationContext ctx)
+    {
+        ArgumentNullException.ThrowIfNull(platform);
+        ArgumentNullException.ThrowIfNull(numericIdents);
+        ArgumentNullException.ThrowIfNull(ctx);
+
+        var schemaSrc = new SourceRef(sourceFile, nameof(BoardDefinition.Firmware));
+        foreach (var fam in platform.IncludedFamilies)
         {
-            case CInt i:
-                if (!CValueValidation.TryValidateIntRange(i.Value, i.Kind, out string? intErr))
-                    ctx.Error(source, "OSCFG_CONFIG_MISSING", $"{subjectLabel}: {intErr}");
-                break;
+            if (fam.ConfigSchema is { } famProto)
+            {
+                ValidateCValue(
+                    famProto,
+                    schemaSrc,
+                    $"Family({fam.Name}).ConfigSchema",
+                    validDevices: null,
+                    validProviders: null,
+                    validStorage: null,
+                    numericIdents,
+                    ctx);
+            }
+        }
+        foreach (var drv in platform.IncludedDrivers)
+        {
+            if (drv.ConfigSchema is { } drvProto)
+            {
+                ValidateCValue(
+                    drvProto,
+                    schemaSrc,
+                    $"Driver({drv.Symbol}).ConfigSchema",
+                    validDevices: null,
+                    validProviders: null,
+                    validStorage: null,
+                    numericIdents,
+                    ctx);
+            }
+        }
+        foreach (var prov in platform.Providers)
+        {
+            if (prov.ConfigSchema is { } provProto)
+            {
+                ValidateCValue(
+                    provProto,
+                    schemaSrc,
+                    $"Provider({prov.Symbol}).ConfigSchema",
+                    validDevices: null,
+                    validProviders: null,
+                    validStorage: null,
+                    numericIdents,
+                    ctx);
+            }
+        }
+    }
 
-            case CBool:
-            case CNull:
-                break;
+    public static void ValidateBoardCValues(
+        IPlatform platform,
+        string? sourceRootDirectory,
+        Dictionary<string, (ulong Value, CIntKind Kind)>? numericIdents,
+        ValidationContext ctx,
+        bool suppressGetterExceptions = false)
+    {
+        ArgumentNullException.ThrowIfNull(platform);
+        ArgumentNullException.ThrowIfNull(ctx);
 
-            case CStr s:
-                if (s.Value is null || s.Value.Contains('\0'))
+        var validDevices = new HashSet<IDeviceNode>(platform.Devices, ReferenceEqualityComparer.Instance);
+        var validProviders = new Dictionary<string, IProviderNode>(StringComparer.Ordinal);
+        foreach (var p in platform.Providers)
+            validProviders.TryAdd(p.Symbol, p);
+
+        string platformSourceFile = platform.Source?.File ?? platform.BoardName;
+        bool validateNeutralCValues = platform is not (NuttXPlatform or BoardPlatform);
+        SourceRef clkSrc = (platform.Clock.Source ?? new SourceRef(platformSourceFile, nameof(BoardDefinition.Clock)))
+            .Normalize(sourceRootDirectory);
+        try
+        {
+            if (platform.Clock.Config is { } clkCfg)
+            {
+                ValidateCValue(
+                    clkCfg,
+                    clkSrc,
+                    "Clock.Config",
+                    validDevices,
+                    validProviders,
+                    validStorage: null,
+                    numericIdents,
+                    ctx,
+                    validateNeutralCValues: validateNeutralCValues);
+            }
+        }
+        catch (Exception ex) when (ex is InvalidDataException or KeyNotFoundException or ArgumentException)
+        {
+            if (!suppressGetterExceptions)
+                HardwareDiagnostics.NormalizeDiagnosticException(ex, clkSrc, sourceRootDirectory, ctx, "OSCFG_CONFIG_MISSING");
+        }
+
+        foreach (var dev in platform.Devices)
+        {
+            SourceRef devSrc = (dev.Source ?? new SourceRef(platformSourceFile, nameof(BoardDefinition.Devices)))
+                .Normalize(sourceRootDirectory);
+            HashSet<StorageRequest>? validStorage = validateNeutralCValues
+                ? new HashSet<StorageRequest>(dev.Storage ?? [], ReferenceEqualityComparer.Instance)
+                : null;
+            try
+            {
+                ValidateCValue(
+                    dev.HwConfig,
+                    devSrc,
+                    $"{dev.Name}.HwConfig",
+                    validDevices,
+                    validProviders,
+                    validStorage,
+                    numericIdents,
+                    ctx,
+                    validateNeutralCValues: validateNeutralCValues);
+                ValidateCValue(
+                    dev.FamilyConfig,
+                    devSrc,
+                    $"{dev.Name}.FamilyConfig",
+                    validDevices,
+                    validProviders,
+                    validStorage,
+                    numericIdents,
+                    ctx,
+                    validateNeutralCValues: validateNeutralCValues);
+                if (dev.Resources is not null)
                 {
-                    ctx.Error(source, "OSCFG_CONFIG_MISSING", $"{subjectLabel} contains null or embedded NUL string.");
-                }
-                else
-                {
-                    try { _ = StrictUtf8.GetBytes(s.Value); }
-                    catch (EncoderFallbackException)
+                    int resIdx = 0;
+                    foreach (var res in dev.Resources)
                     {
-                        ctx.Error(source, "OSCFG_CONFIG_MISSING", $"{subjectLabel} contains invalid Unicode surrogate sequence.");
-                    }
-                }
-                break;
-
-            case CBytes bytes:
-                if (!bytes.TryValidateBounds(out string? bytesErr))
-                    ctx.Error(source, "OSCFG_VALUE_RANGE", $"{subjectLabel}: {bytesErr}");
-                break;
-
-            case CIdent id:
-                if (!CValueValidation.IsValidIdentifier(id.Name))
-                {
-                    ctx.Error(source, "OSCFG_CONFIG_MISSING", $"{subjectLabel} has invalid C identifier '{id.Name}'.");
-                }
-                else if (id.NumericValue is ulong num)
-                {
-                    if (!CValueValidation.TryValidateIntRange(num, id.NumericKind, out string? identErr))
-                        ctx.Error(source, "OSCFG_CONFIG_MISSING", $"{subjectLabel}: {identErr}");
-                    if (numericIdents is not null)
-                    {
-                        if (numericIdents.TryGetValue(id.Name, out var existing))
+                        if (res is not null)
                         {
-                            if (existing.Value != num || existing.Kind != id.NumericKind)
-                            {
-                                ctx.Error(source, "OSCFG_CONFIG_MISSING",
-                                    $"{subjectLabel}: conflicting numeric values for CIdent '{id.Name}' ({existing.Value}:{existing.Kind} vs {num}:{id.NumericKind}).");
-                            }
+                            ValidateCValue(
+                                res.Config,
+                                devSrc,
+                                $"{dev.Name}.Resources[{resIdx}]",
+                                validDevices,
+                                validProviders,
+                                validStorage,
+                                numericIdents,
+                                ctx,
+                                validateNeutralCValues: validateNeutralCValues);
                         }
-                        else
-                        {
-                            numericIdents[id.Name] = (num, id.NumericKind);
-                        }
+                        resIdx++;
                     }
                 }
-                break;
-
-            case CRefNode rn:
-                if (validDevices is not null && !validDevices.Contains(rn.Node))
-                {
-                    ctx.Error(source, "OSCFG_TOPOLOGY",
-                        $"{subjectLabel}: CRefNode references unknown device '{rn.Node.Name}'.");
-                }
-                break;
-
-            case CRefProvider rp:
-                if (validProviders is not null &&
-                    (!validProviders.TryGetValue(rp.Provider.Symbol, out var reg) || !ReferenceEquals(reg, rp.Provider)))
-                {
-                    ctx.Error(source, "OSCFG_TOPOLOGY",
-                        $"{subjectLabel}: CRefProvider references unknown provider '{rp.Provider.Symbol}'.");
-                }
-                break;
-
-            case CRefStorage rs:
-                if (validStorage is not null && !validStorage.Contains(rs.Storage))
-                {
-                    ctx.Error(source, "OSCFG_TOPOLOGY",
-                        $"{subjectLabel}: CRefStorage references undeclared storage '{rs.Storage.Name}'.");
-                }
-                break;
-
-            case CStruct st:
-                if (string.IsNullOrWhiteSpace(st.Type.Name) || st.Type.Name.IndexOfAny([';', '{', '}', '\r', '\n']) >= 0)
-                {
-                    ctx.Error(source, "OSCFG_CONFIG_MISSING",
-                        $"{subjectLabel} has invalid C struct type name '{st.Type.Name}'.");
-                }
-                var seenFields = new HashSet<string>(StringComparer.Ordinal);
-                foreach (var field in st.Fields)
-                {
-                    if (!CValueValidation.IsValidIdentifier(field.Name))
-                    {
-                        ctx.Error(source, "OSCFG_CONFIG_MISSING",
-                            $"{subjectLabel}: invalid C field identifier '{field.Name}' in struct '{st.Type.Name}'.");
-                    }
-                    else if (!seenFields.Add(field.Name))
-                    {
-                        ctx.Error(source, "OSCFG_CONFIG_MISSING",
-                            $"{subjectLabel}: duplicate C field '{field.Name}' in struct '{st.Type.Name}'.");
-                    }
-                    ValidateCValue(field.Value, source, $"{subjectLabel}.{field.Name}", validDevices, validProviders, validStorage, numericIdents, ctx);
-                }
-                break;
-
-            case CArray arr:
-                if (arr.Items.Count == 0 && !SchemaExtractor.TryInferScalarArrayElement(arr.Element.Name, out _, out _))
-                {
-                    ctx.Error(source, "OSCFG_CONFIG_MISSING",
-                        $"{subjectLabel}: empty CArray for element '{arr.Element.Name}' is forbidden in ISO C11.");
-                }
-                for (int i = 0; i < arr.Items.Count; i++)
-                    ValidateCValue(arr.Items[i], source, $"{subjectLabel}[{i}]", validDevices, validProviders, validStorage, numericIdents, ctx);
-                break;
-
-            default:
-                ctx.Error(source, "OSCFG_CONFIG_MISSING",
-                    $"{subjectLabel}: unsupported CValue subtype '{value.GetType().Name}'.");
-                break;
+            }
+            catch (Exception ex) when (ex is InvalidDataException or KeyNotFoundException or ArgumentException)
+            {
+                if (!suppressGetterExceptions)
+                    HardwareDiagnostics.NormalizeDiagnosticException(ex, devSrc, sourceRootDirectory, ctx, "OSCFG_CONFIG_MISSING");
+            }
         }
     }
 }

@@ -728,15 +728,15 @@ static os_result wrap_bulk_probe(const os_device_desc *dev)
   return os_usb_bulk_driver.probe(dev, NULL);
 }
 
-OS_DRIVER(test_udc_driver, struct dummy_hw_cfg, mock_udc_probe);
+OS_DRIVER_NO_MMIO_EX(test_udc_driver, struct dummy_hw_cfg, mock_udc_probe, 0u, 1u);
 OS_DRIVER_NO_CONFIG(test_wrap_serial_driver, wrap_serial_probe);
 OS_DRIVER_NO_CONFIG(test_wrap_bulk_driver, wrap_bulk_probe);
 
 static const os_driver_entry g_drv_entries[3] =
 {
-  { "test,usb-udc", &test_udc_driver, NULL, 0u, NULL, 0u, 0u },
-  { "typed,usb-cdc-acm", &test_wrap_serial_driver, NULL, 0u, NULL, 0u, 0u },
-  { "typed,usb-vendor-bulk", &test_wrap_bulk_driver, NULL, 0u, NULL, 0u, 0u }
+  { .compatible = "test,usb-udc",          .driver = &test_udc_driver,         .family = OS_FAMILY_USB_DEV },
+  { .compatible = "typed,usb-cdc-acm",     .driver = &test_wrap_serial_driver, .family = OS_FAMILY_USB_SERIAL },
+  { .compatible = "typed,usb-vendor-bulk", .driver = &test_wrap_bulk_driver,   .family = OS_FAMILY_USB_BULK }
 };
 
 static const os_provider_entry g_prov_entries[2] =

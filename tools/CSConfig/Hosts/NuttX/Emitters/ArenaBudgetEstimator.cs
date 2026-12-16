@@ -63,11 +63,14 @@ internal static class ArenaBudgetEstimator
         foreach (var dev in mainPlatform.Devices)
         {
             ulong count = 0UL;
-            foreach (var res in dev.Resources)
+            if (dev.Resources is not null)
             {
-                count++;
-                if (res?.Provider?.Kind == ResourceKind.Dma)
-                    firmwareSupportsDma = true;
+                foreach (var res in dev.Resources)
+                {
+                    count++;
+                    if (res?.Provider?.Kind == ResourceKind.Dma)
+                        firmwareSupportsDma = true;
+                }
             }
             if (!firmwareSupportsDma &&
                 (dev is IDmaTransportNode { UsesDmaTransport: true } ||
@@ -113,7 +116,7 @@ internal static class ArenaBudgetEstimator
         ulong mainEst = EstimatePlatformConfigArenaBytes(mainPlatform, fixedBoardNameBudgetBytes: boardNameBudget);
         ulong mainResources = 0UL;
         foreach (var dev in mainPlatform.Devices)
-            mainResources += (ulong)dev.Resources.Count();
+            mainResources += (ulong)(dev.Resources?.Count() ?? 0);
 
         IReadOnlyDictionary<DriverRef, StructSchema?>? driverSchemas = precomputedDriverSchemas;
         IReadOnlyDictionary<FamilyRef, StructSchema?>? familySchemas = precomputedFamilySchemas;
@@ -168,20 +171,23 @@ internal static class ArenaBudgetEstimator
                 ulong actualEst = EstimateSingleStructArenaBytes(dev.FamilyConfig, ptrSize);
                 if (schemaEst > actualEst) extraBudget += schemaEst - actualEst;
             }
-            foreach (var res in dev.Resources)
+            if (dev.Resources is not null)
             {
-                if (res?.Provider is null || !providerSchemas.TryGetValue(res.Provider.Symbol, out var provSchema))
-                    continue;
-                ulong fullSchemaEst = EstimateTopStructSchemaArenaBytes(provSchema, ptrSize, includeArrays: true);
-                ulong nonArraySchemaEst = EstimateTopStructSchemaArenaBytes(provSchema, ptrSize, includeArrays: false);
-                ulong actualEst = EstimateSingleStructArenaBytes(res.Config, ptrSize);
-                if (nonArraySchemaEst > actualEst) extraBudget += nonArraySchemaEst - actualEst;
-                ulong arrayBaseline = Math.Max(actualEst, nonArraySchemaEst);
-                if (fullSchemaEst > arrayBaseline)
+                foreach (var res in dev.Resources)
                 {
-                    if (!providerArrayDeltas.TryGetValue(res.Provider.Symbol, out var deltas))
-                        providerArrayDeltas[res.Provider.Symbol] = deltas = [];
-                    deltas.Add(fullSchemaEst - arrayBaseline);
+                    if (res?.Provider is null || !providerSchemas.TryGetValue(res.Provider.Symbol, out var provSchema))
+                        continue;
+                    ulong fullSchemaEst = EstimateTopStructSchemaArenaBytes(provSchema, ptrSize, includeArrays: true);
+                    ulong nonArraySchemaEst = EstimateTopStructSchemaArenaBytes(provSchema, ptrSize, includeArrays: false);
+                    ulong actualEst = EstimateSingleStructArenaBytes(res.Config, ptrSize);
+                    if (nonArraySchemaEst > actualEst) extraBudget += nonArraySchemaEst - actualEst;
+                    ulong arrayBaseline = Math.Max(actualEst, nonArraySchemaEst);
+                    if (fullSchemaEst > arrayBaseline)
+                    {
+                        if (!providerArrayDeltas.TryGetValue(res.Provider.Symbol, out var deltas))
+                            providerArrayDeltas[res.Provider.Symbol] = deltas = [];
+                        deltas.Add(fullSchemaEst - arrayBaseline);
+                    }
                 }
             }
 
@@ -298,14 +304,22 @@ internal static class ArenaBudgetEstimator
         {
             var (sz, align) = CalcValueStructLayout(st, ptrSize);
             Alloc(sz, align);
-            foreach (var f in st.Fields)
-                AllocValueDynamicInArena(ref used, f.Value, isNestedStructField: true, ptrSize);
+            if (st.Fields is not null)
+            {
+                foreach (var f in st.Fields)
+                {
+                    if (f is not null)
+                        AllocValueDynamicInArena(ref used, f.Value, isNestedStructField: true, ptrSize);
+                }
+            }
         }
 
         if (fixedBoardNameBudgetBytes is ulong fixedBoardName)
             Alloc(fixedBoardName, 1UL);
         else
             AllocStr(platform.BoardName);
+        AllocStr(platform.Chip?.Name);
+        AllocStr(platform.Chip?.Architecture);
 
         if (platform.MemoryWindows.Count > 0)
         {
@@ -325,14 +339,17 @@ internal static class ArenaBudgetEstimator
         {
             try
             {
-                foreach (var res in dev.Resources)
-                    if (res?.Config is CStruct resSt) AllocTopStruct(resSt);
+                if (dev.Resources is not null)
+                {
+                    foreach (var res in dev.Resources)
+                        if (res?.Config is CStruct resSt) AllocTopStruct(resSt);
+                }
                 if (!string.IsNullOrEmpty(dev.Family?.Name) && dev.FamilyConfig is CStruct famSt)
                     AllocTopStruct(famSt);
                 if (dev.HwConfig is CStruct hwSt)
                     AllocTopStruct(hwSt);
             }
-            catch (Exception ex) when (ex is InvalidDataException or KeyNotFoundException)
+            catch (Exception ex) when (ex is InvalidDataException or KeyNotFoundException or ArgumentException)
             {
                 // Reported by ValidateBoardCValues.
             }
@@ -449,9 +466,11 @@ internal static class ArenaBudgetEstimator
 
     private static (ulong Size, ulong Align) CalcValueStructLayout(CStruct st, ulong ptrSize)
     {
+        if (st.Fields is null)
+            return (1UL, 1UL);
         var slots = new (ulong Size, ulong Align)[st.Fields.Count];
         for (int i = 0; i < st.Fields.Count; i++)
-            slots[i] = CalcValueFieldSlot(st.Fields[i].Value, ptrSize);
+            slots[i] = CalcValueFieldSlot(st.Fields[i]?.Value, ptrSize);
         return CalcWorstCaseStructLayout(slots);
     }
 
@@ -493,10 +512,16 @@ internal static class ArenaBudgetEstimator
             case CStruct sub:
                 if (isNestedStructField)
                     Alloc(ref used, ptrSize + 4UL, 8UL);
-                foreach (var sf in sub.Fields)
-                    AllocValueDynamicInArena(ref used, sf.Value, isNestedStructField: true, ptrSize);
+                if (sub.Fields is not null)
+                {
+                    foreach (var sf in sub.Fields)
+                    {
+                        if (sf is not null)
+                            AllocValueDynamicInArena(ref used, sf.Value, isNestedStructField: true, ptrSize);
+                    }
+                }
                 break;
-            case CArray arr when arr.Items.Count > 0:
+            case CArray arr when arr.Items is { Count: > 0 }:
             {
                 ulong maxElemSz = 0UL;
                 foreach (var it in arr.Items)
@@ -521,8 +546,14 @@ internal static class ArenaBudgetEstimator
             return 0UL;
         var (sz, align) = CalcValueStructLayout(root, ptrSize);
         ulong used = AlignUpArena(0UL, align) + sz;
-        foreach (var f in root.Fields)
-            AllocValueDynamicInArena(ref used, f.Value, isNestedStructField: true, ptrSize);
+        if (root.Fields is not null)
+        {
+            foreach (var f in root.Fields)
+            {
+                if (f is not null)
+                    AllocValueDynamicInArena(ref used, f.Value, isNestedStructField: true, ptrSize);
+            }
+        }
         return used;
     }
 }

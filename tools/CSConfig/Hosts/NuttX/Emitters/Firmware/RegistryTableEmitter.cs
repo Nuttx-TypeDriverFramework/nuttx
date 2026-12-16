@@ -128,6 +128,7 @@ internal static class RegistryTableEmitter
             {
                 var drv = ctx.SortedDrivers[i];
                 var (hwTbl, hwCount) = tableRefs.DriverTableRefs[drv];
+                string famMacro = NuttXFamilyRegistry.MapCFamilyEnumMacro(drv.Family.Name);
                 w.Line("  {");
                 w.Line($"    .compatible = {CValueEmitter.EscapeStringLiteral(drv.Compatible)},");
                 w.Line($"    .driver = &{drv.Symbol},");
@@ -137,14 +138,15 @@ internal static class RegistryTableEmitter
                 {
                     w.Line($"    .priv_pool = (uint8_t *){privPool.PoolSymbol},");
                     w.Line($"    .priv_pool_cap = {privPool.Cap}u,");
-                    w.Line($"    .priv_stride = (uint32_t)sizeof({privPool.PrivType.Name})");
+                    w.Line($"    .priv_stride = (uint32_t)sizeof({privPool.PrivType.Name}),");
                 }
                 else
                 {
                     w.Line("    .priv_pool = NULL,");
                     w.Line("    .priv_pool_cap = 0u,");
-                    w.Line("    .priv_stride = 0u");
+                    w.Line("    .priv_stride = 0u,");
                 }
+                w.Line($"    .family = {famMacro}");
                 w.Line(i + 1 < ctx.SortedDrivers.Count ? "  }," : "  }");
             }
             w.Line("};");
@@ -221,7 +223,10 @@ internal static class RegistryTableEmitter
             string nameLit = CValueEmitter.EscapeStringLiteral(alias.AliasName);
             string famMacro = NuttXFamilyRegistry.MapCFamilyEnumMacro(alias.Family.Name);
             string optExpr = alias.Optional ? "true" : "false";
-            string singleLine = $"  {{ .alias = {nameLit}, .family = {famMacro}, .optional = {optExpr}, .target = NULL }}{comma}";
+            string compatExpr = NoneFamily.IsNoneFamily(alias.Family) && !string.IsNullOrEmpty(alias.Compatible)
+                ? CValueEmitter.EscapeStringLiteral(alias.Compatible)
+                : "NULL";
+            string singleLine = $"  {{ .alias = {nameLit}, .family = {famMacro}, .optional = {optExpr}, .target = NULL, .compatible = {compatExpr} }}{comma}";
             if (singleLine.Length <= CSourceWriter.DefaultMaxLineLength)
             {
                 w.Line(singleLine);
@@ -232,7 +237,8 @@ internal static class RegistryTableEmitter
                 w.Line($"    .alias = {nameLit},");
                 w.Line($"    .family = {famMacro},");
                 w.Line($"    .optional = {optExpr},");
-                w.Line("    .target = NULL");
+                w.Line("    .target = NULL,");
+                w.Line($"    .compatible = {compatExpr}");
                 w.Line(i + 1 < ctx.Aliases.Count ? "  }," : "  }");
             }
         }

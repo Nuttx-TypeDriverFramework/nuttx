@@ -444,10 +444,10 @@ try
             uint realArena = ExtractBracketUInt(typedFwMainCheck, "static uint8_t g_os_config_arena[");
             byte[] derivedBDtbBytes = File.ReadAllBytes(Path.Combine(boot, "ics-stm32h723zg-b.dtb"));
             Console.WriteLine($"[INFO] 43-device ics-stm32h723zg: board.dtb={mainDtbBytes.Length} B, board_b.dtb={derivedBDtbBytes.Length} B, g_os_resource_pool={realResPool}, g_os_config_arena={realArena} B.");
-            if (mainDtbBytes.Length != 37_196)
-                throw new Exception($"Expected emitter v3 4B-aligned standard FDT board.dtb == 37196 B, got {mainDtbBytes.Length} B.");
-            if (derivedBDtbBytes.Length != 8_124)
-                throw new Exception($"Expected Wave C slimmed standard FDT ics-stm32h723zg-b.dtb == 8124 B, got {derivedBDtbBytes.Length} B.");
+            if (mainDtbBytes.Length != 37_252)
+                throw new Exception($"Expected emitter v3 4B-aligned standard FDT board.dtb == 37252 B, got {mainDtbBytes.Length} B.");
+            if (derivedBDtbBytes.Length != 8_176)
+                throw new Exception($"Expected Wave C slimmed standard FDT ics-stm32h723zg-b.dtb == 8176 B, got {derivedBDtbBytes.Length} B.");
             if (realResPool > 96u)
                 throw new Exception($"Expected slimmed 43-device ics-stm32h723zg g_os_resource_pool <= 96, got {realResPool}.");
             if (realArena > 13_500u)
@@ -692,12 +692,12 @@ try
         byte[] h743Dtb = File.ReadAllBytes(Path.Combine(h743Dir, "generated", "typed", "board.dtb"));
         byte[] h723Dtb = File.ReadAllBytes(Path.Combine(boot, "board.dtb"));
         byte[] h723DerivedDtb = File.ReadAllBytes(Path.Combine(boot, "ics-stm32h723zg-b.dtb"));
-        if (h743Dtb.Length != 30_712 || h743Dtb.Length % 4 != 0)
-            throw new Exception($"Expected H743 board.dtb == 30712 B (%4==0), got {h743Dtb.Length} B.");
-        if (h723Dtb.Length != 37_196 || h723Dtb.Length % 4 != 0)
-            throw new Exception($"Expected H723 board.dtb == 37196 B (%4==0), got {h723Dtb.Length} B.");
-        if (h723DerivedDtb.Length != 8_124 || h723DerivedDtb.Length % 4 != 0)
-            throw new Exception($"Expected H723-B DTB == 8124 B (%4==0), got {h723DerivedDtb.Length} B.");
+        if (h743Dtb.Length != 30_768 || h743Dtb.Length % 4 != 0)
+            throw new Exception($"Expected H743 board.dtb == 30768 B (%4==0), got {h743Dtb.Length} B.");
+        if (h723Dtb.Length != 37_252 || h723Dtb.Length % 4 != 0)
+            throw new Exception($"Expected H723 board.dtb == 37252 B (%4==0), got {h723Dtb.Length} B.");
+        if (h723DerivedDtb.Length != 8_176 || h723DerivedDtb.Length % 4 != 0)
+            throw new Exception($"Expected H723-B DTB == 8176 B (%4==0), got {h723DerivedDtb.Length} B.");
 
         // H743 has 0 derived boards -> no derived_constants_check.c
         string h743Gen = Path.Combine(h743Dir, "generated", "typed");

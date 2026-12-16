@@ -364,10 +364,11 @@ public sealed class DisplayFamily : DeviceCountFamilyPackageBase
         double activeBps = (double)disp.PixelClockHz * bpp;
         double ratio = activeBps / busReadBps;
 
+        SourceRef dispSrc = disp.Source ?? new SourceRef("board.cs", disp.Name);
         if (ratio > BandwidthErrorThreshold)
         {
             ctx.Error(
-                disp.Source,
+                dispSrc,
                 "OSCFG_DISPLAY_BANDWIDTH",
                 string.Create(
                     CultureInfo.InvariantCulture,
@@ -376,7 +377,7 @@ public sealed class DisplayFamily : DeviceCountFamilyPackageBase
         else if (ratio > BandwidthWarningThreshold)
         {
             ctx.Warning(
-                disp.Source,
+                dispSrc,
                 "OSCFG_DISPLAY_BANDWIDTH",
                 string.Create(
                     CultureInfo.InvariantCulture,

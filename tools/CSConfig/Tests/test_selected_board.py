@@ -139,7 +139,11 @@ internal sealed class NativeRule : Menu
             self.assertEqual(len(hw_vars["NUTTX_HARDWARE_FINGERPRINT"]), 64)
             self.assertEqual(
                 sorted(p.name for p in published.iterdir()),
-                ["board-dtb.hex", "board.dtb", "default_dtb.c", "devices.h", "firmware_fingerprint.h", "firmware_layout.ld", "firmware_memory.ld", "onchip_heap_spec.json", "typed_firmware.c"],
+                ["board-dtb.hex", "board-sdk", "board.dtb", "default_dtb.c", "devices.h", "firmware_fingerprint.h", "firmware_layout.ld", "firmware_memory.ld", "onchip_heap_spec.json", "typed_firmware.c"],
+            )
+            self.assertEqual(
+                sorted(p.name for p in (published / "board-sdk").iterdir()),
+                ["LabBoards.lab-h723.board.dll", "Memory.w25qxx.device.dll", "Network.yt8512h.device.dll", "ST.stm32h7.soc.dll"],
             )
 
             decoded_file = work / "decoded-dtb.json"
@@ -241,7 +245,7 @@ public sealed class LabBoardB : DerivedBoard<IcsStm32H723ZgBoard>
             subprocess.run(dt_export, env=env, check=True)
             self.assertEqual(
                 sorted(p.name for p in published.iterdir()),
-                ["board-dtb.hex", "board.dtb", "default_dtb.c", "derived_constants_check.c", "devices.h", "firmware_fingerprint.h", "firmware_layout.ld", "firmware_memory.ld",
+                ["board-dtb.hex", "board-sdk", "board.dtb", "default_dtb.c", "derived_constants_check.c", "devices.h", "firmware_fingerprint.h", "firmware_layout.ld", "firmware_memory.ld",
                  "lab-h723-b-dtb.hex", "lab-h723-b.dtb", "onchip_heap_spec.json", "typed_firmware.c"],
             )
             decoded_b = work / "decoded-b.json"
@@ -293,8 +297,12 @@ public sealed class LabBoardB : DerivedBoard<IcsStm32H723ZgBoard>
             gen = build / "generated/typed"
             self.assertEqual(
                 sorted(p.name for p in gen.iterdir()),
-                ["board-dtb.hex", "board.dtb", "default_dtb.c", "derived_constants_check.c", "devices.h", "firmware_fingerprint.h", "firmware_layout.ld", "firmware_memory.ld",
+                ["board-dtb.hex", "board-sdk", "board.dtb", "default_dtb.c", "derived_constants_check.c", "devices.h", "firmware_fingerprint.h", "firmware_layout.ld", "firmware_memory.ld",
                  "ics-stm32h723zg-b-dtb.hex", "ics-stm32h723zg-b.dtb", "onchip_heap_spec.json", "typed_firmware.c"],
+            )
+            self.assertEqual(
+                sorted(p.name for p in (gen / "board-sdk").iterdir()),
+                ["ICS.stm32h723zg.board.dll", "Memory.w25qxx.device.dll", "Network.yt8512h.device.dll", "ST.stm32h7.soc.dll"],
             )
 
             decoded_path = work / "decoded.json"

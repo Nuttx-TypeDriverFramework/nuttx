@@ -246,11 +246,11 @@ static const os_family_entry g_fz_fams[] =
 
 static const os_driver_entry g_fz_drvs[] =
 {
-  { "st,stm32h7-uart", &g_fz_drv, g_fz_drv_f, 5u, NULL, 0u, 0u },
-  { "st,stm32h7-sdmmc", &g_fz_drv, g_fz_drv_f, 5u, NULL, 0u, 0u },
-  { "test,uart", &g_fz_drv, g_fz_drv_f, 5u, NULL, 0u, 0u },
-  { "test,block", &g_fz_drv, g_fz_drv_f, 5u, NULL, 0u, 0u },
-  { "test,bus", &g_fz_drv, g_fz_drv_f, 5u, NULL, 0u, 0u }
+  { .compatible = "st,stm32h7-uart",  .driver = &g_fz_drv, .hw_fields = g_fz_drv_f, .hw_field_count = 5u, .family = OS_FAMILY_UART },
+  { .compatible = "st,stm32h7-sdmmc", .driver = &g_fz_drv, .hw_fields = g_fz_drv_f, .hw_field_count = 5u, .family = OS_FAMILY_BLOCK },
+  { .compatible = "test,uart",        .driver = &g_fz_drv, .hw_fields = g_fz_drv_f, .hw_field_count = 5u, .family = OS_FAMILY_UART },
+  { .compatible = "test,block",       .driver = &g_fz_drv, .hw_fields = g_fz_drv_f, .hw_field_count = 5u, .family = OS_FAMILY_BLOCK },
+  { .compatible = "test,bus",         .driver = &g_fz_drv, .hw_fields = g_fz_drv_f, .hw_field_count = 5u, .family = OS_FAMILY_SPI }
 };
 
 static const os_provider_entry g_fz_provs[] =
@@ -262,9 +262,9 @@ static const os_provider_entry g_fz_provs[] =
 
 static os_alias_entry g_fz_aliases[] =
 {
-  { "debug", OS_FAMILY_UART, true, NULL },
-  { "modbus", OS_FAMILY_UART, true, NULL },
-  { "sdcard", OS_FAMILY_BLOCK, true, NULL }
+  { .alias = "debug",  .family = OS_FAMILY_UART,  .optional = true, .target = NULL, .compatible = NULL },
+  { .alias = "modbus", .family = OS_FAMILY_UART,  .optional = true, .target = NULL, .compatible = NULL },
+  { .alias = "sdcard", .family = OS_FAMILY_BLOCK, .optional = true, .target = NULL, .compatible = NULL }
 };
 
 static const uint8_t k_fz_fp[OS_DTB_FINGERPRINT_BYTES] =
@@ -431,6 +431,97 @@ static uint32_t build_framed_fdt(const uint8_t *body_tokens,
   return total;
 }
 
+/* Build a valid minimal overlay FDT with root integrity + fuzzed body tokens */
+static uint32_t build_framed_overlay_fdt(const uint8_t *body_tokens,
+                                         size_t body_len,
+                                         const uint8_t *extra_strs,
+                                         size_t extra_str_len,
+                                         uint8_t *out,
+                                         size_t out_cap)
+{
+  static const char k_ov_strs[] =
+      "format-version\0" /* 0 */
+      "crc32\0"          /* 15 */
+      "is-overlay\0"     /* 21 */
+      "count\0"          /* 32 */
+      "phandle\0"        /* 38 */
+      "symbol\0"         /* 46 */
+      "kind\0"           /* 53 */
+      "compatible\0"     /* 58 */
+      "family\0"         /* 69 */
+      "init-level\0";    /* 76 */
+  size_t padded_body = (body_len + 3u) & ~3u;
+  uint32_t prefix_words = 14u; /* BEGIN "" (2w) + format-version (4w) + crc32 (4w) + is-overlay (4w) */
+  uint32_t suffix_words = 2u;  /* END_NODE + END */
+  uint32_t struct_size = (prefix_words + suffix_words) * 4u + (uint32_t)padded_body;
+  uint32_t strings_size = (uint32_t)(sizeof(k_ov_strs) - 1u + extra_str_len + 1u);
+  uint32_t rsv_off = 40u;
+  uint32_t struct_off = 56u;
+  uint32_t strings_off = struct_off + struct_size;
+  uint32_t total = strings_off + strings_size;
+  uint32_t pos;
+  uint32_t crc_off;
+
+  if (total > out_cap)
+    {
+      return 0u;
+    }
+
+  memset(out, 0, total);
+  write_be32(out + 0x00u, OS_DTB_FDT_MAGIC);
+  write_be32(out + 0x04u, total);
+  write_be32(out + 0x08u, struct_off);
+  write_be32(out + 0x0Cu, strings_off);
+  write_be32(out + 0x10u, rsv_off);
+  write_be32(out + 0x14u, 17u);
+  write_be32(out + 0x18u, 16u);
+  write_be32(out + 0x1Cu, 0u);
+  write_be32(out + 0x20u, strings_size);
+  write_be32(out + 0x24u, struct_size);
+
+  pos = struct_off;
+  write_be32(out + pos, 1u);
+  pos += 8u;
+
+  write_be32(out + pos + 0u, 3u);
+  write_be32(out + pos + 4u, 4u);
+  write_be32(out + pos + 8u, 0u);
+  write_be32(out + pos + 12u, OS_DTB_FORMAT_VERSION);
+  pos += 16u;
+
+  write_be32(out + pos + 0u, 3u);
+  write_be32(out + pos + 4u, 4u);
+  write_be32(out + pos + 8u, 15u);
+  crc_off = pos + 12u;
+  write_be32(out + crc_off, 0u);
+  pos += 16u;
+
+  write_be32(out + pos + 0u, 3u);
+  write_be32(out + pos + 4u, 4u);
+  write_be32(out + pos + 8u, 21u);
+  write_be32(out + pos + 12u, 1u);
+  pos += 16u;
+
+  if (body_len > 0u)
+    {
+      memcpy(out + pos, body_tokens, body_len);
+    }
+  pos += (uint32_t)padded_body;
+
+  write_be32(out + pos + 0u, 2u);
+  write_be32(out + pos + 4u, 9u);
+
+  memcpy(out + strings_off, k_ov_strs, sizeof(k_ov_strs) - 1u);
+  if (extra_str_len > 0u)
+    {
+      memcpy(out + strings_off + sizeof(k_ov_strs) - 1u, extra_strs, extra_str_len);
+    }
+  out[total - 1u] = 0u;
+
+  write_be32(out + crc_off, crc32_ieee_slot(out, total, crc_off));
+  return total;
+}
+
 static uint32_t build_valid_default_dtb(uint8_t *out, size_t out_cap)
 {
   /* Minimal valid platform FDT: chosen{}, aliases{}, providers{count=0}, devices{count=0} */
@@ -552,6 +643,24 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
           os_uart_family_reset();
           os_block_family_reset();
           (void)os_platform_boot_late(framed, total, &part_desc);
+        }
+
+      /* Pass 3: Boot valid base DTB, then fuzz os_platform_apply_dtb() with
+       * both raw fuzzer bytes and overlay-framed FDT blobs (zero leak under ASan).
+       */
+      if (os_platform_boot(default_dtb, default_dtb_len, &g_fz_boot_desc).code == OS_OK)
+        {
+          uint32_t ov_total;
+          (void)os_platform_apply_dtb(data, (uint32_t)size);
+          ov_total = build_framed_overlay_fdt(
+              data, split,
+              data + split, size - split,
+              framed, sizeof(framed));
+          if (ov_total > 0u &&
+              os_platform_boot(default_dtb, default_dtb_len, &g_fz_boot_desc).code == OS_OK)
+            {
+              (void)os_platform_apply_dtb(framed, ov_total);
+            }
         }
     }
 

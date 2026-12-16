@@ -1847,7 +1847,7 @@ static int test_i2c_dtb_boot_alias_and_path(void)
 
   const os_driver_entry drivers[] =
   {
-    { "mock,i2c", &g_mock_i2c_driver, g_i2c_hw_fields, 1u, NULL, 0u, 0u }
+    { .compatible = "mock,i2c", .driver = &g_mock_i2c_driver, .hw_fields = g_i2c_hw_fields, .hw_field_count = 1u, .family = OS_FAMILY_I2C }
   };
   const os_provider_entry providers[] =
   {
@@ -1872,8 +1872,8 @@ static int test_i2c_dtb_boot_alias_and_path(void)
   };
   os_alias_entry aliases[] =
   {
-    { "i2c_ext", OS_FAMILY_I2C, false, NULL },
-    { "i2c_opt", OS_FAMILY_I2C, true,  NULL }
+    { .alias = "i2c_ext", .family = OS_FAMILY_I2C, .optional = false, .target = NULL, .compatible = NULL },
+    { .alias = "i2c_opt", .family = OS_FAMILY_I2C, .optional = true,  .target = NULL, .compatible = NULL }
   };
   os_platform_boot_desc boot_desc;
   const os_i2c_alias alias_ext = { "i2c_ext", false };

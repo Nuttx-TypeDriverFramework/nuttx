@@ -38,7 +38,9 @@ public sealed class NuttXFirmwareGenerator : IFirmwareGenerator
 
         string outputDir = PlatformArtifacts.OutputDirectory(request.Workspace.WorkspaceDirectory);
         string[] files = Directory.Exists(outputDir)
-            ? Directory.GetFiles(outputDir).OrderBy(Path.GetFileName, StringComparer.Ordinal).ToArray()
+            ? Directory.GetFiles(outputDir, "*", SearchOption.AllDirectories)
+                .OrderBy(f => Path.GetRelativePath(outputDir, f).Replace('\\', '/'), StringComparer.Ordinal)
+                .ToArray()
             : [];
 
         return new FirmwareGenerationResult(outputDir, "Standard FDT DTB + Typed C11 (typed_firmware.c, default_dtb.c, board.dtb)", files);
@@ -85,8 +87,12 @@ public sealed class NuttXFirmwareGenerator : IFirmwareGenerator
         string genDir = workspace.GeneratedOutputDirectory;
         if (Directory.Exists(genDir))
         {
-            foreach (string f in Directory.GetFiles(genDir).OrderBy(Path.GetFileName, StringComparer.Ordinal))
-                AppendFile("gen/" + Path.GetFileName(f), f);
+            foreach (string f in Directory.GetFiles(genDir, "*", SearchOption.AllDirectories)
+                         .OrderBy(p => Path.GetRelativePath(genDir, p).Replace('\\', '/'), StringComparer.Ordinal))
+            {
+                string rel = Path.GetRelativePath(genDir, f).Replace('\\', '/');
+                AppendFile("gen/" + rel, f);
+            }
         }
         return Convert.ToHexStringLower(hash.GetHashAndReset());
     }
@@ -96,6 +102,8 @@ public sealed class NuttXFirmwareGenerator : IFirmwareGenerator
         ArgumentNullException.ThrowIfNull(dtbBytes);
         return FdtDecoder.DecodeToJson(dtbBytes);
     }
+
+    public IDtbCompilePolicy? CreateDtbCompilePolicy() => NuttXDtbCompilePolicy.Instance;
 
     private static string FormatHardwareCmake(FirmwareArtifactBundle bundle)
     {

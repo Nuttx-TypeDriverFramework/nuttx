@@ -1125,11 +1125,11 @@ static os_result mock_usb_probe(const os_device_desc *dev,
 }
 
 OS_DRIVER_DECLARE(g_mock_usb_drv, struct mock_usb_drv_cfg);
-OS_DRIVER(g_mock_usb_drv, struct mock_usb_drv_cfg, mock_usb_probe);
+OS_DRIVER_NO_MMIO_EX(g_mock_usb_drv, struct mock_usb_drv_cfg, mock_usb_probe, 0u, 1u);
 
 static const os_driver_entry g_drv_entries[1] =
 {
-  { "test,usb-udc", &g_mock_usb_drv, NULL, 0u, NULL, 0u, 0u }
+  { .compatible = "test,usb-udc", .driver = &g_mock_usb_drv, .family = OS_FAMILY_USB_DEV }
 };
 
 static const os_provider_entry g_prov_entries[2] =
@@ -1276,8 +1276,8 @@ static os_result boot_mock_usb_platform(bool hs_capable, bool use_dma)
   WB32(g_fdt_blob + crc_off, crc);
   #undef WB32
 
-  g_aliases[0] = (os_alias_entry){ "usb_main", OS_FAMILY_USB_DEV, false, NULL };
-  g_aliases[1] = (os_alias_entry){ "usb_opt", OS_FAMILY_USB_DEV, true, NULL };
+  g_aliases[0] = (os_alias_entry){ .alias = "usb_main", .family = OS_FAMILY_USB_DEV, .optional = false, .target = NULL, .compatible = NULL };
+  g_aliases[1] = (os_alias_entry){ .alias = "usb_opt",  .family = OS_FAMILY_USB_DEV, .optional = true,  .target = NULL, .compatible = NULL };
 
   memset(&bd, 0, sizeof(bd));
   bd.drivers = g_drv_entries;

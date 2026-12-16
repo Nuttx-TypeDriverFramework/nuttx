@@ -1,6 +1,9 @@
 #include <nuttx/config.h>
 #include "dtb_decode.h"
 
+#ifdef CONFIG_OS_DMA
+#  include <drivers/typed/platform/dma_internal.h>
+#endif
 #include <drivers/typed/platform/platform_internal.h>
 
 #include <stdio.h>
@@ -16,6 +19,7 @@
 #define OS_FDT_MAX_NODES           4096u
 #define OS_FDT_MAX_PROPS_PER_NODE  128u
 #define OS_DTB_MAX_SCHEMA_DEPTH    8u
+#define OVERLAY_ARENA_CHUNK_MIN    UINT32_C(1024)
 #define ARRAY_COUNT(a)             (sizeof(a) / sizeof((a)[0]))
 
 typedef struct fdt_view
@@ -59,6 +63,12 @@ typedef struct decoded_provider_slot
   const os_provider_entry *entry;
 } decoded_provider_slot;
 
+typedef struct decoded_base_dev_slot
+{
+  uint32_t              phandle;
+  const os_device_desc *dev;
+} decoded_base_dev_slot;
+
 typedef struct decoded_device_slot
 {
   uint32_t               phandle;
@@ -69,7 +79,14 @@ typedef struct decoded_device_slot
 
 typedef struct decode_ctx
 {
+  bool                         is_overlay;
   const os_platform_boot_desc *boot_desc;
+  const os_dtb_decoded_meta   *base_meta;
+  os_overlay_bundle           *overlay;
+  os_device_desc              *dst_devices;
+  uint32_t                     dst_device_cap;
+  os_resource                 *dst_resources;
+  uint32_t                     dst_resource_cap;
   const os_memory_window      *memory_windows;
   uint32_t                     memory_window_count;
   uint8_t                     *arena_base;
@@ -81,8 +98,11 @@ typedef struct decode_ctx
   uint32_t                    *storage_used;
   decoded_provider_slot       *providers;
   uint32_t                     provider_count;
+  decoded_base_dev_slot       *base_devs;
+  uint32_t                     base_dev_count;
   decoded_device_slot         *devices;
   uint32_t                     device_count;
+  uint32_t                     cur_dev_idx;
   os_family_kind               cur_dev_family;
   char                        *err_buf;
   size_t                       err_cap;
@@ -815,6 +835,7 @@ static os_result fdt_validate_and_open(decode_ctx *ctx, const uint8_t *fdt,
 
 static os_result dtb_check_and_open(decode_ctx *ctx, const uint8_t *blob, uint32_t max_bytes,
                                     const uint8_t expected_fp[OS_DTB_FINGERPRINT_BYTES],
+                                    bool overlay_mode,
                                     uint32_t *out_boot_flags, fdt_view *out_view,
                                     fdt_node_ref *out_root)
 {
@@ -827,7 +848,7 @@ static os_result dtb_check_and_open(decode_ctx *ctx, const uint8_t *blob, uint32
 
   if (out_boot_flags != NULL) *out_boot_flags = OS_BOOT_FLAG_FALLBACK_DTB;
 
-  if (blob == NULL || expected_fp == NULL || max_bytes < 40u ||
+  if (blob == NULL || (!overlay_mode && expected_fp == NULL) || max_bytes < 40u ||
       (uintptr_t)blob > UINTPTR_MAX - 39u)
     {
       return fail_decode(ctx, OS_CONFIG_CONFLICT, "fdt: hdr");
@@ -865,6 +886,29 @@ static os_result dtb_check_and_open(decode_ctx *ctx, const uint8_t *blob, uint32
       return fail_decode(ctx, OS_CONFIG_CONFLICT, "dtb: ver");
     }
 
+  if (overlay_mode)
+    {
+      uint32_t is_ov = 0u;
+      if (!fdt_read_u32_prop(out_root, "is-overlay", &is_ov) || is_ov != 1u)
+        {
+          return fail_decode(ctx, OS_TYPE_MISMATCH, "overlay: is-overlay");
+        }
+      if (fdt_get_prop(out_root, "firmware-fingerprint", NULL, NULL) ||
+          fdt_get_prop(out_root, "is-derived", NULL, NULL) ||
+          fdt_find_child(out_root, "memory-windows", NULL) ||
+          fdt_find_child(out_root, "chosen", NULL))
+        {
+          return fail_decode(ctx, OS_TYPE_MISMATCH, "overlay: forbidden root");
+        }
+      if (out_boot_flags != NULL) *out_boot_flags = OS_BOOT_FLAG_NONE;
+      return OS_RESULT_OK;
+    }
+
+  if (fdt_get_prop(out_root, "is-overlay", NULL, NULL))
+    {
+      return fail_decode(ctx, OS_TYPE_MISMATCH, "dtb: is-overlay rejected");
+    }
+
   if (!fdt_get_prop(out_root, "firmware-fingerprint", &fp_data, &fp_len) ||
       fp_len != OS_DTB_FINGERPRINT_BYTES || fp_data == NULL)
     {
@@ -890,7 +934,7 @@ bool os_dtb_check(const uint8_t *blob, uint32_t max_bytes,
 {
   fdt_view view;
   fdt_node_ref root;
-  return dtb_check_and_open(NULL, blob, max_bytes, expected_fingerprint,
+  return dtb_check_and_open(NULL, blob, max_bytes, expected_fingerprint, false,
                             out_boot_flags, &view, &root).code == OS_OK;
 }
 
@@ -938,8 +982,65 @@ static uint8_t *bump_alloc(uint8_t *base, uint32_t cap, uint32_t *io_used,
   return (uint8_t *)aligned_addr;
 }
 
+static uint8_t *overlay_arena_alloc(decode_ctx *ctx, size_t size, size_t align)
+{
+  os_overlay_bundle *ov = ctx->overlay;
+  uint8_t *ptr = NULL;
+  size_t slack;
+  size_t min_cap;
+  size_t cap;
+  overlay_arena_chunk *chunk;
+
+  if (ov == NULL || size == 0u || !is_pow2_size(align))
+    {
+      return NULL;
+    }
+
+  if (ov->arena_head != NULL)
+    {
+      ptr = bump_alloc(ov->arena_head->data, ov->arena_head->cap,
+                       &ov->arena_head->used, size, align);
+      if (ptr != NULL)
+        {
+          return ptr;
+        }
+    }
+
+  slack = align - 1u;
+  if (size > SIZE_MAX - slack)
+    {
+      return NULL;
+    }
+  min_cap = size + slack;
+  cap = min_cap > (size_t)OVERLAY_ARENA_CHUNK_MIN
+          ? min_cap
+          : (size_t)OVERLAY_ARENA_CHUNK_MIN;
+  if (cap > (size_t)UINT32_MAX || cap > SIZE_MAX - sizeof(overlay_arena_chunk))
+    {
+      return NULL;
+    }
+
+  chunk = (overlay_arena_chunk *)os_typed_zalloc(
+    sizeof(overlay_arena_chunk) + cap);
+  if (chunk == NULL)
+    {
+      return NULL;
+    }
+
+  chunk->next = ov->arena_head;
+  chunk->cap = (uint32_t)cap;
+  chunk->used = 0u;
+  ov->arena_head = chunk;
+
+  return bump_alloc(chunk->data, chunk->cap, &chunk->used, size, align);
+}
+
 static uint8_t *arena_alloc(decode_ctx *ctx, size_t size, size_t align)
 {
+  if (ctx->is_overlay)
+    {
+      return overlay_arena_alloc(ctx, size, align);
+    }
   return bump_alloc(ctx->arena_base, ctx->arena_cap, &ctx->arena_used, size, align);
 }
 
@@ -1016,12 +1117,34 @@ static const os_provider_entry *resolve_provider_phandle(const decode_ctx *ctx, 
   return NULL;
 }
 
-static os_device_desc *resolve_device_phandle(const decode_ctx *ctx, uint32_t ph)
+static const os_device_desc *resolve_device_phandle_ex(const decode_ctx *ctx,
+                                                       uint32_t ph,
+                                                       bool *out_is_overlay,
+                                                       uint32_t *out_ov_idx)
 {
   uint32_t i;
+
+  if (ctx->is_overlay)
+    {
+      for (i = 0u; i < ctx->base_dev_count; i++)
+        {
+          if (ctx->base_devs[i].phandle == ph)
+            {
+              if (out_is_overlay != NULL) *out_is_overlay = false;
+              if (out_ov_idx != NULL) *out_ov_idx = 0u;
+              return ctx->base_devs[i].dev;
+            }
+        }
+    }
+
   for (i = 0u; i < ctx->device_count; i++)
     {
-      if (ctx->devices[i].phandle == ph) return &ctx->boot_desc->devices[i];
+      if (ctx->devices[i].phandle == ph)
+        {
+          if (out_is_overlay != NULL) *out_is_overlay = ctx->is_overlay;
+          if (out_ov_idx != NULL) *out_ov_idx = i;
+          return &ctx->dst_devices[i];
+        }
     }
   return NULL;
 }
@@ -1032,13 +1155,26 @@ static const os_device_desc *find_decoded_device(const decode_ctx *ctx, const ch
   uint32_t d;
   for (d = 0u; d < ctx->device_count; d++)
     {
-      if (strcmp(ctx->boot_desc->devices[d].name, name) == 0)
+      if (strcmp(ctx->dst_devices[d].name, name) == 0)
         {
           if (out_index != NULL) *out_index = d;
-          return &ctx->boot_desc->devices[d];
+          return &ctx->dst_devices[d];
         }
     }
   return NULL;
+}
+
+static bool is_usb_function_family(os_family_kind fam)
+{
+  return fam == OS_FAMILY_USB_SERIAL || fam == OS_FAMILY_USB_BULK ||
+         fam == OS_FAMILY_USB_MSC || fam == OS_FAMILY_USB_NET;
+}
+
+static bool overlay_order_precedes(const os_device_desc *dep, uint32_t dep_idx,
+                                   const os_device_desc *cur, uint32_t cur_idx)
+{
+  return (dep->init_level < cur->init_level) ||
+         (dep->init_level == cur->init_level && dep_idx < cur_idx);
 }
 
 static bool lookup_family_entry(const os_platform_boot_desc *bd, const char *name,
@@ -1088,6 +1224,156 @@ static const char *resource_kind_name(uint32_t kind)
 
 /* CRefStorage, scalar & typed schema struct decoders */
 
+static os_result overlay_storage_reserve_slot(decode_ctx *ctx)
+{
+  os_overlay_bundle *ov = ctx->overlay;
+  uint32_t new_cap;
+  os_overlay_storage_alloc *next;
+
+  if (ov->storage_buf_count < ov->storage_buf_cap)
+    {
+      return OS_RESULT_OK;
+    }
+
+  new_cap = ov->storage_buf_cap == 0u ? 4u : ov->storage_buf_cap * 2u;
+  if (new_cap <= ov->storage_buf_cap ||
+      (size_t)new_cap > SIZE_MAX / sizeof(os_overlay_storage_alloc))
+    {
+      return fail_decode(ctx, OS_NO_MEMORY, "storage: list oom");
+    }
+
+  next = (os_overlay_storage_alloc *)os_typed_zalloc(
+    (size_t)new_cap * sizeof(os_overlay_storage_alloc));
+  if (next == NULL)
+    {
+      return fail_decode(ctx, OS_NO_MEMORY, "storage: list oom");
+    }
+
+  if (ov->storage_bufs != NULL && ov->storage_buf_count > 0u)
+    {
+      memcpy(next, ov->storage_bufs,
+             (size_t)ov->storage_buf_count * sizeof(os_overlay_storage_alloc));
+    }
+  os_typed_free(ov->storage_bufs);
+  ov->storage_bufs = next;
+  ov->storage_buf_cap = new_cap;
+  return OS_RESULT_OK;
+}
+
+static const os_memory_window *find_window_by_name(const os_memory_window *wins,
+                                                   uint32_t count,
+                                                   const char *name)
+{
+  uint32_t w;
+
+  if (wins == NULL || name == NULL)
+    {
+      return NULL;
+    }
+  for (w = 0u; w < count; w++)
+    {
+      if (wins[w].name != NULL && os_typed_ascii_ieq(wins[w].name, name))
+        {
+          return &wins[w];
+        }
+    }
+  return NULL;
+}
+
+static os_result allocate_overlay_storage_slice(decode_ctx *ctx,
+                                                bool has_domain,
+                                                const char *req_domain,
+                                                uint32_t bytes,
+                                                uint32_t align,
+                                                uint8_t **out_ptr)
+{
+  uint8_t *ptr = NULL;
+  bool is_dma_alloc = false;
+
+  OS_TRY(overlay_storage_reserve_slot(ctx));
+
+  if (has_domain)
+    {
+      const os_memory_window *win = NULL;
+#ifdef CONFIG_OS_DMA
+      const os_memory_topology *topo = os_dma_get_memory_topology();
+      if (topo != NULL && topo->windows != NULL && topo->window_count > 0u)
+        {
+          win = find_window_by_name(topo->windows, topo->window_count, req_domain);
+        }
+      else
+        {
+          win = find_window_by_name(ctx->memory_windows,
+                                    ctx->memory_window_count, req_domain);
+        }
+#else
+      win = find_window_by_name(ctx->memory_windows,
+                                ctx->memory_window_count, req_domain);
+#endif
+      if (win == NULL)
+        {
+          return fail_decode(ctx, OS_DMA_UNREACHABLE, "storage: domain");
+        }
+      if ((win->access & OS_MEMORY_ACCESS_RW) != OS_MEMORY_ACCESS_RW)
+        {
+          return fail_decode(ctx, OS_PERMISSION_DENIED, "storage: rw");
+        }
+
+#ifdef CONFIG_OS_DMA
+      {
+        os_result ares = os_dma_priv_alloc_in_window(win, (size_t)bytes,
+                                                     (size_t)align, &ptr);
+        if (ares.code != OS_OK)
+          {
+            return fail_decode(ctx, ares.code, "storage: dma window");
+          }
+        is_dma_alloc = true;
+      }
+#else
+      ptr = (uint8_t *)os_typed_zalloc_aligned((size_t)bytes, (size_t)align);
+      if (ptr == NULL)
+        {
+          return fail_decode(ctx, OS_NO_MEMORY, "storage: oom");
+        }
+      if (win->size == 0u || (uintptr_t)ptr < win->cpu_base ||
+          (size_t)bytes > win->size ||
+          ((uintptr_t)ptr - win->cpu_base) > (win->size - (size_t)bytes))
+        {
+          os_typed_free_aligned(ptr);
+          return fail_decode(ctx, OS_DMA_UNREACHABLE, "storage: window");
+        }
+      is_dma_alloc = false;
+#endif
+    }
+  else
+    {
+#ifdef CONFIG_OS_DMA
+      os_result ares = os_dma_priv_alloc_tier(OS_DMA_HEAP_ONCHIP_FAST,
+                                              (size_t)bytes, (size_t)align,
+                                              &ptr);
+      if (ares.code != OS_OK)
+        {
+          return fail_decode(ctx, ares.code, "storage: tier0");
+        }
+      is_dma_alloc = true;
+#else
+      ptr = (uint8_t *)os_typed_zalloc_aligned((size_t)bytes, (size_t)align);
+      if (ptr == NULL)
+        {
+          return fail_decode(ctx, OS_NO_MEMORY, "storage: oom");
+        }
+      is_dma_alloc = false;
+#endif
+    }
+
+  ctx->overlay->storage_bufs[ctx->overlay->storage_buf_count].ptr = ptr;
+  ctx->overlay->storage_bufs[ctx->overlay->storage_buf_count].is_dma_alloc =
+    is_dma_alloc;
+  ctx->overlay->storage_buf_count++;
+  *out_ptr = ptr;
+  return OS_RESULT_OK;
+}
+
 static os_result allocate_storage_slice(decode_ctx *ctx, const fdt_node_ref *storage_node,
                                         uint8_t **out_ptr)
 {
@@ -1130,28 +1416,25 @@ static os_result allocate_storage_slice(decode_ctx *ctx, const fdt_node_ref *sto
     has_domain = (dom_st == FDT_OPT_OK);
   }
 
+  if (ctx->is_overlay)
+    {
+      return allocate_overlay_storage_slice(ctx, has_domain, req_domain,
+                                            bytes, align, out_ptr);
+    }
+
   if (has_domain && ctx->memory_window_count > 0u)
     {
-      bool found = false;
-      uint32_t w;
-      for (w = 0u; w < ctx->memory_window_count; w++)
-        {
-          const os_memory_window *win = &ctx->memory_windows[w];
-          if (win->name != NULL && os_typed_ascii_ieq(win->name, req_domain))
-            {
-              if ((win->access & OS_MEMORY_ACCESS_RW) != OS_MEMORY_ACCESS_RW)
-                {
-                  return fail_decode(ctx, OS_PERMISSION_DENIED,
-                                     "storage: rw");
-                }
-              found = true;
-              break;
-            }
-        }
-      if (!found)
+      const os_memory_window *win = find_window_by_name(
+        ctx->memory_windows, ctx->memory_window_count, req_domain);
+      if (win == NULL)
         {
           return fail_decode(ctx, OS_DMA_UNREACHABLE,
                              "storage: domain");
+        }
+      if ((win->access & OS_MEMORY_ACCESS_RW) != OS_MEMORY_ACCESS_RW)
+        {
+          return fail_decode(ctx, OS_PERMISSION_DENIED,
+                             "storage: rw");
         }
     }
 
@@ -1328,9 +1611,21 @@ static os_result decode_scalar_value(decode_ctx *ctx, os_dtb_field_kind kind,
             }
           if (len != 0u)
             {
+              bool target_is_ov = false;
+              uint32_t target_ov_idx = 0u;
               if (len != 4u) return fail_decode(ctx, OS_TYPE_MISMATCH, "ref: node");
-              target = resolve_device_phandle(ctx, read_be32(data));
+              target = resolve_device_phandle_ex(ctx, read_be32(data),
+                                                 &target_is_ov, &target_ov_idx);
               if (target == NULL) return fail_decode(ctx, OS_NOT_FOUND, "ref: phandle");
+              if (ctx->is_overlay && target_is_ov)
+                {
+                  const os_device_desc *cur_dev = &ctx->dst_devices[ctx->cur_dev_idx];
+                  if (!overlay_order_precedes(target, target_ov_idx,
+                                              cur_dev, ctx->cur_dev_idx))
+                    {
+                      return fail_decode(ctx, OS_CONFIG_CONFLICT, "ref: order");
+                    }
+                }
             }
           memcpy(dst, &target, sizeof(const os_device_desc *));
           return OS_RESULT_OK;
@@ -1831,41 +2126,133 @@ static os_result dtb_init_and_reset_pools(decode_ctx *ctx, const os_platform_boo
   return OS_RESULT_OK;
 }
 
+static os_result copy_opt_root_str(decode_ctx *ctx, const fdt_node_ref *root,
+                                   const char *prop, const char **out_dst)
+{
+  const char *raw = NULL;
+  fdt_opt_status st = fdt_read_opt_str_prop(root, prop, &raw);
+
+  if (st == FDT_OPT_INVALID)
+    {
+      return fail_decode(ctx, OS_TYPE_MISMATCH, "dtb: root str");
+    }
+  if (st == FDT_OPT_OK && raw[0] != '\0')
+    {
+      const char *copied = arena_strdup(ctx, raw);
+      if (copied == NULL && ctx->arena_cap > 0u)
+        {
+          return fail_decode(ctx, OS_NO_MEMORY, "arena: full");
+        }
+      if (out_dst != NULL)
+        {
+          *out_dst = copied;
+        }
+    }
+  return OS_RESULT_OK;
+}
+
 static os_result decode_root_metadata(decode_ctx *ctx, const fdt_node_ref *root,
                                       os_dtb_decoded_meta *out_meta)
 {
   static const char *const k_props[] =
   {
-    "format-version", "crc32", "firmware-fingerprint", "compatible",
-    "board", "part", "architecture", "is-derived"
+    "format-version", "crc32", "firmware-fingerprint", "clock-hash",
+    "compatible", "board", "part", "architecture", "is-derived"
   };
   static const char *const k_children[] =
   {
     "memory-windows", "chosen", "aliases", "providers", "devices"
   };
-  const char *raw_board = NULL;
+  const uint8_t *ch_data = NULL;
+  uint32_t ch_len = 0u;
 
   OS_TRY(check_allowed_names(ctx, root, false, k_props, ARRAY_COUNT(k_props),
                              "unexpected property in DTB root node"));
   OS_TRY(check_allowed_names(ctx, root, true, k_children, ARRAY_COUNT(k_children),
                              "unexpected subnode in DTB root node"));
 
+  OS_TRY(copy_opt_root_str(ctx, root, "board",
+                           out_meta != NULL ? &out_meta->board_name : NULL));
+  OS_TRY(copy_opt_root_str(ctx, root, "part",
+                           out_meta != NULL ? &out_meta->part : NULL));
+  OS_TRY(copy_opt_root_str(ctx, root, "architecture",
+                           out_meta != NULL ? &out_meta->architecture : NULL));
+
+  if (fdt_get_prop(root, "clock-hash", &ch_data, &ch_len))
+    {
+      if (ch_len != OS_DTB_CLOCK_HASH_BYTES || ch_data == NULL)
+        {
+          return fail_decode(ctx, OS_TYPE_MISMATCH, "dtb: clock-hash");
+        }
+      if (out_meta != NULL)
+        {
+          memcpy(out_meta->clock_hash, ch_data, OS_DTB_CLOCK_HASH_BYTES);
+          out_meta->has_clock_hash = true;
+        }
+    }
+  return OS_RESULT_OK;
+}
+
+static os_result check_overlay_root_str_match(decode_ctx *ctx,
+                                              const fdt_node_ref *root,
+                                              const char *prop,
+                                              const char *base_val)
+{
+  const char *ov_val = NULL;
+  fdt_opt_status st = fdt_read_opt_str_prop(root, prop, &ov_val);
+
+  if (st == FDT_OPT_INVALID)
+    {
+      return fail_decode(ctx, OS_TYPE_MISMATCH, "overlay: root str");
+    }
+  if (base_val != NULL && base_val[0] != '\0')
+    {
+      if (st != FDT_OPT_OK || strcmp(ov_val, base_val) != 0)
+        {
+          return fail_decode(ctx, OS_TYPE_MISMATCH, "overlay: identity mismatch");
+        }
+    }
+  return OS_RESULT_OK;
+}
+
+static os_result decode_overlay_root_metadata(decode_ctx *ctx,
+                                              const fdt_node_ref *root)
+{
+  static const char *const k_props[] =
   {
-    fdt_opt_status bst = fdt_read_opt_str_prop(root, "board", &raw_board);
-    if (bst == FDT_OPT_INVALID)
-      {
-        return fail_decode(ctx, OS_TYPE_MISMATCH, "dtb: board");
-      }
-    if (bst == FDT_OPT_OK && raw_board[0] != '\0')
-      {
-        const char *copied = arena_strdup(ctx, raw_board);
-        if (copied == NULL && ctx->arena_cap > 0u)
-          {
-            return fail_decode(ctx, OS_NO_MEMORY, "arena: full");
-          }
-        if (out_meta != NULL) out_meta->board_name = copied;
-      }
-  }
+    "format-version", "crc32", "is-overlay", "clock-hash",
+    "compatible", "board", "part", "architecture"
+  };
+  static const char *const k_children[] =
+  {
+    "providers", "base-devices", "devices", "aliases"
+  };
+  const os_dtb_decoded_meta *bm = ctx->base_meta;
+  const uint8_t *ch_data = NULL;
+  uint32_t ch_len = 0u;
+  bool has_ch;
+
+  OS_TRY(check_allowed_names(ctx, root, false, k_props, ARRAY_COUNT(k_props),
+                             "unexpected property in overlay DTB root"));
+  OS_TRY(check_allowed_names(ctx, root, true, k_children, ARRAY_COUNT(k_children),
+                             "unexpected subnode in overlay DTB root"));
+
+  OS_TRY(check_overlay_root_str_match(ctx, root, "board", bm->board_name));
+  OS_TRY(check_overlay_root_str_match(ctx, root, "part", bm->part));
+  OS_TRY(check_overlay_root_str_match(ctx, root, "architecture", bm->architecture));
+
+  has_ch = fdt_get_prop(root, "clock-hash", &ch_data, &ch_len);
+  if (has_ch && (ch_len != OS_DTB_CLOCK_HASH_BYTES || ch_data == NULL))
+    {
+      return fail_decode(ctx, OS_TYPE_MISMATCH, "overlay: clock-hash");
+    }
+  if (bm->has_clock_hash)
+    {
+      if (!has_ch || memcmp(ch_data, bm->clock_hash, OS_DTB_CLOCK_HASH_BYTES) != 0)
+        {
+          return fail_decode(ctx, OS_TYPE_MISMATCH, "overlay: clock-hash mismatch");
+        }
+    }
   return OS_RESULT_OK;
 }
 
@@ -2061,7 +2448,8 @@ static os_result decode_providers_node(decode_ctx *ctx, const fdt_node_ref *root
           }
       }
 
-      if (resolve_provider_phandle(ctx, ph) != NULL || resolve_device_phandle(ctx, ph) != NULL)
+      if (resolve_provider_phandle(ctx, ph) != NULL ||
+          resolve_device_phandle_ex(ctx, ph, NULL, NULL) != NULL)
         {
           return fail_decode(ctx, OS_CONFIG_CONFLICT, "prov: dup ph");
         }
@@ -2091,6 +2479,108 @@ static os_result decode_providers_node(decode_ctx *ctx, const fdt_node_ref *root
   return OS_RESULT_OK;
 }
 
+static const os_device_desc *find_base_device_by_name(const decode_ctx *ctx,
+                                                      const char *name)
+{
+  uint32_t b;
+
+  if (ctx->boot_desc == NULL || ctx->boot_desc->devices == NULL ||
+      ctx->base_meta == NULL)
+    {
+      return NULL;
+    }
+
+  for (b = 0u; b < ctx->base_meta->device_count; b++)
+    {
+      const os_device_desc *bdev = &ctx->boot_desc->devices[b];
+      if (bdev->name != NULL && strcmp(bdev->name, name) == 0)
+        {
+          return bdev;
+        }
+    }
+  return NULL;
+}
+
+static os_result decode_base_devices_node(decode_ctx *ctx, const fdt_node_ref *root)
+{
+  static const char *const k_props[] = { "phandle", "family", "compatible" };
+  fdt_node_ref bd_node;
+  fdt_node_ref child;
+  const char *child_name = NULL;
+  uint32_t declared = 0u;
+  uint32_t cursor = 0u;
+  void *tmp = NULL;
+
+  if (!fdt_find_child(root, "base-devices", &bd_node))
+    {
+      return OS_RESULT_OK;
+    }
+
+  OS_TRY(fdt_read_counted_children(ctx, &bd_node, &declared, OS_INVALID_ARGUMENT,
+                                   "unexpected property in /base-devices",
+                                   "missing or mismatched /base-devices count"));
+  OS_TRY(dtb_alloc_array(ctx, declared, sizeof(decoded_base_dev_slot),
+                         &tmp, "base-devices OOM"));
+  ctx->base_devs = (decoded_base_dev_slot *)tmp;
+
+  while (fdt_next_child(&bd_node, &cursor, &child, &child_name))
+    {
+      uint32_t ph = 0u;
+      const char *fam_str = NULL;
+      const char *compat = NULL;
+      os_family_kind fam_kind = OS_FAMILY_NONE;
+      const os_family_entry *fam_entry = NULL;
+      uint32_t fam_idx = UINT32_MAX;
+      const os_device_desc *bdev;
+
+      if (fdt_count_children(&child) != 0u)
+        {
+          return fail_decode(ctx, OS_TYPE_MISMATCH, "base-dev: subnode");
+        }
+      OS_TRY(check_allowed_names(ctx, &child, false, k_props, ARRAY_COUNT(k_props),
+                                 "unexpected property in /base-devices entry"));
+
+      if (!is_valid_c_ident(child_name) ||
+          !fdt_read_u32_prop(&child, "phandle", &ph) || ph == 0u ||
+          !fdt_read_str_prop(&child, "family", &fam_str) || fam_str[0] == '\0' ||
+          !fdt_read_str_prop(&child, "compatible", &compat) || compat[0] == '\0')
+        {
+          return fail_decode(ctx, OS_INVALID_ARGUMENT, "base-dev: bad");
+        }
+
+      if (resolve_provider_phandle(ctx, ph) != NULL ||
+          resolve_device_phandle_ex(ctx, ph, NULL, NULL) != NULL)
+        {
+          return fail_decode(ctx, OS_CONFIG_CONFLICT, "base-dev: dup ph");
+        }
+
+      bdev = find_base_device_by_name(ctx, child_name);
+      if (bdev == NULL)
+        {
+          return fail_decode(ctx, OS_NOT_FOUND, "base-dev: missing");
+        }
+      if (os_device_state_load_acq(bdev) != OS_DEVICE_STATE_READY)
+        {
+          return fail_decode(ctx, OS_UNAVAILABLE, "base-dev: not ready");
+        }
+      if (!lookup_family_entry(ctx->boot_desc, fam_str, &fam_kind,
+                               &fam_entry, &fam_idx) ||
+          bdev->family != fam_kind)
+        {
+          return fail_decode(ctx, OS_TYPE_MISMATCH, "base-dev: fam");
+        }
+      if (bdev->compatible == NULL || strcmp(bdev->compatible, compat) != 0)
+        {
+          return fail_decode(ctx, OS_TYPE_MISMATCH, "base-dev: compat");
+        }
+
+      ctx->base_devs[ctx->base_dev_count].phandle = ph;
+      ctx->base_devs[ctx->base_dev_count].dev = bdev;
+      ctx->base_dev_count++;
+    }
+  return OS_RESULT_OK;
+}
+
 static os_result decode_one_device_identity(decode_ctx *ctx, const fdt_node_ref *child,
                                             const char *child_name)
 {
@@ -2102,7 +2592,7 @@ static os_result decode_one_device_identity(decode_ctx *ctx, const fdt_node_ref 
   static const char *const k_children[] = { "resources", "family-config", "hw-config" };
   const os_platform_boot_desc *bd = ctx->boot_desc;
   uint32_t idx = ctx->device_count;
-  os_device_desc *dev = &bd->devices[idx];
+  os_device_desc *dev = &ctx->dst_devices[idx];
   uint32_t ph = 0u;
   uint32_t init_lvl = 0u;
   const char *compat = NULL;
@@ -2128,7 +2618,20 @@ static os_result decode_one_device_identity(decode_ctx *ctx, const fdt_node_ref 
       return fail_decode(ctx, OS_INVALID_ARGUMENT, "dev: id");
     }
 
-  if (resolve_provider_phandle(ctx, ph) != NULL || resolve_device_phandle(ctx, ph) != NULL)
+  if (ctx->is_overlay)
+    {
+      if (init_lvl <= (uint32_t)OS_INIT_LEVEL_SOC_CORE)
+        {
+          return fail_decode(ctx, OS_TYPE_MISMATCH, "overlay: init-level");
+        }
+      if (find_base_device_by_name(ctx, child_name) != NULL)
+        {
+          return fail_decode(ctx, OS_CONFIG_CONFLICT, "overlay: dup base name");
+        }
+    }
+
+  if (resolve_provider_phandle(ctx, ph) != NULL ||
+      resolve_device_phandle_ex(ctx, ph, NULL, NULL) != NULL)
     {
       return fail_decode(ctx, OS_CONFIG_CONFLICT, "dev: dup ph");
     }
@@ -2148,6 +2651,12 @@ static os_result decode_one_device_identity(decode_ctx *ctx, const fdt_node_ref 
       return fail_decode(ctx, OS_NOT_FOUND, "dev: drv");
     }
 
+  if (ctx->is_overlay &&
+      (matched_drv->driver->flags & OS_DRIVER_FLAG_NO_OVERLAY) != 0u)
+    {
+      return fail_decode(ctx, OS_TYPE_MISMATCH, "overlay: no-overlay driver");
+    }
+
   {
     const char *drv_sym = NULL;
     fdt_opt_status ds_st = fdt_read_opt_str_prop(child, "driver-symbol", &drv_sym);
@@ -2159,34 +2668,63 @@ static os_result decode_one_device_identity(decode_ctx *ctx, const fdt_node_ref 
       }
   }
 
-  if (matched_drv->driver->priv_size > 0u)
-    {
-      uint8_t *pptr = NULL;
-      if (matched_drv->driver->priv_align == 0u)
-        {
-          return fail_decode(ctx, OS_ALIGNMENT_ERROR, "pool: align");
-        }
-      OS_TRY(pool_slot_alloc(ctx, matched_drv->priv_pool, matched_drv->priv_pool_cap,
-                             matched_drv->priv_stride, matched_drv->driver->priv_size,
-                             matched_drv->driver->priv_align, &ctx->drv_priv_used[d_idx],
-                             "driver priv_pool capacity exceeded", &pptr));
-      dev->drv_priv = (uintptr_t)pptr;
-    }
-
   if (!lookup_family_entry(bd, fam_str, &fam_kind, &matched_fam, &f_idx))
     {
       return fail_decode(ctx, OS_NOT_FOUND, "dev: fam");
     }
-  if (matched_fam != NULL && matched_fam->dev_stride > 0u)
+  if (matched_drv->family != fam_kind)
     {
-      if (matched_fam->dev_align == 0u)
+      return fail_decode(ctx, OS_TYPE_MISMATCH, "dev: drv/fam");
+    }
+
+  if (matched_drv->driver->priv_size > 0u)
+    {
+      uint8_t *pptr = NULL;
+      if (!is_pow2_size(matched_drv->driver->priv_align))
         {
           return fail_decode(ctx, OS_ALIGNMENT_ERROR, "pool: align");
         }
-      OS_TRY(pool_slot_alloc(ctx, matched_fam->dev_pool, matched_fam->dev_capacity,
-                             matched_fam->dev_stride, (size_t)matched_fam->dev_stride,
-                             matched_fam->dev_align, &ctx->fam_dev_used[f_idx],
-                             "family dev_pool capacity exceeded", &dev->runtime));
+      if (ctx->is_overlay)
+        {
+          pptr = arena_alloc(ctx, matched_drv->driver->priv_size,
+                             matched_drv->driver->priv_align);
+          if (pptr == NULL)
+            {
+              return fail_decode(ctx, OS_NO_MEMORY, "overlay: priv oom");
+            }
+        }
+      else
+        {
+          OS_TRY(pool_slot_alloc(ctx, matched_drv->priv_pool, matched_drv->priv_pool_cap,
+                                 matched_drv->priv_stride, matched_drv->driver->priv_size,
+                                 matched_drv->driver->priv_align, &ctx->drv_priv_used[d_idx],
+                                 "driver priv_pool capacity exceeded", &pptr));
+        }
+      dev->drv_priv = (uintptr_t)pptr;
+    }
+
+  if (matched_fam != NULL && matched_fam->dev_stride > 0u)
+    {
+      if (!is_pow2_size((size_t)matched_fam->dev_align))
+        {
+          return fail_decode(ctx, OS_ALIGNMENT_ERROR, "pool: align");
+        }
+      if (ctx->is_overlay)
+        {
+          dev->runtime = arena_alloc(ctx, (size_t)matched_fam->dev_stride,
+                                     (size_t)matched_fam->dev_align);
+          if (dev->runtime == NULL)
+            {
+              return fail_decode(ctx, OS_NO_MEMORY, "overlay: runtime oom");
+            }
+        }
+      else
+        {
+          OS_TRY(pool_slot_alloc(ctx, matched_fam->dev_pool, matched_fam->dev_capacity,
+                                 matched_fam->dev_stride, (size_t)matched_fam->dev_stride,
+                                 matched_fam->dev_align, &ctx->fam_dev_used[f_idx],
+                                 "family dev_pool capacity exceeded", &dev->runtime));
+        }
     }
 
   dev->name = arena_strdup(ctx, child_name);
@@ -2225,7 +2763,25 @@ static os_result decode_devices_pass1(decode_ctx *ctx, const fdt_node_ref *root)
   OS_TRY(fdt_read_counted_children(ctx, &devices_node, &declared, OS_INVALID_ARGUMENT,
                                    "unexpected property in /devices",
                                    "/devices child count != count property"));
-  if (declared > ctx->boot_desc->device_capacity)
+  if (ctx->is_overlay)
+    {
+      if (declared == 0u)
+        {
+          return fail_decode(ctx, OS_INVALID_ARGUMENT, "overlay: empty /devices");
+        }
+      if (declared > OS_PLATFORM_OVERLAY_MAX_DEVICES)
+        {
+          return fail_decode(ctx, OS_NO_MEMORY, "overlay: dev cap");
+        }
+      OS_TRY(dtb_alloc_array(ctx, declared, sizeof(os_device_desc),
+                             &tmp, "overlay devices OOM"));
+      ctx->overlay->devices = (os_device_desc *)tmp;
+      ctx->overlay->device_count = declared;
+      ctx->dst_devices = ctx->overlay->devices;
+      ctx->dst_device_cap = declared;
+      tmp = NULL;
+    }
+  else if (declared > ctx->dst_device_cap)
     {
       return fail_decode(ctx, OS_NO_MEMORY, "dev: cap");
     }
@@ -2240,14 +2796,47 @@ static os_result decode_devices_pass1(decode_ctx *ctx, const fdt_node_ref *root)
   return OS_RESULT_OK;
 }
 
+static os_result allocate_overlay_resources_pool(decode_ctx *ctx)
+{
+  uint32_t total = 0u;
+  uint32_t i;
+  void *tmp = NULL;
+
+  for (i = 0u; i < ctx->device_count; i++)
+    {
+      fdt_node_ref res_node;
+      uint32_t rcnt = 0u;
+
+      if (!fdt_find_child(&ctx->devices[i].node, "resources", &res_node))
+        {
+          return fail_decode(ctx, OS_INVALID_ARGUMENT, "res: missing");
+        }
+      OS_TRY(fdt_read_counted_children(ctx, &res_node, &rcnt, OS_INVALID_ARGUMENT,
+                                       "unexpected property in resources node",
+                                       "invalid device resources count"));
+      if (rcnt > UINT32_MAX - total)
+        {
+          return fail_decode(ctx, OS_NO_MEMORY, "res: overflow");
+        }
+      total += rcnt;
+    }
+
+  OS_TRY(dtb_alloc_array(ctx, total, sizeof(os_resource), &tmp, "overlay resources OOM"));
+  ctx->overlay->resources = (os_resource *)tmp;
+  ctx->overlay->resource_count = total;
+  ctx->dst_resources = ctx->overlay->resources;
+  ctx->dst_resource_cap = total;
+  return OS_RESULT_OK;
+}
+
 static os_result decode_device_resources(decode_ctx *ctx, const fdt_node_ref *dnode,
                                          os_device_desc *dev)
 {
   static const char *const k_props[] = { "provider", "kind", "config" };
   static const char *const k_children[] = { "config" };
-  const os_platform_boot_desc *bd = ctx->boot_desc;
   fdt_node_ref res_node;
   uint32_t res_count = 0u;
+  uint32_t irq_res_count = 0u;
   uint32_t r;
 
   if (!fdt_find_child(dnode, "resources", &res_node))
@@ -2257,12 +2846,12 @@ static os_result decode_device_resources(decode_ctx *ctx, const fdt_node_ref *dn
   OS_TRY(fdt_read_counted_children(ctx, &res_node, &res_count, OS_INVALID_ARGUMENT,
                                    "unexpected property in resources node",
                                    "invalid device resources count"));
-  if (res_count > bd->resource_capacity - ctx->res_used)
+  if (res_count > ctx->dst_resource_cap - ctx->res_used)
     {
       return fail_decode(ctx, OS_NO_MEMORY, "res: cap");
     }
 
-  dev->resources = res_count > 0u ? &bd->resource_pool[ctx->res_used] : NULL;
+  dev->resources = res_count > 0u ? &ctx->dst_resources[ctx->res_used] : NULL;
   dev->resource_count = res_count;
 
   for (r = 0u; r < res_count; r++)
@@ -2272,7 +2861,7 @@ static os_result decode_device_resources(decode_ctx *ctx, const fdt_node_ref *dn
       uint32_t rkind = 0u;
       const os_provider_entry *pe;
       uint8_t *rcfg = NULL;
-      os_resource *out_res = &bd->resource_pool[ctx->res_used++];
+      os_resource *out_res = &ctx->dst_resources[ctx->res_used++];
 
       if (!fdt_find_indexed_child(&res_node, r, &ritem))
         {
@@ -2306,18 +2895,39 @@ static os_result decode_device_resources(decode_ctx *ctx, const fdt_node_ref *dn
       out_res->provider = pe->provider;
       out_res->config = rcfg;
       out_res->config_size = (uint32_t)pe->provider->config_size;
+      if (out_res->kind == OS_RESOURCE_IRQ)
+        {
+          uint8_t max_irqs = dev->driver != NULL ? dev->driver->max_irqs : 0u;
+          irq_res_count++;
+          if (irq_res_count > (uint32_t)max_irqs)
+            {
+              return fail_decode(ctx, OS_CONFIG_CONFLICT, "dtb: irq count");
+            }
+        }
+      if (ctx->is_overlay && out_res->kind == OS_RESOURCE_DMA)
+        {
+          if (ctx->overlay->dma_resource_count == UINT32_MAX)
+            {
+              return fail_decode(ctx, OS_NO_MEMORY, "overlay: dma count overflow");
+            }
+          ctx->overlay->dma_resource_count++;
+        }
     }
   return OS_RESULT_OK;
 }
 
 static os_result decode_devices_pass2(decode_ctx *ctx)
 {
-  const os_platform_boot_desc *bd = ctx->boot_desc;
   uint32_t i;
+
+  if (ctx->is_overlay)
+    {
+      OS_TRY(allocate_overlay_resources_pool(ctx));
+    }
 
   for (i = 0u; i < ctx->device_count; i++)
     {
-      os_device_desc *dev = &bd->devices[i];
+      os_device_desc *dev = &ctx->dst_devices[i];
       const fdt_node_ref *dnode = &ctx->devices[i].node;
       {
         uint32_t parent_ph = 0u;
@@ -2325,11 +2935,14 @@ static os_result decode_devices_pass2(decode_ctx *ctx)
         if (pst != FDT_OPT_ABSENT)
           {
             const os_device_desc *parent_dev;
+            bool parent_is_ov = false;
+            uint32_t parent_ov_idx = 0u;
             if (pst == FDT_OPT_INVALID)
               {
                 return fail_decode(ctx, OS_TYPE_MISMATCH, "parent: ph");
               }
-            parent_dev = resolve_device_phandle(ctx, parent_ph);
+            parent_dev = resolve_device_phandle_ex(ctx, parent_ph,
+                                                   &parent_is_ov, &parent_ov_idx);
             if (parent_dev == NULL)
               {
                 return fail_decode(ctx, OS_NOT_FOUND, "parent: ph");
@@ -2338,39 +2951,64 @@ static os_result decode_devices_pass2(decode_ctx *ctx)
               {
                 return fail_decode(ctx, OS_CONFIG_CONFLICT, "parent: self");
               }
+            if (ctx->is_overlay)
+              {
+                if (parent_is_ov)
+                  {
+                    if (!overlay_order_precedes(parent_dev, parent_ov_idx, dev, i))
+                      {
+                        return fail_decode(ctx, OS_CONFIG_CONFLICT, "parent: order");
+                      }
+                  }
+                else
+                  {
+                    if (parent_dev->init_level > dev->init_level)
+                      {
+                        return fail_decode(ctx, OS_CONFIG_CONFLICT, "parent: level");
+                      }
+                    if (is_usb_function_family(dev->family))
+                      {
+                        return fail_decode(ctx, OS_CONFIG_CONFLICT, "usb: base parent");
+                      }
+                  }
+              }
             dev->parent = parent_dev;
           }
       }
     }
 
-  for (i = 0u; i < ctx->device_count; i++)
+  if (!ctx->is_overlay)
     {
-      const os_device_desc *dev = &bd->devices[i];
-      const os_device_desc *cur = dev->parent;
-      uint32_t hops = 0u;
+      for (i = 0u; i < ctx->device_count; i++)
+        {
+          const os_device_desc *dev = &ctx->dst_devices[i];
+          const os_device_desc *cur = dev->parent;
+          uint32_t hops = 0u;
 
-      if (cur != NULL && cur->init_level > dev->init_level)
-        {
-          return fail_decode(ctx, OS_CONFIG_CONFLICT, "parent: level");
-        }
-      while (cur != NULL)
-        {
-          if (cur == dev || hops >= ctx->device_count)
+          if (cur != NULL && cur->init_level > dev->init_level)
             {
-              return fail_decode(ctx, OS_CONFIG_CONFLICT, "parent: cycle");
+              return fail_decode(ctx, OS_CONFIG_CONFLICT, "parent: level");
             }
-          cur = cur->parent;
-          hops++;
+          while (cur != NULL)
+            {
+              if (cur == dev || hops >= ctx->device_count)
+                {
+                  return fail_decode(ctx, OS_CONFIG_CONFLICT, "parent: cycle");
+                }
+              cur = cur->parent;
+              hops++;
+            }
         }
     }
 
   for (i = 0u; i < ctx->device_count; i++)
     {
-      os_device_desc *dev = &bd->devices[i];
+      os_device_desc *dev = &ctx->dst_devices[i];
       const fdt_node_ref *dnode = &ctx->devices[i].node;
       const os_driver_entry *drv = ctx->devices[i].drv_entry;
       const os_family_entry *fam = ctx->devices[i].fam_entry;
 
+      ctx->cur_dev_idx = i;
       ctx->cur_dev_family = dev->family;
       OS_TRY(decode_device_resources(ctx, dnode, dev));
       OS_TRY(decode_optional_or_struct_node(
@@ -2439,6 +3077,12 @@ static os_result decode_aliases_node(decode_ctx *ctx, const fdt_node_ref *root)
             if (target->family != ae->family)
               {
                 return fail_decode(ctx, OS_TYPE_MISMATCH, "alias: fam");
+              }
+            if (ae->compatible != NULL && ae->compatible[0] != '\0' &&
+                (target->compatible == NULL ||
+                 strcmp(target->compatible, ae->compatible) != 0))
+              {
+                return fail_decode(ctx, OS_TYPE_MISMATCH, "alias: compat");
               }
             ae->target = target;
           }
@@ -2520,9 +3164,14 @@ static os_result dtb_decode_into_pools_impl(decode_ctx *ctx, const uint8_t *blob
   fdt_view view;
   fdt_node_ref root;
 
+  ctx->dst_devices = boot_desc->devices;
+  ctx->dst_device_cap = boot_desc->device_capacity;
+  ctx->dst_resources = boot_desc->resource_pool;
+  ctx->dst_resource_cap = boot_desc->resource_capacity;
+
   OS_TRY(dtb_validate_boot_desc_pools(ctx, boot_desc));
   OS_TRY(dtb_check_and_open(ctx, blob, blob_bytes, boot_desc->expected_fingerprint,
-                            NULL, &view, &root));
+                            false, NULL, &view, &root));
   OS_TRY(dtb_init_and_reset_pools(ctx, boot_desc));
   OS_TRY(decode_root_metadata(ctx, &root, out_meta));
   OS_TRY(decode_memory_windows_node(ctx, &root, out_meta));
@@ -2533,6 +3182,483 @@ static os_result dtb_decode_into_pools_impl(decode_ctx *ctx, const uint8_t *blob
   OS_TRY(decode_chosen_node(ctx, &root, out_meta));
 
   if (out_meta != NULL) out_meta->device_count = ctx->device_count;
+  return OS_RESULT_OK;
+}
+
+static bool is_valid_alias_name(const char *s)
+{
+  const unsigned char *p;
+
+  if (s == NULL || s[0] == '\0')
+    {
+      return false;
+    }
+
+  for (p = (const unsigned char *)s; *p != '\0'; p++)
+    {
+      if (*p < 0x21u || *p > 0x7Eu || *p == (unsigned char)'/')
+        {
+          return false;
+        }
+    }
+
+  return true;
+}
+
+static os_result decode_overlay_aliases_node(decode_ctx *ctx,
+                                             const fdt_node_ref *root)
+{
+  const os_platform_boot_desc *bd = ctx->boot_desc;
+  fdt_node_ref aliases_node;
+  uint32_t cursor = 0u;
+  uint32_t bind_cnt = 0u;
+  uint32_t new_cnt = 0u;
+  const char *aname = NULL;
+  const uint8_t *adata = NULL;
+  uint32_t alen = 0u;
+  void *tmp = NULL;
+
+  if (!fdt_find_child(root, "aliases", &aliases_node))
+    {
+      return OS_RESULT_OK;
+    }
+  if (fdt_count_children(&aliases_node) != 0u)
+    {
+      return fail_decode(ctx, OS_INVALID_ARGUMENT, "overlay: /aliases subnode");
+    }
+
+  while (fdt_next_prop(&aliases_node, &cursor, &aname, &adata, &alen))
+    {
+      bool found_base = false;
+      uint32_t b;
+
+      if (!is_valid_alias_name(aname))
+        {
+          return fail_decode(ctx, OS_INVALID_ARGUMENT, "overlay alias: name");
+        }
+      if (!is_clean_cstring(adata, alen))
+        {
+          return fail_decode(ctx, OS_TYPE_MISMATCH, "overlay alias: str");
+        }
+      for (b = 0u; b < bd->alias_count; b++)
+        {
+          if (bd->aliases[b].alias != NULL &&
+              strcmp(bd->aliases[b].alias, aname) == 0)
+            {
+              found_base = true;
+              break;
+            }
+        }
+      if (found_base) bind_cnt++;
+      else new_cnt++;
+    }
+
+  OS_TRY(dtb_alloc_array(ctx, bind_cnt, sizeof(os_overlay_base_alias_bind),
+                         &tmp, "overlay alias binds OOM"));
+  ctx->overlay->base_alias_binds = (os_overlay_base_alias_bind *)tmp;
+  tmp = NULL;
+
+  OS_TRY(dtb_alloc_array(ctx, new_cnt, sizeof(os_alias_entry),
+                         &tmp, "overlay aliases OOM"));
+  ctx->overlay->aliases = (os_alias_entry *)tmp;
+
+  cursor = 0u;
+  bind_cnt = 0u;
+  new_cnt = 0u;
+  while (fdt_next_prop(&aliases_node, &cursor, &aname, &adata, &alen))
+    {
+      const os_device_desc *target = find_decoded_device(
+        ctx, (const char *)adata, NULL);
+      bool found_base = false;
+      uint32_t b;
+
+      if (target == NULL)
+        {
+          return fail_decode(ctx, OS_NOT_FOUND, "overlay alias: target");
+        }
+
+      for (b = 0u; b < bd->alias_count; b++)
+        {
+          const os_alias_entry *ae = &bd->aliases[b];
+          if (ae->alias != NULL && strcmp(ae->alias, aname) == 0)
+            {
+              if (ae->target != NULL || !ae->optional)
+                {
+                  return fail_decode(ctx, OS_CONFIG_CONFLICT, "overlay alias: bound");
+                }
+              if (target->family != ae->family)
+                {
+                  return fail_decode(ctx, OS_TYPE_MISMATCH, "overlay alias: fam");
+                }
+              if (ae->compatible != NULL && ae->compatible[0] != '\0' &&
+                  (target->compatible == NULL ||
+                   strcmp(target->compatible, ae->compatible) != 0))
+                {
+                  return fail_decode(ctx, OS_TYPE_MISMATCH, "overlay alias: compat");
+                }
+              ctx->overlay->base_alias_binds[bind_cnt].base_index = b;
+              ctx->overlay->base_alias_binds[bind_cnt].target = target;
+              bind_cnt++;
+              found_base = true;
+              break;
+            }
+        }
+
+      if (!found_base)
+        {
+          const os_device_desc *other;
+          const char *dup_alias;
+          os_alias_entry *entry;
+
+          if (find_base_device_by_name(ctx, aname) != NULL)
+            {
+              return fail_decode(ctx, OS_CONFIG_CONFLICT, "overlay alias: base dev");
+            }
+          other = find_decoded_device(ctx, aname, NULL);
+          if (other != NULL && other != target)
+            {
+              return fail_decode(ctx, OS_CONFIG_CONFLICT, "overlay alias: dev name");
+            }
+          dup_alias = arena_strdup(ctx, aname);
+          if (dup_alias == NULL)
+            {
+              return fail_decode(ctx, OS_NO_MEMORY, "overlay: arena oom");
+            }
+          entry = &ctx->overlay->aliases[new_cnt++];
+          entry->alias = dup_alias;
+          entry->family = target->family;
+          entry->optional = true;
+          entry->target = target;
+          entry->compatible = (target->family == OS_FAMILY_NONE)
+                                ? target->compatible
+                                : NULL;
+        }
+    }
+
+  ctx->overlay->base_alias_bind_count = bind_cnt;
+  ctx->overlay->alias_count = new_cnt;
+  return OS_RESULT_OK;
+}
+
+static os_result validate_overlay_dev_base_alias_collisions(decode_ctx *ctx)
+{
+  const os_platform_boot_desc *bd = ctx->boot_desc;
+  const os_overlay_bundle *ov = ctx->overlay;
+  uint32_t i;
+
+  if (bd->aliases == NULL || bd->alias_count == 0u)
+    {
+      return OS_RESULT_OK;
+    }
+
+  for (i = 0u; i < ctx->device_count; i++)
+    {
+      const os_device_desc *ov_dev = &ctx->dst_devices[i];
+      uint32_t b;
+
+      if (ov_dev->name == NULL)
+        {
+          continue;
+        }
+
+      for (b = 0u; b < bd->alias_count; b++)
+        {
+          const os_alias_entry *ae = &bd->aliases[b];
+
+          if (ae->alias != NULL && strcmp(ae->alias, ov_dev->name) == 0)
+            {
+              bool self_bound = false;
+
+              if (ae->target == NULL && ov->base_alias_binds != NULL)
+                {
+                  uint32_t k;
+
+                  for (k = 0u; k < ov->base_alias_bind_count; k++)
+                    {
+                      if (ov->base_alias_binds[k].base_index == b &&
+                          ov->base_alias_binds[k].target == ov_dev)
+                        {
+                          self_bound = true;
+                          break;
+                        }
+                    }
+                }
+
+              if (!self_bound)
+                {
+                  return fail_decode(ctx, OS_CONFIG_CONFLICT,
+                                     "overlay: dev/base alias");
+                }
+            }
+        }
+    }
+
+  return OS_RESULT_OK;
+}
+
+static bool resource_conflicts_with_device(const os_resource *res,
+                                           const os_device_desc *peer)
+{
+  uint32_t pr;
+
+  if (peer == NULL || peer->resources == NULL)
+    {
+      return false;
+    }
+  for (pr = 0u; pr < peer->resource_count; pr++)
+    {
+      const os_resource *pres = &peer->resources[pr];
+      if (pres->provider == res->provider &&
+          res->provider->conflicts(res->provider, pres->config, res->config))
+        {
+          return true;
+        }
+    }
+  return false;
+}
+
+static uintptr_t device_exclusive_mmio(const os_device_desc *dev)
+{
+  if (dev == NULL || dev->driver == NULL ||
+      dev->driver->exclusive_mmio_base == NULL)
+    {
+      return 0u;
+    }
+  return dev->driver->exclusive_mmio_base(dev->hw_config);
+}
+
+static os_result validate_overlay_conflicts(decode_ctx *ctx)
+{
+  const os_device_desc *base_devs = ctx->boot_desc->devices;
+  uint32_t base_cnt = ctx->base_meta->device_count;
+  const os_device_desc *ov_devs = ctx->overlay->devices;
+  uint32_t ov_cnt = ctx->overlay->device_count;
+  uint32_t i;
+
+  /* Layer 3: provider->validate_config and provider->conflicts
+   * (intra-device r_a < r_b, cross-overlay j < i, and READY base devices).
+   */
+  for (i = 0u; i < ov_cnt; i++)
+    {
+      const os_device_desc *dev = &ov_devs[i];
+      uint32_t r;
+
+      for (r = 0u; r < dev->resource_count; r++)
+        {
+          const os_resource *res = &dev->resources[r];
+          uint32_t ra;
+          uint32_t j;
+          uint32_t b;
+
+          if (res->provider == NULL)
+            {
+              continue;
+            }
+          if (res->provider->validate_config != NULL &&
+              !res->provider->validate_config(res->provider, res->config))
+            {
+              return fail_decode(ctx, OS_INVALID_ARGUMENT,
+                                 "overlay: invalid provider config");
+            }
+          if (res->provider->conflicts == NULL)
+            {
+              continue;
+            }
+
+          for (ra = 0u; ra < r; ra++)
+            {
+              const os_resource *prev = &dev->resources[ra];
+              if (prev->provider == res->provider &&
+                  res->provider->conflicts(res->provider,
+                                           prev->config, res->config))
+                {
+                  return fail_decode(ctx, OS_CONFIG_CONFLICT,
+                                     "overlay: intra-dev resource conflict");
+                }
+            }
+
+          for (j = 0u; j < i; j++)
+            {
+              if (resource_conflicts_with_device(res, &ov_devs[j]))
+                {
+                  return fail_decode(ctx, OS_CONFIG_CONFLICT,
+                                     "overlay: resource conflict");
+                }
+            }
+
+          if (base_devs != NULL)
+            {
+              for (b = 0u; b < base_cnt; b++)
+                {
+                  if (os_device_state_load_acq(&base_devs[b]) ==
+                        OS_DEVICE_STATE_READY &&
+                      resource_conflicts_with_device(res, &base_devs[b]))
+                    {
+                      return fail_decode(ctx, OS_CONFIG_CONFLICT,
+                                         "overlay: base resource conflict");
+                    }
+                }
+            }
+        }
+    }
+
+  /* Layer 4: cross-driver exclusive MMIO controller base check. */
+  for (i = 0u; i < ov_cnt; i++)
+    {
+      uintptr_t mmio = device_exclusive_mmio(&ov_devs[i]);
+      uint32_t j;
+      uint32_t b;
+
+      if (mmio == 0u)
+        {
+          continue;
+        }
+      for (j = 0u; j < i; j++)
+        {
+          if (device_exclusive_mmio(&ov_devs[j]) == mmio)
+            {
+              return fail_decode(ctx, OS_CONFIG_CONFLICT,
+                                 "overlay: mmio conflict");
+            }
+        }
+      if (base_devs != NULL)
+        {
+          for (b = 0u; b < base_cnt; b++)
+            {
+              if (os_device_state_load_acq(&base_devs[b]) ==
+                    OS_DEVICE_STATE_READY &&
+                  device_exclusive_mmio(&base_devs[b]) == mmio)
+                {
+                  return fail_decode(ctx, OS_CONFIG_CONFLICT,
+                                     "overlay: base mmio conflict");
+                }
+            }
+        }
+    }
+
+  return OS_RESULT_OK;
+}
+
+static os_result dtb_decode_overlay_impl(decode_ctx *ctx, const uint8_t *blob,
+                                         uint32_t blob_bytes)
+{
+  fdt_view view;
+  fdt_node_ref root;
+
+  ctx->memory_windows = ctx->boot_desc->memory_windows;
+  ctx->memory_window_count = ctx->boot_desc->memory_window_count;
+
+  OS_TRY(dtb_check_and_open(ctx, blob, blob_bytes, NULL, true,
+                            NULL, &view, &root));
+  OS_TRY(decode_overlay_root_metadata(ctx, &root));
+  OS_TRY(decode_providers_node(ctx, &root));
+  OS_TRY(decode_base_devices_node(ctx, &root));
+  OS_TRY(decode_devices_pass1(ctx, &root));
+  OS_TRY(decode_devices_pass2(ctx));
+  OS_TRY(decode_overlay_aliases_node(ctx, &root));
+  OS_TRY(validate_overlay_dev_base_alias_collisions(ctx));
+  OS_TRY(validate_overlay_conflicts(ctx));
+  return OS_RESULT_OK;
+}
+
+void os_overlay_bundle_free(os_overlay_bundle *bundle)
+{
+  if (bundle == NULL)
+    {
+      return;
+    }
+
+  while (bundle->storage_buf_count > 0u)
+    {
+      os_overlay_storage_alloc *sb =
+        &bundle->storage_bufs[--bundle->storage_buf_count];
+      if (sb->ptr == NULL)
+        {
+          continue;
+        }
+#ifdef CONFIG_OS_DMA
+      if (sb->is_dma_alloc)
+        {
+          (void)os_dma_free(sb->ptr);
+        }
+      else
+#endif
+        {
+          os_typed_free_aligned(sb->ptr);
+        }
+    }
+
+  os_typed_free(bundle->storage_bufs);
+  while (bundle->arena_head != NULL)
+    {
+      overlay_arena_chunk *next = bundle->arena_head->next;
+      os_typed_free(bundle->arena_head);
+      bundle->arena_head = next;
+    }
+  os_typed_free(bundle->base_alias_binds);
+  os_typed_free(bundle->aliases);
+  os_typed_free(bundle->resources);
+  os_typed_free(bundle->devices);
+  os_typed_free(bundle);
+}
+
+os_result os_dtb_decode_overlay(const uint8_t *blob, uint32_t blob_bytes,
+                                const os_platform_boot_desc *base_boot_desc,
+                                const os_dtb_decoded_meta *base_meta,
+                                os_overlay_bundle **out_bundle,
+                                char *err_buf, size_t err_cap)
+{
+  decode_ctx *ctx;
+  os_overlay_bundle *bundle;
+  os_result res;
+
+  if (err_buf != NULL && err_cap > 0u) err_buf[0] = '\0';
+  if (out_bundle != NULL) *out_bundle = NULL;
+
+  if (blob == NULL || base_boot_desc == NULL || base_meta == NULL ||
+      out_bundle == NULL)
+    {
+      if (err_buf != NULL && err_cap > 0u)
+        {
+          snprintf(err_buf, err_cap, "overlay: null arg");
+        }
+      return os_plat_res(OS_INVALID_ARGUMENT);
+    }
+
+  ctx = (decode_ctx *)os_typed_zalloc(sizeof(decode_ctx));
+  bundle = (os_overlay_bundle *)os_typed_zalloc(sizeof(os_overlay_bundle));
+  if (ctx == NULL || bundle == NULL)
+    {
+      os_typed_free(ctx);
+      os_typed_free(bundle);
+      if (err_buf != NULL && err_cap > 0u)
+        {
+          snprintf(err_buf, err_cap, "overlay: oom");
+        }
+      return os_plat_res(OS_NO_MEMORY);
+    }
+
+  ctx->is_overlay = true;
+  ctx->boot_desc = base_boot_desc;
+  ctx->base_meta = base_meta;
+  ctx->overlay = bundle;
+  ctx->err_buf = err_buf;
+  ctx->err_cap = err_cap;
+
+  res = dtb_decode_overlay_impl(ctx, blob, blob_bytes);
+
+  os_typed_free(ctx->devices);
+  os_typed_free(ctx->base_devs);
+  os_typed_free(ctx->providers);
+  os_typed_free(ctx);
+
+  if (res.code != OS_OK)
+    {
+      os_overlay_bundle_free(bundle);
+      return res;
+    }
+
+  *out_bundle = bundle;
   return OS_RESULT_OK;
 }
 

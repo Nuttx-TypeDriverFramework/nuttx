@@ -575,8 +575,21 @@ static os_result dummy_probe(const os_device_desc *d, const uint8_t *c)
          (os_result){ OS_INVALID_ARGUMENT, OS_DOMAIN_UART, 0u, 0u };
 }
 
-static const os_driver g_dummy_drv = { "dummy_uart", dummy_probe, 0u, 1u, 0u, 0u };
-static const os_driver_entry g_drv_entries[1] = { { "test,uart", &g_dummy_drv, NULL, 0u, NULL, 0u, 0u } };
+static const os_driver g_dummy_drv =
+{
+  .name = "dummy_uart",
+  .probe = dummy_probe,
+  .hw_config_size = 0u,
+  .hw_config_align = 1u,
+  .priv_size = 0u,
+  .priv_align = 0u,
+  .exclusive_mmio_base = NULL,
+  .flags = 0u
+};
+static const os_driver_entry g_drv_entries[1] =
+{
+  { .compatible = "test,uart", .driver = &g_dummy_drv, .family = OS_FAMILY_UART }
+};
 static const os_family_entry g_fam_entries[1] =
 {
   {
@@ -796,9 +809,9 @@ static void setup_mock_platform(os_uart_delimiter delim, uint32_t max_pkt, bool 
     crc ^= UINT32_C(0xFFFFFFFF);
     WB32(blob + crc_off, crc);
 
-    g_aliases[0] = (os_alias_entry){ "debug", OS_FAMILY_UART, false, NULL };
-    g_aliases[1] = (os_alias_entry){ "delim", OS_FAMILY_UART, false, NULL };
-    g_aliases[2] = (os_alias_entry){ "unmapped_opt", OS_FAMILY_UART, true, NULL };
+    g_aliases[0] = (os_alias_entry){ .alias = "debug",        .family = OS_FAMILY_UART, .optional = false, .target = NULL, .compatible = NULL };
+    g_aliases[1] = (os_alias_entry){ .alias = "delim",        .family = OS_FAMILY_UART, .optional = false, .target = NULL, .compatible = NULL };
+    g_aliases[2] = (os_alias_entry){ .alias = "unmapped_opt", .family = OS_FAMILY_UART, .optional = true,  .target = NULL, .compatible = NULL };
 
     memset(&bd, 0, sizeof(bd));
     bd.drivers = g_drv_entries;

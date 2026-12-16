@@ -1,4 +1,5 @@
 using CSConfig.Config;
+using CSConfig.Hardware;
 using CSConfig.Runtime;
 
 namespace CSConfig.Hosting;
@@ -111,6 +112,7 @@ public interface IFirmwareGenerator
     void Invalidate(IWorkspaceSession workspace);
     string ComputeInputsDigest(IWorkspaceSession workspace);
     string DecodeDtbToJson(byte[] dtbBytes);
+    IDtbCompilePolicy? CreateDtbCompilePolicy() => null;
 }
 
 public interface ISourceOriginMapper : ISourceOriginResolver

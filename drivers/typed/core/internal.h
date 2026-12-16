@@ -162,6 +162,8 @@ bool os_typed_in_bad_thread_context(void);
 void *os_typed_malloc(size_t size);
 void *os_typed_zalloc(size_t size);
 void os_typed_free(void *ptr);
+void *os_typed_zalloc_aligned(size_t bytes, size_t align);
+void os_typed_free_aligned(void *ptr);
 
 void os_typed_force_wait_backoff(void);
 void os_typed_mutex_lock_force(mutex_t *m);

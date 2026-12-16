@@ -42,7 +42,7 @@ internal static class AliasCollector
         {
             if (string.IsNullOrWhiteSpace(rawAlias))
                 throw new InvalidDataException($"{src.File}:{src.Member} OSCFG_TOPOLOGY: Alias name must not be empty.");
-            if (!IsValidAliasName(rawAlias))
+            if (!HardwareDiagnostics.IsValidAliasName(rawAlias))
             {
                 throw new InvalidDataException(
                     $"{src.File}:{src.Member} OSCFG_TOPOLOGY: Alias name '{rawAlias}' must be non-empty printable ASCII without whitespace or '/'.");
@@ -79,6 +79,11 @@ internal static class AliasCollector
                 throw new InvalidDataException($"{optSrc.File}:{optSrc.Member} OSCFG_TOPOLOGY: Optional alias '{optAlias}' must specify a FamilyRef.");
             if (!optionalFamilyByAlias.TryAdd(optAlias, optFamily))
                 throw new InvalidDataException($"{optSrc.File}:{optSrc.Member} OSCFG_TOPOLOGY: Duplicate firmware alias '{optAlias}'.");
+            if (!mainPlatform.Aliases.ContainsKey(optAlias) && devicesByName.ContainsKey(optAlias))
+            {
+                throw new InvalidDataException(
+                    $"{optSrc.File}:{optSrc.Member} OSCFG_CONFLICT: Optional alias '{optAlias}' collides with base board device '{optAlias}'; use Alias.Optional(\"{optAlias}\", \"{optAlias}\") in Aliases or rename the device/alias.");
+            }
         }
 
         foreach (var entry in mainPlatform.Aliases)
@@ -95,7 +100,7 @@ internal static class AliasCollector
             if (string.IsNullOrWhiteSpace(alias))
                 throw new InvalidDataException($"{reqSrc.File}:{reqSrc.Member} OSCFG_TOPOLOGY: Alias name must not be empty.");
 
-            if (entry.Optionality == AliasOptionality.Unspecified)
+            if (entry.Optionality is not (AliasOptionality.Required or AliasOptionality.Optional))
             {
                 throw new InvalidDataException(
                     $"{reqSrc.File}:{reqSrc.Member} OSCFG_TOPOLOGY: Main board alias '{alias}' must use Alias.Required or Alias.Optional.");
@@ -132,9 +137,6 @@ internal static class AliasCollector
         specs.Sort((a, b) => StringComparer.Ordinal.Compare(a.AliasName, b.AliasName));
         return specs;
     }
-
-    public static bool IsValidAliasName(string? alias) =>
-        !string.IsNullOrEmpty(alias) && alias.All(static c => c is >= '!' and <= '~' and not '/');
 
     public static string ToSnakeIdentifier(string raw)
     {

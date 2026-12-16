@@ -285,8 +285,9 @@ public abstract class BoardDefinition
     public static bool HasShadowedClock(Type boardType) =>
         HasShadowedMember(boardType, nameof(Clock));
 
-    private static bool IsDerivedBoardSubtype(Type boardType)
+    public static bool IsDerivedBoardType(Type boardType)
     {
+        ArgumentNullException.ThrowIfNull(boardType);
         for (Type? cur = boardType.BaseType; cur != null && cur != typeof(object); cur = cur.BaseType)
         {
             if (cur.IsGenericType && cur.GetGenericTypeDefinition() == typeof(DerivedBoard<>))
@@ -298,7 +299,7 @@ public abstract class BoardDefinition
     private static bool HasShadowedMember(Type boardType, string memberName)
     {
         ArgumentNullException.ThrowIfNull(boardType);
-        bool isDerived = IsDerivedBoardSubtype(boardType);
+        bool isDerived = IsDerivedBoardType(boardType);
         const BindingFlags flags = BindingFlags.Instance | BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly;
 
         for (Type? current = boardType;

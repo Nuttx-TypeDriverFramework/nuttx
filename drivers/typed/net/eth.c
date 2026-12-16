@@ -1060,7 +1060,8 @@ os_eth_dev *os_eth_find_by_device(const os_device_desc *dev)
   irqstate_t flags;
   bool live;
 
-  if (dev == NULL || dev->family != OS_FAMILY_ETH || dev->runtime == NULL)
+  if (dev == NULL || dev->family != OS_FAMILY_ETH || dev->runtime == NULL ||
+      os_device_state_load_acq(dev) != OS_DEVICE_STATE_READY)
     {
       return NULL;
     }

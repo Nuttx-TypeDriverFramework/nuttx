@@ -582,18 +582,32 @@ static os_result mock_stream_probe(const os_device_desc *d, const uint8_t *c)
 
 static const os_driver g_mock_adc_drv =
 {
-  "mock_adc", mock_adc_probe, 0u, 1u, 0u, 0u
+  .name = "mock_adc",
+  .probe = mock_adc_probe,
+  .hw_config_size = 0u,
+  .hw_config_align = 1u,
+  .priv_size = 0u,
+  .priv_align = 0u,
+  .exclusive_mmio_base = NULL,
+  .flags = 0u
 };
 
 static const os_driver g_mock_stream_drv =
 {
-  "mock_adc_stream", mock_stream_probe, 0u, 1u, 0u, 0u
+  .name = "mock_adc_stream",
+  .probe = mock_stream_probe,
+  .hw_config_size = 0u,
+  .hw_config_align = 1u,
+  .priv_size = 0u,
+  .priv_align = 0u,
+  .exclusive_mmio_base = NULL,
+  .flags = 0u
 };
 
 static const os_driver_entry g_drv_entries[2] =
 {
-  { "test,adc",        &g_mock_adc_drv,    NULL, 0u, NULL, 0u, 0u },
-  { "test,adc-stream", &g_mock_stream_drv, NULL, 0u, NULL, 0u, 0u }
+  { .compatible = "test,adc",        .driver = &g_mock_adc_drv,    .family = OS_FAMILY_ADC },
+  { .compatible = "test,adc-stream", .driver = &g_mock_stream_drv, .family = OS_FAMILY_ADC_STREAM }
 };
 
 static const os_family_entry g_fam_entries[2] =
@@ -886,14 +900,14 @@ static int setup_mock_adc_platform(void)
     WB32(blob + crc_off, crc);
 #undef WB32
 
-    g_aliases[0] = (os_alias_entry){ "se12",        OS_FAMILY_ADC,        false, NULL };
-    g_aliases[1] = (os_alias_entry){ "diff16",      OS_FAMILY_ADC,        false, NULL };
-    g_aliases[2] = (os_alias_entry){ "grp3",        OS_FAMILY_ADC,        false, NULL };
-    g_aliases[3] = (os_alias_entry){ "vrefint",     OS_FAMILY_ADC,        false, NULL };
-    g_aliases[4] = (os_alias_entry){ "chip_temp",   OS_FAMILY_ADC,        false, NULL };
-    g_aliases[5] = (os_alias_entry){ "wave_in",     OS_FAMILY_ADC_STREAM, false, NULL };
-    g_aliases[6] = (os_alias_entry){ "opt_adc",     OS_FAMILY_ADC,        true,  NULL };
-    g_aliases[7] = (os_alias_entry){ "opt_stream",  OS_FAMILY_ADC_STREAM, true,  NULL };
+    g_aliases[0] = (os_alias_entry){ .alias = "se12",       .family = OS_FAMILY_ADC,        .optional = false, .target = NULL, .compatible = NULL };
+    g_aliases[1] = (os_alias_entry){ .alias = "diff16",     .family = OS_FAMILY_ADC,        .optional = false, .target = NULL, .compatible = NULL };
+    g_aliases[2] = (os_alias_entry){ .alias = "grp3",       .family = OS_FAMILY_ADC,        .optional = false, .target = NULL, .compatible = NULL };
+    g_aliases[3] = (os_alias_entry){ .alias = "vrefint",    .family = OS_FAMILY_ADC,        .optional = false, .target = NULL, .compatible = NULL };
+    g_aliases[4] = (os_alias_entry){ .alias = "chip_temp",  .family = OS_FAMILY_ADC,        .optional = false, .target = NULL, .compatible = NULL };
+    g_aliases[5] = (os_alias_entry){ .alias = "wave_in",    .family = OS_FAMILY_ADC_STREAM, .optional = false, .target = NULL, .compatible = NULL };
+    g_aliases[6] = (os_alias_entry){ .alias = "opt_adc",    .family = OS_FAMILY_ADC,        .optional = true,  .target = NULL, .compatible = NULL };
+    g_aliases[7] = (os_alias_entry){ .alias = "opt_stream", .family = OS_FAMILY_ADC_STREAM, .optional = true,  .target = NULL, .compatible = NULL };
 
     memset(&bd, 0, sizeof(bd));
     bd.drivers            = g_drv_entries;

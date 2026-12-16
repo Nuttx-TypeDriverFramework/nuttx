@@ -37,15 +37,20 @@ static uint64_t g_stub_clock_hz;
 static uint32_t g_stub_boot_flags;
 static const os_device_desc *g_stub_devices;
 static uint32_t g_stub_device_count;
+static uint32_t g_stub_ov_device_count;
+static uint32_t g_stub_ov_alias_count;
 static const os_device_desc *g_stub_console;
 static const char *g_stub_last_error;
+static const char *g_stub_last_overlay_error;
 static const os_memory_window *g_stub_boot_windows;
 static uint32_t g_stub_boot_window_count;
 static const os_memory_topology *g_stub_live_topo;
 
 static os_platform_boot_desc g_bd;
 static os_device_desc g_devs[24];
+static os_device_desc g_ov_devs[8];
 static os_alias_entry g_aliases[16];
+static os_alias_entry g_ov_aliases[8];
 static os_family_entry g_families[8];
 static os_memory_window g_windows[10];
 static os_memory_topology g_topo;
@@ -54,7 +59,7 @@ static char g_long_name[128];
 
 static const char *stub_block_bridge_path(const struct os_device_desc *dev)
 {
-  if (dev == NULL || dev->state != OS_DEVICE_STATE_READY)
+  if (dev == NULL || os_device_state_load_acq(dev) != OS_DEVICE_STATE_READY)
     {
       return NULL;
     }
@@ -73,7 +78,9 @@ static void reset_stubs(void)
 {
   memset(&g_bd, 0, sizeof(g_bd));
   memset(g_devs, 0, sizeof(g_devs));
+  memset(g_ov_devs, 0, sizeof(g_ov_devs));
   memset(g_aliases, 0, sizeof(g_aliases));
+  memset(g_ov_aliases, 0, sizeof(g_ov_aliases));
   memset(g_families, 0, sizeof(g_families));
   memset(g_windows, 0, sizeof(g_windows));
   memset(&g_topo, 0, sizeof(g_topo));
@@ -85,8 +92,11 @@ static void reset_stubs(void)
   g_stub_boot_flags = OS_BOOT_FLAG_NONE;
   g_stub_devices = g_devs;
   g_stub_device_count = 0u;
+  g_stub_ov_device_count = 0u;
+  g_stub_ov_alias_count = 0u;
   g_stub_console = NULL;
   g_stub_last_error = "";
+  g_stub_last_overlay_error = "";
   g_stub_boot_windows = NULL;
   g_stub_boot_window_count = 0u;
   g_stub_live_topo = NULL;
@@ -114,37 +124,97 @@ uint32_t os_platform_get_boot_flags(void)
 
 uint32_t os_platform_device_count(void)
 {
-  return g_stub_device_count;
+  return g_stub_device_count + g_stub_ov_device_count;
 }
 
 const os_device_desc *os_platform_device_at(uint32_t index)
 {
-  if (g_stub_devices == NULL || index >= g_stub_device_count)
+  if (index < g_stub_device_count)
     {
-      return NULL;
+      if (g_stub_devices == NULL)
+        {
+          return NULL;
+        }
+      return &g_stub_devices[index];
     }
-  return &g_stub_devices[index];
+
+  index -= g_stub_device_count;
+  if (index < g_stub_ov_device_count)
+    {
+      return &g_ov_devs[index];
+    }
+
+  return NULL;
 }
 
 const os_device_desc *os_platform_find_by_name(const char *name)
 {
   uint32_t i;
 
-  if (name == NULL || g_stub_devices == NULL)
+  if (name == NULL)
     {
       return NULL;
     }
 
-  for (i = 0u; i < g_stub_device_count; i++)
+  if (g_stub_devices != NULL)
     {
-      if (g_stub_devices[i].name != NULL &&
-          strcmp(g_stub_devices[i].name, name) == 0)
+      for (i = 0u; i < g_stub_device_count; i++)
         {
-          return &g_stub_devices[i];
+          if (g_stub_devices[i].name != NULL &&
+              strcmp(g_stub_devices[i].name, name) == 0)
+            {
+              return &g_stub_devices[i];
+            }
+        }
+    }
+
+  for (i = 0u; i < g_stub_ov_device_count; i++)
+    {
+      if (g_ov_devs[i].name != NULL &&
+          strcmp(g_ov_devs[i].name, name) == 0)
+        {
+          return &g_ov_devs[i];
         }
     }
 
   return NULL;
+}
+
+uint32_t os_platform_alias_count(void)
+{
+  if (g_stub_boot_desc == NULL)
+    {
+      return 0u;
+    }
+
+  return g_stub_boot_desc->alias_count + g_stub_ov_alias_count;
+}
+
+bool os_platform_alias_at(uint32_t index, os_alias_entry *out_entry)
+{
+  if (out_entry == NULL || g_stub_boot_desc == NULL)
+    {
+      return false;
+    }
+
+  if (index < g_stub_boot_desc->alias_count)
+    {
+      if (g_stub_boot_desc->aliases == NULL)
+        {
+          return false;
+        }
+      *out_entry = g_stub_boot_desc->aliases[index];
+      return true;
+    }
+
+  index -= g_stub_boot_desc->alias_count;
+  if (index < g_stub_ov_alias_count)
+    {
+      *out_entry = g_ov_aliases[index];
+      return true;
+    }
+
+  return false;
 }
 
 const os_family_entry *os_platform_find_family(os_family_kind family)
@@ -175,6 +245,33 @@ const os_device_desc *os_platform_chosen_console(void)
 const char *os_platform_last_boot_error(void)
 {
   return g_stub_last_error;
+}
+
+size_t os_platform_last_overlay_error(char *buf, size_t cap)
+{
+  size_t len;
+
+  if (g_stub_last_overlay_error == NULL)
+    {
+      if (buf != NULL && cap > 0u)
+        {
+          buf[0] = '\0';
+        }
+      return 0u;
+    }
+
+  len = strlen(g_stub_last_overlay_error);
+  if (buf != NULL && cap > 0u)
+    {
+      size_t copy_len = len < (cap - 1u) ? len : (cap - 1u);
+      if (copy_len > 0u)
+        {
+          memcpy(buf, g_stub_last_overlay_error, copy_len);
+        }
+      buf[copy_len] = '\0';
+    }
+
+  return len;
 }
 
 const os_memory_window *os_platform_memory_windows(uint32_t *out_count)
@@ -924,6 +1021,201 @@ static int test_t13_usage_and_null_guards(void)
   return 0;
 }
 
+/* T14: Runtime overlay devices, rebound & net-new aliases, OVERLAY_APPLIED flag */
+static int test_t14_runtime_overlay(void)
+{
+  static const os_driver drv_spi = { .name = "stm32h7_spi_driver" };
+  static const os_driver drv_mtd = { .name = "w25qxx_driver" };
+  static const os_driver drv_gpio = { .name = "stm32h7_gpio_driver" };
+  char *a_list[] = { "lsdev" };
+  char *a_tree[] = { "lsdev", "tree" };
+  char *a_aliases[] = { "lsdev", "aliases" };
+  char *a_info[] = { "lsdev", "info" };
+  char *a_user_led[] = { "lsdev", "user_led" };
+  char *a_storage[] = { "lsdev", "storage" };
+  char *a_spi1[] = { "lsdev", "spi1" };
+  char *a_bad[] = { "lsdev", "bad_alias" };
+
+  reset_stubs();
+  setup_default_families();
+  g_families[4].name = "spi";
+  g_families[4].family = OS_FAMILY_SPI;
+  g_bd.family_count = 5u;
+  g_stub_boot_desc = &g_bd;
+
+  /* Base motherboard devices */
+  g_devs[0].name = "uart0";
+  g_devs[0].family = OS_FAMILY_UART;
+  g_devs[0].init_level = OS_INIT_LEVEL_BUS;
+  g_devs[0].state = OS_DEVICE_STATE_READY;
+
+  g_devs[1].name = "spi1";
+  g_devs[1].family = OS_FAMILY_SPI;
+  g_devs[1].init_level = OS_INIT_LEVEL_BUS;
+  g_devs[1].state = OS_DEVICE_STATE_READY;
+  g_devs[1].driver = &drv_spi;
+
+  g_stub_device_count = 2u;
+  g_stub_console = &g_devs[0];
+
+  /* Overlay devices (separate discontiguous array) */
+  g_ov_devs[0].name = "ext_flash";
+  g_ov_devs[0].compatible = "winbond,w25qxx";
+  g_ov_devs[0].family = OS_FAMILY_MTD;
+  g_ov_devs[0].init_level = OS_INIT_LEVEL_EXTERNAL;
+  g_ov_devs[0].state = OS_DEVICE_STATE_READY;
+  g_ov_devs[0].parent = &g_devs[1];
+  g_ov_devs[0].driver = &drv_mtd;
+
+  g_ov_devs[1].name = "led_user";
+  g_ov_devs[1].compatible = "st,stm32h7-gpio";
+  g_ov_devs[1].family = OS_FAMILY_NONE;
+  g_ov_devs[1].init_level = OS_INIT_LEVEL_BUS;
+  g_ov_devs[1].state = OS_DEVICE_STATE_READY;
+  g_ov_devs[1].driver = &drv_gpio;
+
+  g_ov_devs[2].name = "bad_sensor";
+  g_ov_devs[2].compatible = "vendor,bad-i2c";
+  g_ov_devs[2].family = OS_FAMILY_I2C;
+  g_ov_devs[2].init_level = OS_INIT_LEVEL_EXTERNAL;
+  g_ov_devs[2].state = OS_DEVICE_STATE_FAILED;
+
+  g_stub_ov_device_count = 3u;
+
+  /* Base aliases: required + optional newly bound to overlay + still unbound */
+  g_aliases[0].alias = "debug";
+  g_aliases[0].family = OS_FAMILY_UART;
+  g_aliases[0].optional = false;
+  g_aliases[0].target = &g_devs[0];
+
+  g_aliases[1].alias = "storage";
+  g_aliases[1].family = OS_FAMILY_MTD;
+  g_aliases[1].optional = true;
+  g_aliases[1].target = &g_ov_devs[0];
+
+  g_aliases[2].alias = "unused_opt";
+  g_aliases[2].family = OS_FAMILY_I2C;
+  g_aliases[2].optional = true;
+  g_aliases[2].target = NULL;
+
+  g_bd.aliases = g_aliases;
+  g_bd.alias_count = 3u;
+
+  /* Net-new overlay aliases */
+  g_ov_aliases[0].alias = "user_led";
+  g_ov_aliases[0].family = OS_FAMILY_NONE;
+  g_ov_aliases[0].optional = true;
+  g_ov_aliases[0].target = &g_ov_devs[1];
+  g_ov_aliases[0].compatible = "st,stm32h7-gpio";
+
+  g_ov_aliases[1].alias = "bad_alias";
+  g_ov_aliases[1].family = OS_FAMILY_I2C;
+  g_ov_aliases[1].optional = true;
+  g_ov_aliases[1].target = &g_ov_devs[2];
+
+  g_stub_ov_alias_count = 2u;
+  g_stub_boot_flags = (uint32_t)OS_BOOT_FLAG_OVERLAY_APPLIED;
+  g_stub_last_overlay_error =
+    "overlay probe failed on 'bad_sensor' (code=12, domain=18)";
+
+  /* 1) Tabular list shows base + overlay devices and both alias categories */
+  TEST_CHECK(run_captured(1, a_list) == 0);
+  TEST_CHECK(strstr(g_out_buf, "/dev/typed/ext_flash") != NULL);
+  TEST_CHECK(strstr(g_out_buf, "alias=storage") != NULL);
+  TEST_CHECK(strstr(g_out_buf, "/dev/typed/led_user") != NULL);
+  TEST_CHECK(strstr(g_out_buf, "alias=user_led") != NULL);
+  TEST_CHECK(strstr(g_out_buf, "/dev/typed/bad_sensor") != NULL);
+  TEST_CHECK(strstr(g_out_buf, "alias=bad_alias") != NULL);
+  TEST_CHECK(strstr(g_out_buf, "[orphan]") == NULL);
+  TEST_CHECK(strstr(g_out_buf,
+      "Total: 5 devices (4 ready, 1 failed, 0 unprobed)") != NULL);
+
+  /* 2) Tree properly nests overlay child under base parent without [orphan] */
+  TEST_CHECK(run_captured(2, a_tree) == 0);
+  TEST_CHECK(strstr(g_out_buf, "spi1 (spi, READY, stage=30)") != NULL);
+  TEST_CHECK(strstr(g_out_buf,
+      "`-- ext_flash (mtd, READY, stage=40) alias=storage") != NULL);
+  TEST_CHECK(strstr(g_out_buf,
+      "led_user (none, READY, stage=30) alias=user_led") != NULL);
+  TEST_CHECK(strstr(g_out_buf, "[orphan") == NULL);
+
+  /* 3) Aliases view spans base + overlay tables */
+  TEST_CHECK(run_captured(2, a_aliases) == 0);
+  TEST_CHECK(strstr(g_out_buf, "storage") != NULL);
+  TEST_CHECK(strstr(g_out_buf, "/dev/typed/ext_flash") != NULL);
+  TEST_CHECK(strstr(g_out_buf, "user_led") != NULL);
+  TEST_CHECK(strstr(g_out_buf, "/dev/typed/led_user") != NULL);
+  TEST_CHECK(strstr(g_out_buf, "bad_alias") != NULL);
+  TEST_CHECK(strstr(g_out_buf, "(unbound)") != NULL);
+  TEST_CHECK(strstr(g_out_buf, "Total: 5 aliases (4 bound, 1 unbound)") != NULL);
+
+  /* 4) Info surfaces OVERLAY_APPLIED flag, unified totals, and last overlay err */
+  TEST_CHECK(run_captured(2, a_info) == 0);
+  TEST_CHECK(strstr(g_out_buf,
+      "DTB source      : external flash [OVERLAY_APPLIED] (flags=0x00000004)\n") != NULL);
+  TEST_CHECK(strstr(g_out_buf,
+      "Devices         : 5 (ready=4, failed=1, unprobed=0)\n") != NULL);
+  TEST_CHECK(strstr(g_out_buf,
+      "Aliases         : 5 (bound=4, unbound=1)\n") != NULL);
+  TEST_CHECK(strstr(g_out_buf,
+      "Last overlay err: overlay probe failed on 'bad_sensor' (code=12, domain=18)\n") != NULL);
+
+  /* Combined fallback + fingerprint-mismatch + OVERLAY_APPLIED flags */
+  g_stub_boot_flags = (uint32_t)OS_BOOT_FLAG_FALLBACK_DTB |
+                      (uint32_t)OS_BOOT_FLAG_FINGERPRINT_MISMATCH |
+                      (uint32_t)OS_BOOT_FLAG_OVERLAY_APPLIED;
+  TEST_CHECK(run_captured(2, a_info) == 0);
+  TEST_CHECK(strstr(g_out_buf,
+      "fallback (embedded default) [fingerprint-mismatch] [OVERLAY_APPLIED] (flags=0x00000007)\n") != NULL);
+
+  /* 5) Detail lookups by net-new overlay alias, rebound base alias, and parent */
+  TEST_CHECK(run_captured(2, a_user_led) == 0);
+  TEST_CHECK(strstr(g_out_buf, "Path          : /dev/typed/led_user\n") != NULL);
+  TEST_CHECK(strstr(g_out_buf, "Aliases       : user_led (optional)\n") != NULL);
+  TEST_CHECK(strstr(g_out_buf, "Overlay err") == NULL);
+
+  TEST_CHECK(run_captured(2, a_storage) == 0);
+  TEST_CHECK(strstr(g_out_buf, "Path          : /dev/typed/ext_flash\n") != NULL);
+  TEST_CHECK(strstr(g_out_buf, "Parent        : /dev/typed/spi1\n") != NULL);
+  TEST_CHECK(strstr(g_out_buf, "Aliases       : storage (optional)\n") != NULL);
+
+  TEST_CHECK(run_captured(2, a_spi1) == 0);
+  TEST_CHECK(strstr(g_out_buf, "Children      : ext_flash\n") != NULL);
+
+  TEST_CHECK(run_captured(2, a_bad) == 0);
+  TEST_CHECK(strstr(g_out_buf, "State         : FAILED\n") != NULL);
+  TEST_CHECK(strstr(g_out_buf,
+      "Overlay err   : overlay probe failed on 'bad_sensor' (code=12, domain=18) (global)\n") != NULL);
+
+  /* 6) When overlay flag and error are clear, neither token appears */
+  g_stub_boot_flags = OS_BOOT_FLAG_NONE;
+  g_stub_last_overlay_error = "";
+  TEST_CHECK(run_captured(2, a_info) == 0);
+  TEST_CHECK(strstr(g_out_buf, "OVERLAY_APPLIED") == NULL);
+  TEST_CHECK(strstr(g_out_buf, "Last overlay err") == NULL);
+
+  /* 7) Zero base aliases (NULL base table) + net-new overlay aliases must work */
+  g_bd.aliases = NULL;
+  g_bd.alias_count = 0u;
+  TEST_CHECK(run_captured(2, a_aliases) == 0);
+  TEST_CHECK(strstr(g_out_buf, "(table unavailable)") == NULL);
+  TEST_CHECK(strstr(g_out_buf, "user_led") != NULL);
+  TEST_CHECK(strstr(g_out_buf, "Total: 2 aliases (2 bound, 0 unbound)") != NULL);
+
+  TEST_CHECK(run_captured(2, a_info) == 0);
+  TEST_CHECK(strstr(g_out_buf, "Aliases         : 2 (bound=2, unbound=0)\n") != NULL);
+
+  /* 8) Non-zero base alias_count with NULL base table -> (table unavailable) in info & detail */
+  g_bd.aliases = NULL;
+  g_bd.alias_count = 2u;
+  g_stub_ov_alias_count = 0u;
+  TEST_CHECK(run_captured(2, a_info) == 0);
+  TEST_CHECK(strstr(g_out_buf, "Aliases         : 2 (table unavailable)\n") != NULL);
+  TEST_CHECK(run_captured(2, a_spi1) == 0);
+  TEST_CHECK(strstr(g_out_buf, "Aliases       : (table unavailable)\n") != NULL);
+  return 0;
+}
+
 int main(void)
 {
   if (test_t1_not_booted() != 0 ||
@@ -938,11 +1230,12 @@ int main(void)
       test_t10_tree_cycles() != 0 ||
       test_t11_tree_max_depth() != 0 ||
       test_t12_long_name_and_null_fields() != 0 ||
-      test_t13_usage_and_null_guards() != 0)
+      test_t13_usage_and_null_guards() != 0 ||
+      test_t14_runtime_overlay() != 0)
     {
       return 1;
     }
 
-  printf("typed_lsdev: PASS (T1-T13)\n");
+  printf("typed_lsdev: PASS (T1-T14)\n");
   return 0;
 }

@@ -17,8 +17,8 @@
 - **零向后兼容，先删除**：遇到错误抽象、平行管线、多代重叠实现或死代码，直接删除并收敛为唯一实现，禁止再包一层 Adapter / Shim。不兼容旧中间格式、旧工作区格式、旧 `.csconfig` 存档。
 - **一条路径**：固件只有“解码 DTB”一条启动路径；工具链只有一条生成管线；工作区只有一种格式。
 - **最小化侵入上游**：修改范围限定在强类型驱动框架（`nuttx/drivers/typed/`、`nuttx/include/nuttx/typed/`）、Host 工具链（`nuttx/tools/`、`nuttx/cmake/nuttx_module_*.cmake`）、树外模块与顶层入口（`modules/`、根 `CMakeLists.txt`）。上游接缝只允许总纲第 6 章列出的几处。`sched/`、`fs/` 其余部分、`mm/`、`net/`、`libs/`、公共 `arch/` 保持原貌。**完整保留** `nuttx/`、`apps/` 下的上游 `Kconfig` 文件与 `nuttx/tools/CSConfig/Convert/convert.py --sync-upstream`。
-- **同一 ELF 内没有版本握手**：禁止 `os_abi_header` 一类的样板。DTB 的 `format-version` 与 `profile-fingerprint` 是跨二进制契约，属于必要的校验。
-- **不为假想需求预留机制**：不做运行中热切换设备树、跨芯片型号单镜像、空壳外设目录。
+- **同一 ELF 内没有版本握手**：禁止 `os_abi_header` 一类的样板。DTB 的 `format-version`、早期全量 DTB 的 `firmware-fingerprint` 以及运行期叠加 DTB 的 `clock-hash` 是跨二进制契约，属于必要的校验。
+- **不为假想需求预留机制（严格区分运行期一次性增量叠加与热切换）**：**仍然禁止**运行中热切换或卸载设备树、修改主板既有设备、改写 `/memory-windows` / `/chosen` 或重配系统时钟/PLL、跨芯片型号单镜像与空壳外设目录；**正式支持**运行期一次性增量叠加（Apply-Once Additive Runtime Overlay，`os_platform_apply_dtb(blob, blob_bytes)`），客户基于已发布的 Board-SDK DLL 通过 `csconfig compile-dtb --base-board <board.dll>` 编译增量 FDT（以早期板级标识与 `clock-hash` 校验一致性，不锁 `firmware-fingerprint`），可跨共享相同主板与系统时钟树的固件版本复用。
 
 ## 所有者与边界
 

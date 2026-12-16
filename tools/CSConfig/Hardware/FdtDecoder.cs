@@ -40,29 +40,15 @@ public static class FdtDecoder
         List<(ulong Address, ulong Size)> Reservations,
         DecodedNode Root);
 
-    public static string DecodeToJson(ReadOnlySpan<byte> dtb)
+    public static string DecodeToJson(ReadOnlySpan<byte> dtb) =>
+        DecodeToJsonCore(dtb, requireExactLength: true);
+
+    public static string DecodeRawFdtToJson(ReadOnlySpan<byte> dtb) =>
+        DecodeToJsonCore(dtb, requireExactLength: false);
+
+    private static string DecodeToJsonCore(ReadOnlySpan<byte> dtb, bool requireExactLength)
     {
-        DecodedFdt fdt = ParseFdt(dtb, requireExactLength: true);
-        ValidateOptionalPlatformIntegrity(dtb[..(int)fdt.TotalSize], fdt.Root);
-
-        using var ms = new MemoryStream();
-        using (var writer = new Utf8JsonWriter(ms, new JsonWriterOptions
-        {
-            Indented = true,
-            Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping
-        }))
-        {
-            writer.WriteStartObject();
-            WriteFdtBody(writer, fdt);
-            writer.WriteEndObject();
-        }
-
-        return Encoding.UTF8.GetString(ms.ToArray()) + "\n";
-    }
-
-    public static string DecodeRawFdtToJson(ReadOnlySpan<byte> dtb)
-    {
-        DecodedFdt fdt = ParseFdt(dtb, requireExactLength: false);
+        DecodedFdt fdt = ParseFdt(dtb, requireExactLength);
         ValidateOptionalPlatformIntegrity(dtb[..(int)fdt.TotalSize], fdt.Root);
 
         using var ms = new MemoryStream();
@@ -85,6 +71,9 @@ public static class FdtDecoder
         (string Name, byte[] Bytes, int DataOffset)? crcProp = null;
         (string Name, byte[] Bytes, int DataOffset)? verProp = null;
         (string Name, byte[] Bytes, int DataOffset)? fpProp = null;
+        (string Name, byte[] Bytes, int DataOffset)? overlayProp = null;
+        (string Name, byte[] Bytes, int DataOffset)? derivedProp = null;
+        (string Name, byte[] Bytes, int DataOffset)? clockHashProp = null;
 
         foreach (var prop in root.Properties)
         {
@@ -99,10 +88,19 @@ public static class FdtDecoder
                 case "firmware-fingerprint":
                     fpProp = prop;
                     break;
+                case "is-overlay":
+                    overlayProp = prop;
+                    break;
+                case "is-derived":
+                    derivedProp = prop;
+                    break;
+                case "clock-hash":
+                    clockHashProp = prop;
+                    break;
             }
         }
 
-        if (crcProp is null && verProp is null && fpProp is null)
+        if (crcProp is null && verProp is null && fpProp is null && overlayProp is null && derivedProp is null && clockHashProp is null)
             return;
 
         if (crcProp is not { } crc)
@@ -115,13 +113,43 @@ public static class FdtDecoder
         if (actualCrc32 != expectedCrc32)
             throw new InvalidDataException($"DTB CRC32 mismatch: got 0x{actualCrc32:x8}, root 'crc32' says 0x{expectedCrc32:x8}.");
 
-        if (verProp is { } ver)
+        if (verProp is not { } ver)
+            throw new InvalidDataException("Platform FDT root node is missing 'format-version' property.");
+        if (ver.Bytes.Length != 4)
+            throw new InvalidDataException($"Invalid root 'format-version' property length {ver.Bytes.Length} (expected 4).");
+        uint formatVersion = BinaryPrimitives.ReadUInt32BigEndian(ver.Bytes);
+        if (formatVersion != PlatformDtbWriter.FormatVersion)
+            throw new InvalidDataException($"Unsupported DTB format-version {formatVersion} (expected {PlatformDtbWriter.FormatVersion}).");
+
+        if (clockHashProp is { } ch && ch.Bytes.Length != ClockHash.HashSize)
         {
-            if (ver.Bytes.Length != 4)
-                throw new InvalidDataException($"Invalid root 'format-version' property length {ver.Bytes.Length} (expected 4).");
-            uint formatVersion = BinaryPrimitives.ReadUInt32BigEndian(ver.Bytes);
-            if (formatVersion != PlatformDtbWriter.FormatVersion)
-                throw new InvalidDataException($"Unsupported DTB format-version {formatVersion} (expected {PlatformDtbWriter.FormatVersion}).");
+            throw new InvalidDataException($"Invalid root 'clock-hash' property length {ch.Bytes.Length} (expected {ClockHash.HashSize}).");
+        }
+
+        if (overlayProp is { } ov)
+        {
+            if (ov.Bytes.Length != 4)
+                throw new InvalidDataException($"Invalid root 'is-overlay' property length {ov.Bytes.Length} (expected 4).");
+            uint isOverlay = BinaryPrimitives.ReadUInt32BigEndian(ov.Bytes);
+            if (isOverlay != 1u)
+                throw new InvalidDataException($"Invalid root 'is-overlay' value {isOverlay} (expected 1; omit property on base DTB).");
+            if (clockHashProp is null)
+                throw new InvalidDataException($"Overlay DTB must contain root 'clock-hash' ({ClockHash.HashSize} bytes).");
+            if (fpProp is not null)
+                throw new InvalidDataException("Overlay DTB must not contain root 'firmware-fingerprint'.");
+            if (derivedProp is not null)
+                throw new InvalidDataException("Overlay DTB must not contain root 'is-derived'.");
+            if (root.ChildNames.Contains("memory-windows") || root.ChildNames.Contains("chosen"))
+                throw new InvalidDataException("Overlay DTB must not contain '/memory-windows' or '/chosen'.");
+        }
+
+        else if (derivedProp is { } drv)
+        {
+            if (drv.Bytes.Length != 4)
+                throw new InvalidDataException($"Invalid root 'is-derived' property length {drv.Bytes.Length} (expected 4).");
+            uint isDerived = BinaryPrimitives.ReadUInt32BigEndian(drv.Bytes);
+            if (isDerived > 1u)
+                throw new InvalidDataException($"Invalid root 'is-derived' value {isDerived} (expected 0 or 1).");
         }
 
         if (fpProp is { } fp && fp.Bytes.Length != PlatformDtbWriter.FingerprintSize)
@@ -536,6 +564,7 @@ public static class FdtDecoder
 
     private static bool IsKnownNonStringProperty(string name) =>
         name is "crc32" or "format-version" or "firmware-fingerprint"
+            or "is-overlay" or "clock-hash"
             or "phandle" or "parent" or "console-phandle" or "count"
             or "init-level" or "is-derived" or "provider" or "kind"
             or "bytes" or "align" or "access" or "cache-policy"

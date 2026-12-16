@@ -308,9 +308,11 @@ public sealed class CanFamily : StoragePoolFamilyPackageBase
     }
 }
 
-public abstract record CanBusNodeBase : DeviceNode, ICanBusNode, IBindableDeviceNode, IDmaTransportNode
+public abstract record CanBusNodeBase : DeviceNode, ICanBusNode, IBindableDeviceNode, IDmaTransportNode, IValidatedStorageNode
 {
+    private IChip? boundChip;
     private StorageRequest? rxRingStorage;
+    private (DeviceNode Owner, string Domain)? lastValidatedDomain;
 
     protected CanBusNodeBase(
         string name,
@@ -339,6 +341,8 @@ public abstract record CanBusNodeBase : DeviceNode, ICanBusNode, IBindableDevice
 
     public bool UsesDmaTransport => Transport == TransportMode.Dma;
 
+    protected virtual IChip? Chip => boundChip;
+    protected virtual IReadOnlyList<MemoryWindow> MemoryWindows => Chip?.MemoryWindows ?? [];
     protected virtual string? RxRingMemoryDomain => null;
 
     public uint EffectiveRxRingBytes =>
@@ -355,7 +359,21 @@ public abstract record CanBusNodeBase : DeviceNode, ICanBusNode, IBindableDevice
         }
     }
 
-    public virtual IDeviceNode Bind(NodeBindContext ctx) => this with { };
+    public bool IsStorageValidated(StorageRequest request) =>
+        lastValidatedDomain is { } d &&
+        ReferenceEquals(d.Owner, this) &&
+        !string.IsNullOrWhiteSpace(request.MemoryDomain) &&
+        string.Equals(request.MemoryDomain.Trim(), d.Domain, StringComparison.OrdinalIgnoreCase);
+
+    public virtual IDeviceNode Bind(NodeBindContext ctx)
+    {
+        var clone = this with { };
+        if (ctx.Chip is not null)
+            clone.boundChip = ctx.Chip;
+        if (!ctx.IsRemapOnly)
+            clone.lastValidatedDomain = null;
+        return clone;
+    }
 
     public override int GetHashCode() => RuntimeHelpers.GetHashCode(this);
 
@@ -377,6 +395,7 @@ public abstract record CanBusNodeBase : DeviceNode, ICanBusNode, IBindableDevice
     public override void Validate(ValidationContext ctx)
     {
         ArgumentNullException.ThrowIfNull(ctx);
+        lastValidatedDomain = null;
 
         FamilyDmaValidation.ValidateStandaloneDeviceName(ctx, Source, Name);
 
@@ -457,6 +476,14 @@ public abstract record CanBusNodeBase : DeviceNode, ICanBusNode, IBindableDevice
             string cat = Transport == TransportMode.Dma ? "OSCFG_DMA_DOMAIN" : "OSCFG_CONFIG_MISSING";
             ctx.Error(Source, cat,
                 $"CAN '{Name}' requests TransportMode.{Transport}, which is not supported by driver '{Driver.Symbol}' (Supports{Transport}=false).");
+        }
+
+        if (!string.IsNullOrWhiteSpace(RxRingMemoryDomain))
+        {
+            lastValidatedDomain = (this, RxRingMemoryDomain.Trim());
+            FamilyDmaValidation.ValidateBufferPoolReachability(
+                ctx, Source, $"CAN '{Name}'", "RX ring",
+                Chip, MemoryWindows, RxRingMemoryDomain, 0UL, "CPU", EffectiveRxRingBytes);
         }
     }
 }

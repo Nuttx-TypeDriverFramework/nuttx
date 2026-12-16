@@ -114,9 +114,13 @@ public static class HostPluginLoader
         if (TryDiscover(hostIdOrPluginPath) is { } adapter)
             return adapter;
 
-        if (!string.IsNullOrWhiteSpace(hostIdOrPluginPath))
+        string? effectiveSelector = !string.IsNullOrWhiteSpace(hostIdOrPluginPath)
+            ? hostIdOrPluginPath.Trim()
+            : Environment.GetEnvironmentVariable(PluginEnvironmentVariable)?.Trim();
+
+        if (!string.IsNullOrWhiteSpace(effectiveSelector))
             throw new InvalidOperationException(
-                $"Host plugin '{hostIdOrPluginPath}' was not found. Check hosts/*/*.dll, CSConfig.*.dll, or {PluginEnvironmentVariable}.");
+                $"Host plugin '{effectiveSelector}' was not found. Check hosts/*/*.dll, CSConfig.*.dll, or {PluginEnvironmentVariable}.");
 
         throw new InvalidOperationException(
             $"No host plugin was found. Provide a plugin under hosts/*/*.dll or CSConfig.*.dll, or set {PluginEnvironmentVariable}.");
@@ -154,7 +158,7 @@ public static class HostPluginLoader
             Type adapterType = attr.AdapterType
                 ?? throw new InvalidDataException($"[HostAdapter] in '{path}' has a null AdapterType.");
 
-            if (adapterType.IsAbstract || adapterType.IsInterface || !typeof(IHostAdapter).IsAssignableFrom(adapterType))
+            if (adapterType.IsAbstract || adapterType.IsInterface || adapterType.ContainsGenericParameters || !typeof(IHostAdapter).IsAssignableFrom(adapterType))
                 throw new InvalidDataException(
                     $"Host adapter type '{adapterType.FullName}' in '{path}' must be a concrete implementation of {nameof(IHostAdapter)}.");
 

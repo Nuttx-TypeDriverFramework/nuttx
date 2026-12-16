@@ -60,7 +60,7 @@ try
         [
             new Uart("uart0", chip.USART1) { Tx = chip.PA9, Rx = chip.PA10 }
         ],
-        [Alias.Required("debug", "uart99")], new() { Console = "uart0" }), ":Aliases OSCFG_TOPOLOGY:");
+        [Alias.Required("debug", "uart99")], new() { Console = "uart0" }), "OSCFG_TOPOLOGY: Alias 'debug' points to missing device 'uart99'");
 
     ExpectError("main board Unspecified alias (Alias.Bind) rejected", new CustomH7Board(
         [
@@ -207,7 +207,7 @@ try
             () => HardwareProfile.From(new CustomH7Board(
                 [new Uart("uart0", chip.USART1) { Tx = chip.PA9, Rx = chip.PA10 }],
                 [Alias.Required(badAlias, "uart0")], new() { Console = "uart0" })),
-            ":Aliases OSCFG_TOPOLOGY:");
+            $"OSCFG_TOPOLOGY: Alias name '{badAlias}' must be non-empty printable ASCII");
         ExpectActionError("optional alias invalid chars: " + badAlias,
             () => HardwareProfile.From(new InvalidOptionalAliasMainBoard(badAlias)),
             ":OptionalAliases OSCFG_TOPOLOGY:");

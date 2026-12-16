@@ -454,7 +454,7 @@ static os_result probe_child(const os_device_desc *dev, const struct mock_child_
   record_lc(LC_PROBE_CHILD_40);
   return OS_RESULT_OK;
 }
-OS_DRIVER(g_mock_child_drv, struct mock_child_hw_cfg, probe_child);
+OS_DRIVER_NO_MMIO_EX(g_mock_child_drv, struct mock_child_hw_cfg, probe_child, 0u, 1u);
 
 static os_result probe_uart(const os_device_desc *dev, const struct mock_uart_hw_cfg *cfg)
 {
@@ -488,7 +488,7 @@ static os_result probe_uart(const os_device_desc *dev, const struct mock_uart_hw
   record_lc(LC_PROBE_UART_30);
   return OS_RESULT_OK;
 }
-OS_DRIVER(g_mock_uart_drv, struct mock_uart_hw_cfg, probe_uart);
+OS_DRIVER_NO_MMIO_EX(g_mock_uart_drv, struct mock_uart_hw_cfg, probe_uart, 0u, 1u);
 
 static os_result noop_block_open(os_block_backend *hw,
                                  os_deadline deadline,
@@ -643,7 +643,7 @@ static os_result probe_block(const os_device_desc *dev, const struct mock_block_
     }
   return OS_RESULT_OK;
 }
-OS_DRIVER(g_mock_block_drv, struct mock_block_hw_cfg, probe_block);
+OS_DRIVER_NO_MMIO_EX(g_mock_block_drv, struct mock_block_hw_cfg, probe_block, 0u, 1u);
 
 /* Static decode tables */
 static const os_dtb_field_desc g_clk_fields[] =
@@ -869,10 +869,10 @@ static const os_family_entry g_test_families[] =
 
 static const os_driver_entry g_test_drivers[] =
 {
-  { "test,bus", &g_mock_bus_drv, g_bus_hw_fields, 4u, NULL, 0u, 0u },
-  { "test,child", &g_mock_child_drv, g_child_hw_fields, 4u, NULL, 0u, 0u },
-  { "test,uart", &g_mock_uart_drv, g_uart_hw_fields, 2u, NULL, 0u, 0u },
-  { "test,block", &g_mock_block_drv, g_block_hw_fields, 2u, NULL, 0u, 0u }
+  { .compatible = "test,bus",   .driver = &g_mock_bus_drv,   .hw_fields = g_bus_hw_fields,   .hw_field_count = 4u, .family = OS_FAMILY_SPI },
+  { .compatible = "test,child", .driver = &g_mock_child_drv, .hw_fields = g_child_hw_fields, .hw_field_count = 4u, .family = OS_FAMILY_MTD },
+  { .compatible = "test,uart",  .driver = &g_mock_uart_drv,  .hw_fields = g_uart_hw_fields,  .hw_field_count = 2u, .family = OS_FAMILY_UART },
+  { .compatible = "test,block", .driver = &g_mock_block_drv, .hw_fields = g_block_hw_fields, .hw_field_count = 2u, .family = OS_FAMILY_BLOCK }
 };
 
 static const os_provider_entry g_test_providers[] =
@@ -885,10 +885,10 @@ static const os_provider_entry g_test_providers[] =
 
 static os_alias_entry g_test_aliases[] =
 {
-  { "debug", OS_FAMILY_UART, false, NULL },
-  { "storage", OS_FAMILY_MTD, true, NULL },
-  { "optional_uart", OS_FAMILY_UART, true, NULL },
-  { "sdcard", OS_FAMILY_BLOCK, true, NULL }
+  { .alias = "debug",         .family = OS_FAMILY_UART,  .optional = false, .target = NULL, .compatible = NULL },
+  { .alias = "storage",       .family = OS_FAMILY_MTD,   .optional = true,  .target = NULL, .compatible = NULL },
+  { .alias = "optional_uart", .family = OS_FAMILY_UART,  .optional = true,  .target = NULL, .compatible = NULL },
+  { .alias = "sdcard",        .family = OS_FAMILY_BLOCK, .optional = true,  .target = NULL, .compatible = NULL }
 };
 
 static const uint8_t k_test_fp[OS_DTB_FINGERPRINT_BYTES] =
@@ -1942,9 +1942,15 @@ static uint32_t build_bytes_test_dtb(const char *family_name,
 
 static int test_dtb_bytes_and_families_capacity(void)
 {
-  static const os_driver_entry bytes_drvs[] =
+  static os_driver_entry bytes_drvs[] =
   {
-    { "test,bytes", &g_mock_bytes_drv, g_bytes_hw_fields, 2u, NULL, 0u, 0u }
+    {
+      .compatible = "test,bytes",
+      .driver = &g_mock_bytes_drv,
+      .hw_fields = g_bytes_hw_fields,
+      .hw_field_count = 2u,
+      .family = OS_FAMILY_USB_DEV
+    }
   };
   static os_family_entry fam33[33];
   static const char *const usb_fam_names[5] =
@@ -2025,6 +2031,7 @@ static int test_dtb_bytes_and_families_capacity(void)
   /* 2. Normal 18B CBytes + empty 0B CBytes + 32 families capacity + all 5 USB family names */
   for (i = 0u; i < 5u; i++)
     {
+      bytes_drvs[0].family = usb_fam_kinds[i];
       memset(&g_captured_bytes_cfg, 0, sizeof(g_captured_bytes_cfg));
       dtb_len = build_bytes_test_dtb(usb_fam_names[i], sample_desc, sizeof(sample_desc), NULL, 0u);
       TEST_CHECK(dtb_len > 0u);
@@ -2041,6 +2048,7 @@ static int test_dtb_bytes_and_families_capacity(void)
   /* 3. Positive: 33 families (> old OS_DTB_MAX_FAMILIES=32) now succeeds via
    *    dynamic decode_ctx allocation, while NULL pointer with count > 0 fails!
    */
+  bytes_drvs[0].family = OS_FAMILY_USB_DEV;
   bd.family_count = 33u;
   dtb_len = build_bytes_test_dtb("usb_dev", sample_desc, sizeof(sample_desc), NULL, 0u);
   TEST_CHECK(os_platform_boot(g_big_dtb, dtb_len, &bd).code == OS_OK);
@@ -2079,10 +2087,14 @@ static int test_dtb_bytes_and_families_capacity(void)
   memset(&g_captured_bytes_cfg, 0, sizeof(g_captured_bytes_cfg));
   dtb_len = build_bytes_test_dtb("display", sample_desc, sizeof(sample_desc), NULL, 0u);
   TEST_CHECK(dtb_len > 0u);
+  /* Driver family mismatch (USB_DEV vs DISPLAY) rejected with OS_TYPE_MISMATCH */
+  TEST_CHECK(os_platform_boot(g_big_dtb, dtb_len, &bd).code == OS_TYPE_MISMATCH);
+  bytes_drvs[0].family = OS_FAMILY_DISPLAY;
   TEST_CHECK(os_platform_boot(g_big_dtb, dtb_len, &bd).code == OS_OK);
   TEST_CHECK(os_platform_find_by_name("usb0") != NULL &&
              os_platform_find_by_name("usb0")->family == OS_FAMILY_DISPLAY);
 
+  bytes_drvs[0].family = OS_FAMILY_NONE;
   dtb_len = build_bytes_test_dtb("none", sample_desc, sizeof(sample_desc), NULL, 0u);
   TEST_CHECK(dtb_len > 0u);
   TEST_CHECK(os_platform_boot(g_big_dtb, dtb_len, &bd).code == OS_OK);
@@ -2337,6 +2349,7 @@ static int test_drv_priv_pool_and_dynamic_caps(void)
   drvs[0].priv_pool = (uint8_t *)priv_pool;
   drvs[0].priv_pool_cap = 2u;
   drvs[0].priv_stride = (uint32_t)sizeof(struct mock_priv_state);
+  drvs[0].family = OS_FAMILY_NONE;
 
   memset(&bd, 0, sizeof(bd));
   bd.drivers = drvs;
@@ -2570,7 +2583,8 @@ static int test_scalar_cell_array_decoding(void)
       .compatible = "mock,sarr",
       .driver = &g_mock_sarr_drv,
       .hw_fields = g_sarr_hw_fields,
-      .hw_field_count = (uint16_t)(sizeof(g_sarr_hw_fields) / sizeof(g_sarr_hw_fields[0]))
+      .hw_field_count = (uint16_t)(sizeof(g_sarr_hw_fields) / sizeof(g_sarr_hw_fields[0])),
+      .family = OS_FAMILY_NONE
     }
   };
   os_platform_boot_desc bd;
@@ -2847,7 +2861,8 @@ static int test_scalar_cell_array_extended(void)
       .compatible = "mock,sarr-ext",
       .driver = &g_mock_sarr_ext_drv,
       .hw_fields = g_sarr_ext_hw_fields,
-      .hw_field_count = (uint16_t)(sizeof(g_sarr_ext_hw_fields) / sizeof(g_sarr_ext_hw_fields[0]))
+      .hw_field_count = (uint16_t)(sizeof(g_sarr_ext_hw_fields) / sizeof(g_sarr_ext_hw_fields[0])),
+      .family = OS_FAMILY_NONE
     }
   };
   os_platform_boot_desc bd;
@@ -3382,7 +3397,13 @@ static int test_w6_boot_3_dma_reserve_toctou_and_tls_ecanceled(void)
   };
   static const os_driver_entry drvs[] =
   {
-    { "test,w6-noop", &g_w6_noop_drv, g_w6_noop_hw_fields, 1u, NULL, 0u, 0u }
+    {
+      .compatible = "test,w6-noop",
+      .driver = &g_w6_noop_drv,
+      .hw_fields = g_w6_noop_hw_fields,
+      .hw_field_count = 1u,
+      .family = OS_FAMILY_SPI
+    }
   };
   static const os_family_entry fams[] =
   {
@@ -3777,8 +3798,16 @@ static int test_w6_boot_4_wrap_single_crc_strict_schema_and_companion_count(void
   {
     const os_driver_entry pdrv[] =
     {
-      { "test,w6-noop", &g_w6_priv_drv, g_w6_noop_hw_fields, 1u,
-        (uint8_t *)((uintptr_t)(UINTPTR_MAX - 7u) & ~(uintptr_t)7u), 2u, 64u }
+      {
+        .compatible = "test,w6-noop",
+        .driver = &g_w6_priv_drv,
+        .hw_fields = g_w6_noop_hw_fields,
+        .hw_field_count = 1u,
+        .priv_pool = (uint8_t *)((uintptr_t)(UINTPTR_MAX - 7u) & ~(uintptr_t)7u),
+        .priv_pool_cap = 2u,
+        .priv_stride = 64u,
+        .family = OS_FAMILY_NONE
+      }
     };
     os_platform_boot_desc pbd;
     uint32_t plen = w6_build_strict_dtb(0, part_buf, sizeof(part_buf));
@@ -3869,7 +3898,13 @@ static int test_w6_boot_4_wrap_single_crc_strict_schema_and_companion_count(void
   {
     static const os_driver_entry sdrvs[] =
     {
-      { "test,w6-noop", &g_w6_noop_drv, g_w6_noop_hw_fields, 1u, NULL, 0u, 0u }
+      {
+        .compatible = "test,w6-noop",
+        .driver = &g_w6_noop_drv,
+        .hw_fields = g_w6_noop_hw_fields,
+        .hw_field_count = 1u,
+        .family = OS_FAMILY_NONE
+      }
     };
     os_platform_boot_desc sbd;
     int c;
@@ -3908,7 +3943,13 @@ static int test_w6_boot_4_wrap_single_crc_strict_schema_and_companion_count(void
   {
     static const os_driver_entry cdrvs[] =
     {
-      { "test,w6-cc", &g_w6_cc_drv, g_w6_cc_fields, 6u, NULL, 0u, 0u }
+      {
+        .compatible = "test,w6-cc",
+        .driver = &g_w6_cc_drv,
+        .hw_fields = g_w6_cc_fields,
+        .hw_field_count = 6u,
+        .family = OS_FAMILY_NONE
+      }
     };
     os_platform_boot_desc cbd;
     uint32_t clen;

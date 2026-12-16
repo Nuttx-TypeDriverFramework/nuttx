@@ -905,6 +905,7 @@ static uint8_t *dma_alloc_from_slot(const dma_slot_alloc_snap *init_snap,
                                     size_t bytes, size_t align,
                                     bool zero_and_clean,
                                     bool filter_master, uint64_t master_bit,
+                                    const os_memory_window *req_win,
                                     uintptr_t *out_dma,
                                     size_t *out_alloc_bytes,
                                     uint16_t *out_err)
@@ -952,6 +953,10 @@ static uint8_t *dma_alloc_from_slot(const dma_slot_alloc_snap *init_snap,
       if (ptr != NULL && snap.use_krn_heap)
         {
           os_memory_window win;
+          bool req_win_ok = (req_win == NULL) ||
+                            os_dma_priv_span_in_window(req_win,
+                                                       (uintptr_t)ptr,
+                                                       aligned_bytes);
           bool win_ok = os_dma_priv_lookup_live_window_snapshot(
                           (uintptr_t)ptr, aligned_bytes, &win, &cache_ops,
                           NULL, NULL) &&
@@ -963,7 +968,7 @@ static uint8_t *dma_alloc_from_slot(const dma_slot_alloc_snap *init_snap,
                          (win.cache_line_bytes > 0u &&
                           ((uintptr_t)ptr % win.cache_line_bytes) == 0u &&
                           (aligned_bytes % win.cache_line_bytes) == 0u));
-          if (!win_ok ||
+          if (!req_win_ok || !win_ok ||
               !os_dma_priv_validate_cache_ops_for_policy(cache_ops,
                                                          win.cache_policy))
             {
@@ -982,6 +987,10 @@ static uint8_t *dma_alloc_from_slot(const dma_slot_alloc_snap *init_snap,
                     }
                   *out_err = OS_BUSY;
                 }
+              else if (!req_win_ok)
+                {
+                  *out_err = OS_DMA_UNREACHABLE;
+                }
               else if (win_ok)
                 {
                   *out_err = OS_CONFIG_CONFLICT;
@@ -996,6 +1005,18 @@ static uint8_t *dma_alloc_from_slot(const dma_slot_alloc_snap *init_snap,
         }
       else if (ptr != NULL)
         {
+          if (req_win != NULL &&
+              !os_dma_priv_span_in_window(req_win, (uintptr_t)ptr,
+                                          aligned_bytes))
+            {
+              (void)os_dma_priv_backend_free(&snap.slot->backend,
+                                             snap.use_krn_heap, ptr);
+              flags = spin_lock_irqsave(&g_os_dma_lock);
+              *out_err = OS_DMA_UNREACHABLE;
+              os_dma_priv_unpin_slot_locked(snap.slot);
+              spin_unlock_irqrestore(&g_os_dma_lock, flags);
+              return NULL;
+            }
           resolved_dma = snap.dma_base + ((uintptr_t)ptr - snap.cpu_base);
         }
 
@@ -1026,7 +1047,12 @@ static uint8_t *dma_alloc_from_slot(const dma_slot_alloc_snap *init_snap,
           if (snap.slot->active && snap.slot->generation == snap.gen &&
               snap.slot->alloc_count < UINT32_MAX)
             {
-              bool policy_ok = (os_dma_priv_topo_seq_locked() == snap.topo_seq);
+              bool topo_same = (os_dma_priv_topo_seq_locked() == snap.topo_seq);
+              bool req_win_ok = (req_win == NULL) ||
+                                os_dma_priv_span_in_window(req_win,
+                                                           (uintptr_t)ptr,
+                                                           aligned_bytes);
+              bool policy_ok = topo_same && req_win_ok;
               if (policy_ok && snap.use_krn_heap)
                 {
                   const os_memory_window *w = g_os_dma_has_topology
@@ -1061,7 +1087,14 @@ static uint8_t *dma_alloc_from_slot(const dma_slot_alloc_snap *init_snap,
               else
                 {
                   rollback_free = true;
-                  retry_mismatch = true;
+                  if (!req_win_ok && topo_same)
+                    {
+                      *out_err = OS_DMA_UNREACHABLE;
+                    }
+                  else
+                    {
+                      retry_mismatch = true;
+                    }
                 }
             }
           else
@@ -1192,7 +1225,7 @@ os_result os_dma_priv_alloc(uint8_t master_id, os_dma_alloc_policy policy,
         }
 
       ptr = dma_alloc_from_slot(&snap, bytes, align, zero_and_clean,
-                                !any_cpu, master_bit, out_dma_addr,
+                                !any_cpu, master_bit, NULL, out_dma_addr,
                                 out_alloc_bytes, &slot_err);
       if (ptr != NULL || slot_err == OS_BUSY)
         {
@@ -1293,7 +1326,7 @@ os_result os_dma_alloc_from_heap(const char *heap_name, size_t bytes,
     {
       return dma_res(OS_NOT_FOUND);
     }
-  ptr = dma_alloc_from_slot(&snap, bytes, align, true, false, 0ULL,
+  ptr = dma_alloc_from_slot(&snap, bytes, align, true, false, 0ULL, NULL,
                             out_dma_addr, NULL, &slot_err);
   if (ptr == NULL)
     {
@@ -1301,6 +1334,354 @@ os_result os_dma_alloc_from_heap(const char *heap_name, size_t bytes,
     }
   *out_cpu_addr = ptr;
   return OS_RESULT_OK;
+}
+
+typedef enum dma_slot_filter_mode
+{
+  DMA_SLOT_FILTER_WIN_FIXED = 0u,
+  DMA_SLOT_FILTER_WIN_KRN   = 1u,
+  DMA_SLOT_FILTER_TIER      = 2u
+} dma_slot_filter_mode;
+
+static bool slot_matches_filter_locked(const dma_heap_slot *h,
+                                       dma_slot_filter_mode mode,
+                                       const os_memory_window *win,
+                                       uint8_t tier)
+{
+  if (!h->active)
+    {
+      return false;
+    }
+
+  switch (mode)
+    {
+      case DMA_SLOT_FILTER_WIN_FIXED:
+        return !h->use_krn_heap && h->size > 0u &&
+               os_dma_priv_span_in_window(win, h->cpu_base, h->size);
+
+      case DMA_SLOT_FILTER_WIN_KRN:
+        return h->use_krn_heap &&
+               (h->size == 0u ||
+                os_dma_priv_span_in_window(win, h->cpu_base, h->size));
+
+      case DMA_SLOT_FILTER_TIER:
+        return h->preference == tier;
+
+      default:
+        return false;
+    }
+}
+
+static os_result acquire_filtered_slots(
+    dma_slot_filter_mode mode, const os_memory_window *win, uint8_t tier,
+    dma_heap_slot *small_buf[DMA_SMALL_CAND_CAP],
+    dma_heap_slot ***out_slots, bool *out_heap_alloc,
+    uint32_t *out_count, bool *out_has_topo)
+{
+  dma_heap_slot **buf = small_buf;
+  uint32_t cap = DMA_SMALL_CAND_CAP;
+  bool is_heap = false;
+  uint16_t err = OS_OK;
+  irqstate_t flags;
+
+  *out_slots = small_buf;
+  *out_heap_alloc = false;
+  *out_count = 0u;
+  *out_has_topo = false;
+
+  for (;;)
+    {
+      dma_heap_slot *h;
+      uint32_t match_count = 0u;
+
+      flags = spin_lock_irqsave(&g_os_dma_lock);
+      if (g_os_dma_topology_updating)
+        {
+          err = OS_BUSY;
+          goto exit_locked;
+        }
+      if (!g_os_dma_has_topology)
+        {
+          goto exit_locked;
+        }
+
+      for (h = g_os_dma_heaps_head; h != NULL; h = h->next)
+        {
+          if (slot_matches_filter_locked(h, mode, win, tier))
+            {
+              if (h->active_ops == UINT32_MAX)
+                {
+                  err = OS_BUSY;
+                  goto exit_locked;
+                }
+              match_count++;
+            }
+        }
+
+      if (match_count > cap)
+        {
+          uint32_t new_cap = (match_count <= UINT32_MAX - 4u)
+                               ? (match_count + 4u)
+                               : match_count;
+          spin_unlock_irqrestore(&g_os_dma_lock, flags);
+          if (is_heap)
+            {
+              os_typed_free(buf);
+              buf = small_buf;
+              is_heap = false;
+            }
+          if ((size_t)new_cap > SIZE_MAX / sizeof(dma_heap_slot *) ||
+              (buf = (dma_heap_slot **)os_typed_malloc(
+                 (size_t)new_cap * sizeof(dma_heap_slot *))) == NULL)
+            {
+              return dma_res(OS_NO_MEMORY);
+            }
+          cap = new_cap;
+          is_heap = true;
+          continue;
+        }
+
+      match_count = 0u;
+      for (h = g_os_dma_heaps_head; h != NULL; h = h->next)
+        {
+          if (slot_matches_filter_locked(h, mode, win, tier))
+            {
+              h->active_ops++;
+              buf[match_count++] = h;
+            }
+        }
+      spin_unlock_irqrestore(&g_os_dma_lock, flags);
+
+      *out_has_topo = true;
+      if (match_count == 0u && is_heap)
+        {
+          os_typed_free(buf);
+          buf = small_buf;
+          is_heap = false;
+        }
+      *out_slots = buf;
+      *out_heap_alloc = is_heap;
+      *out_count = match_count;
+      return OS_RESULT_OK;
+    }
+
+exit_locked:
+  spin_unlock_irqrestore(&g_os_dma_lock, flags);
+  if (is_heap)
+    {
+      os_typed_free(buf);
+    }
+  return err == OS_OK ? OS_RESULT_OK : dma_res(err);
+}
+
+static os_result try_alloc_filtered_slots(
+    dma_heap_slot *const *slots, uint32_t count, size_t bytes, size_t align,
+    const os_memory_window *req_win, uint16_t default_fail_err,
+    uint8_t **out_cpu_addr)
+{
+  bool saw_no_mem = false;
+  bool saw_conflict = false;
+  uint32_t i;
+
+  for (i = 0u; i < count; i++)
+    {
+      dma_heap_slot *slot = slots[i];
+      dma_slot_alloc_snap snap;
+      bool skip = false;
+      uint16_t slot_err = OS_NO_MEMORY;
+      uint8_t *ptr;
+      irqstate_t flags = spin_lock_irqsave(&g_os_dma_lock);
+
+      if (!slot->active || slot->alloc_count == UINT32_MAX)
+        {
+          if (slot->active && slot->alloc_count == UINT32_MAX)
+            {
+              saw_no_mem = true;
+            }
+          os_dma_priv_unpin_slot_locked(slot);
+          skip = true;
+        }
+      else
+        {
+          snapshot_slot_locked(slot, true, 0ULL, &snap);
+        }
+      spin_unlock_irqrestore(&g_os_dma_lock, flags);
+      if (skip)
+        {
+          continue;
+        }
+
+      ptr = dma_alloc_from_slot(&snap, bytes, align, true, false, 0ULL,
+                                req_win, NULL, NULL, &slot_err);
+      if (ptr != NULL || slot_err == OS_BUSY)
+        {
+          uint32_t j;
+          if (i + 1u < count)
+            {
+              flags = spin_lock_irqsave(&g_os_dma_lock);
+              for (j = i + 1u; j < count; j++)
+                {
+                  os_dma_priv_unpin_slot_locked(slots[j]);
+                }
+              spin_unlock_irqrestore(&g_os_dma_lock, flags);
+            }
+          if (ptr != NULL)
+            {
+              *out_cpu_addr = ptr;
+              return OS_RESULT_OK;
+            }
+          return dma_res(OS_BUSY);
+        }
+      if (slot_err == OS_CONFIG_CONFLICT)
+        {
+          saw_conflict = true;
+        }
+      else if (slot_err == OS_NO_MEMORY)
+        {
+          saw_no_mem = true;
+        }
+    }
+
+  if (saw_conflict)
+    {
+      return dma_res(OS_CONFIG_CONFLICT);
+    }
+  if (saw_no_mem)
+    {
+      return dma_res(OS_NO_MEMORY);
+    }
+  return dma_res(default_fail_err);
+}
+
+os_result os_dma_priv_alloc_in_window(const os_memory_window *win,
+                                      size_t bytes, size_t align,
+                                      uint8_t **out_cpu_addr)
+{
+  dma_heap_slot *small_slots[DMA_SMALL_CAND_CAP];
+  dma_heap_slot **slots = small_slots;
+  bool on_heap = false;
+  uint32_t count = 0u;
+  bool has_topo = false;
+  os_result res;
+
+  if (out_cpu_addr != NULL)
+    {
+      *out_cpu_addr = NULL;
+    }
+  if (os_typed_in_bad_thread_context())
+    {
+      return dma_res(OS_INVALID_CONTEXT);
+    }
+  if (win == NULL || win->size == 0u || bytes == 0u || out_cpu_addr == NULL ||
+      !os_dma_priv_align_arg_valid(align))
+    {
+      return dma_res(OS_INVALID_ARGUMENT);
+    }
+  if ((win->access & OS_MEMORY_ACCESS_RW) != OS_MEMORY_ACCESS_RW)
+    {
+      return dma_res(OS_PERMISSION_DENIED);
+    }
+
+  /* Stage 1: fixed-range active heaps strictly contained in win. */
+  res = acquire_filtered_slots(DMA_SLOT_FILTER_WIN_FIXED, win, 0u,
+                               small_slots, &slots, &on_heap, &count,
+                               &has_topo);
+  if (res.code != OS_OK)
+    {
+      return res;
+    }
+  if (!has_topo)
+    {
+      return dma_res(OS_UNAVAILABLE);
+    }
+  if (count > 0u)
+    {
+      res = try_alloc_filtered_slots(slots, count, bytes, align, win,
+                                     OS_NO_MEMORY, out_cpu_addr);
+      if (on_heap)
+        {
+          os_typed_free(slots);
+        }
+      return res;
+    }
+
+  /* Stage 2: only probe use_krn_heap slots when zero fixed-range heaps
+   * cover win; req_win enforcement rejects pointers outside win immediately.
+   */
+  res = acquire_filtered_slots(DMA_SLOT_FILTER_WIN_KRN, win, 0u,
+                               small_slots, &slots, &on_heap, &count,
+                               &has_topo);
+  if (res.code != OS_OK)
+    {
+      return res;
+    }
+  if (!has_topo)
+    {
+      return dma_res(OS_UNAVAILABLE);
+    }
+  if (count == 0u)
+    {
+      return dma_res(OS_DMA_UNREACHABLE);
+    }
+
+  res = try_alloc_filtered_slots(slots, count, bytes, align, win,
+                                 OS_DMA_UNREACHABLE, out_cpu_addr);
+  if (on_heap)
+    {
+      os_typed_free(slots);
+    }
+  return res;
+}
+
+os_result os_dma_priv_alloc_tier(os_dma_heap_tier tier,
+                                 size_t bytes, size_t align,
+                                 uint8_t **out_cpu_addr)
+{
+  dma_heap_slot *small_slots[DMA_SMALL_CAND_CAP];
+  dma_heap_slot **slots = small_slots;
+  bool on_heap = false;
+  uint32_t count = 0u;
+  bool has_topo = false;
+  os_result res;
+
+  if (out_cpu_addr != NULL)
+    {
+      *out_cpu_addr = NULL;
+    }
+  if (os_typed_in_bad_thread_context())
+    {
+      return dma_res(OS_INVALID_CONTEXT);
+    }
+  if (bytes == 0u || out_cpu_addr == NULL ||
+      !os_dma_priv_align_arg_valid(align) ||
+      (uint8_t)tier > (uint8_t)OS_DMA_HEAP_ONCHIP_DEDICATED)
+    {
+      return dma_res(OS_INVALID_ARGUMENT);
+    }
+
+  res = acquire_filtered_slots(DMA_SLOT_FILTER_TIER, NULL, (uint8_t)tier,
+                               small_slots, &slots, &on_heap, &count,
+                               &has_topo);
+  if (res.code != OS_OK)
+    {
+      return res;
+    }
+  if (!has_topo)
+    {
+      return dma_res(OS_UNAVAILABLE);
+    }
+  if (count == 0u)
+    {
+      return dma_res(OS_DMA_UNREACHABLE);
+    }
+
+  res = try_alloc_filtered_slots(slots, count, bytes, align, NULL,
+                                 OS_NO_MEMORY, out_cpu_addr);
+  if (on_heap)
+    {
+      os_typed_free(slots);
+    }
+  return res;
 }
 
 os_result os_dma_free(uint8_t *cpu_addr)

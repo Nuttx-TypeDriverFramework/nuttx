@@ -1986,7 +1986,7 @@ static int boot_fdt_block_alias(void)
   size_t str_len = sizeof(strs) - 1u;
   static const os_driver_entry drvs[1] =
   {
-    { "ws,mock-blk", &g_ws_fdt_blk_drv, NULL, 0u, NULL, 0u, 0u }
+    { .compatible = "ws,mock-blk", .driver = &g_ws_fdt_blk_drv, .family = OS_FAMILY_BLOCK }
   };
   static const os_dtb_field_desc blk_fields[1] =
   {

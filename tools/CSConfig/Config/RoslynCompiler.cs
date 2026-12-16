@@ -1,7 +1,9 @@
 using System.Numerics;
+using System.Text;
 using System.Xml.Linq;
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
+using Microsoft.CodeAnalysis.Text;
 
 namespace CSConfig.Runtime;
 
@@ -36,12 +38,12 @@ public static class RoslynCompiler
         return paths.Select(p => MetadataReference.CreateFromFile(p)).ToArray();
     });
 
-    private static readonly Lazy<PortableExecutableReference[]> CachedSystemReferences = new(() =>
+    private static readonly Lazy<string[]> CachedSystemReferencePaths = new(() =>
     {
         var cmp = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
         string runtimeDir = Path.GetFullPath(Path.GetDirectoryName(typeof(object).Assembly.Location)!);
         string tpa = (string?)AppContext.GetData("TRUSTED_PLATFORM_ASSEMBLIES") ?? "";
-        var paths = tpa.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries)
+        return tpa.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries)
             .Where(p => !string.IsNullOrWhiteSpace(p) && File.Exists(p))
             .Select(Path.GetFullPath)
             .Where(p => cmp.Equals(Path.GetDirectoryName(p), runtimeDir))
@@ -50,11 +52,30 @@ public static class RoslynCompiler
             .Distinct(cmp)
             .OrderBy(p => p, StringComparer.Ordinal)
             .ToArray();
-        return paths.Select(p => MetadataReference.CreateFromFile(p)).ToArray();
     });
+
+    private static readonly Lazy<PortableExecutableReference[]> CachedSystemReferences = new(() =>
+        CachedSystemReferencePaths.Value.Select(p => MetadataReference.CreateFromFile(p)).ToArray());
+
+    private static readonly Lazy<HashSet<string>> CachedTrustedPlatformAssemblySimpleNames = new(() =>
+    {
+        string tpa = (string?)AppContext.GetData("TRUSTED_PLATFORM_ASSEMBLIES") ?? "";
+        return tpa.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries)
+            .Select(Path.GetFileNameWithoutExtension)
+            .Where(static n => !string.IsNullOrWhiteSpace(n))
+            .ToHashSet(StringComparer.OrdinalIgnoreCase)!;
+    });
+
+    private static readonly Lazy<HashSet<string>> CachedSystemReferenceSimpleNames = new(() =>
+        CachedSystemReferencePaths.Value
+            .Select(Path.GetFileNameWithoutExtension)
+            .Where(static n => !string.IsNullOrWhiteSpace(n))
+            .ToHashSet(StringComparer.OrdinalIgnoreCase)!);
 
     public static IReadOnlyList<PortableExecutableReference> BaseReferences => CachedBaseReferences.Value;
     public static IReadOnlyList<PortableExecutableReference> SystemReferences => CachedSystemReferences.Value;
+    public static IReadOnlySet<string> SystemReferenceSimpleNames => CachedSystemReferenceSimpleNames.Value;
+    public static IReadOnlySet<string> TrustedPlatformAssemblySimpleNames => CachedTrustedPlatformAssemblySimpleNames.Value;
 
     public static CSharpCompilation CreateCompilation(
         string assemblyName,
@@ -101,6 +122,63 @@ public static class RoslynCompiler
                 .ToArray();
             throw new InvalidDataException(string.Join(Environment.NewLine, errors));
         }
+    }
+
+    public static void EmitAssemblyFromFiles(
+        string assemblyName,
+        IReadOnlyList<(string Path, string Source)> sources,
+        IReadOnlyList<string> extraReferencePaths,
+        Stream peStream,
+        Func<string, string>? mapDiagnosticPath = null,
+        bool systemReferencesOnly = false)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(assemblyName);
+        ArgumentNullException.ThrowIfNull(sources);
+        ArgumentNullException.ThrowIfNull(extraReferencePaths);
+        ArgumentNullException.ThrowIfNull(peStream);
+
+        var trees = new SyntaxTree[sources.Count];
+        for (int i = 0; i < sources.Count; i++)
+        {
+            var (path, source) = sources[i];
+            ArgumentNullException.ThrowIfNull(source);
+            trees[i] = CSharpSyntaxTree.ParseText(
+                SourceText.From(source, Encoding.UTF8),
+                ParseOptions,
+                path: path ?? string.Empty);
+        }
+
+        var cmp = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+        var seenPaths = new HashSet<string>(cmp);
+        IReadOnlyList<PortableExecutableReference> baseRefs = systemReferencesOnly ? SystemReferences : BaseReferences;
+        foreach (var baseRef in baseRefs)
+        {
+            if (!string.IsNullOrWhiteSpace(baseRef.FilePath))
+                seenPaths.Add(Path.GetFullPath(baseRef.FilePath));
+        }
+
+        var extraRefs = new List<MetadataReference>(extraReferencePaths.Count);
+        foreach (string rawPath in extraReferencePaths)
+        {
+            if (string.IsNullOrWhiteSpace(rawPath))
+                continue;
+            string fullPath = Path.GetFullPath(rawPath);
+            if (!File.Exists(fullPath))
+                throw new FileNotFoundException($"Metadata reference assembly not found: {fullPath}", fullPath);
+            if (!seenPaths.Add(fullPath))
+                continue;
+            byte[] image = File.ReadAllBytes(fullPath);
+            extraRefs.Add(MetadataReference.CreateFromImage(image, filePath: fullPath));
+        }
+
+        EmitAssembly(
+            assemblyName,
+            trees,
+            extraRefs,
+            manifestResources: null,
+            peStream,
+            mapDiagnosticPath,
+            systemReferencesOnly);
     }
 
     private static string FormatDiagnostic(Diagnostic diagnostic, Func<string, string>? mapPath)

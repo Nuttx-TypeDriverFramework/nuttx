@@ -141,7 +141,8 @@ public sealed class I2cFamily : DeviceCountFamilyPackageBase
 
             if (bus.MaxSessions > 0u && totalSessions > bus.MaxSessions)
             {
-                ctx.Error(bus.Source, "OSCFG_CONFIG_MISSING",
+                SourceRef busSrc = bus.Source ?? new SourceRef(platform.Source?.File ?? platform.BoardName, bus.Name);
+                ctx.Error(busSrc, "OSCFG_CONFIG_MISSING",
                     $"I2C bus '{bus.Name}' MaxSessions ({bus.MaxSessions}) is insufficient for attached I2C slave devices requiring {totalSessions} session(s). Increase MaxSessions to at least {totalSessions} (max {MaxSupportedSessions}).");
             }
         }

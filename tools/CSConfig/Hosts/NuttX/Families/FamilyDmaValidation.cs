@@ -5,25 +5,28 @@ namespace CSConfig.NuttX.Families;
 
 internal static class FamilyDmaValidation
 {
-    private static readonly AsyncLocal<(bool Active, IChip? PlatformChip, IReadOnlyList<MemoryWindow>? PlatformWindows)> PlatformValidationScope = new();
+    private static readonly AsyncLocal<(bool Active, IChip? PlatformChip, IReadOnlyList<MemoryWindow>? PlatformWindows, bool AllowDynamicStorageDomains)> PlatformValidationScope = new();
 
-    public readonly struct Scope(bool prevActive, IChip? prevChip, IReadOnlyList<MemoryWindow>? prevWindows) : IDisposable
+    public readonly struct Scope(bool prevActive, IChip? prevChip, IReadOnlyList<MemoryWindow>? prevWindows, bool prevAllowDynamic) : IDisposable
     {
-        public void Dispose() => PlatformValidationScope.Value = (prevActive, prevChip, prevWindows);
+        public void Dispose() => PlatformValidationScope.Value = (prevActive, prevChip, prevWindows, prevAllowDynamic);
     }
 
-    public static Scope UsePlatformValidationScope(IChip? platformChip, IReadOnlyList<MemoryWindow> platformWindows)
+    public static Scope UsePlatformValidationScope(
+        IChip? platformChip,
+        IReadOnlyList<MemoryWindow> platformWindows,
+        bool allowDynamicStorageDomains = false)
     {
         var prev = PlatformValidationScope.Value;
-        PlatformValidationScope.Value = (true, platformChip, platformWindows);
-        return new Scope(prev.Active, prev.PlatformChip, prev.PlatformWindows);
+        PlatformValidationScope.Value = (true, platformChip, platformWindows, allowDynamicStorageDomains);
+        return new Scope(prev.Active, prev.PlatformChip, prev.PlatformWindows, prev.AllowDynamicStorageDomains);
     }
 
     public static bool IsInsidePlatformValidation => PlatformValidationScope.Value.Active;
 
     public static uint ResolveDcacheLineBytes(IChip? chip, IReadOnlyList<MemoryWindow>? nodeWindows = null)
     {
-        var (_, platChip, platWins) = PlatformValidationScope.Value;
+        var (_, platChip, platWins, _) = PlatformValidationScope.Value;
         uint maxLine = 0u;
 
         static void Scan(IReadOnlyList<MemoryWindow>? wins, ref uint currentMax)
@@ -50,7 +53,7 @@ internal static class FamilyDmaValidation
         if (explicitCacheLineBytes > 0u)
             return Math.Max(ChipCacheGeometry.MinDmaAlignBytes, explicitCacheLineBytes);
 
-        var (active, platChip, platWins) = PlatformValidationScope.Value;
+        var (active, platChip, platWins, _) = PlatformValidationScope.Value;
         if (active && (platChip is not null || platWins is { Count: > 0 }))
             return ChipCacheGeometry.ResolveDcacheLineBytes(platChip, platWins);
 
@@ -59,7 +62,7 @@ internal static class FamilyDmaValidation
         {
             foreach (var dev in devices)
             {
-                if (dev is null)
+                if (dev is null || dev.Storage is null)
                     continue;
                 foreach (var st in dev.Storage)
                 {
@@ -86,7 +89,7 @@ internal static class FamilyDmaValidation
 
     private static IReadOnlyList<MemoryWindow> ResolveEffectiveWindows(IReadOnlyList<MemoryWindow> nodeWindows)
     {
-        var (_, _, platWins) = PlatformValidationScope.Value;
+        var (_, _, platWins, _) = PlatformValidationScope.Value;
         if (platWins is null || platWins.Count == 0)
             return nodeWindows;
         if (nodeWindows.Count == 0)
@@ -195,7 +198,8 @@ internal static class FamilyDmaValidation
                 return;
             }
 
-            if (defaultRamWin is not null &&
+            if (!PlatformValidationScope.Value.AllowDynamicStorageDomains &&
+                defaultRamWin is not null &&
                 !string.Equals(win.Name.Trim(), defaultRamWin.Name.Trim(), StringComparison.OrdinalIgnoreCase))
             {
                 ctx.Error(source, "OSCFG_DMA_DOMAIN",

@@ -46,10 +46,12 @@ internal static class StorageLayoutBuilder
         var usageByDomain = new Dictionary<string, (ulong TotalBytes, int DeviceCount, ulong MaxSingleBytes, SourceRef PreferredSource)>(StringComparer.OrdinalIgnoreCase);
         foreach (var dev in platform.Devices)
         {
-            SourceRef devSrc = dev.Source.Normalize(sourceRootDirectory);
+            SourceRef devSrc = (dev.Source ?? new SourceRef(boardSourceFile ?? platform.BoardName, dev.Name)).Normalize(sourceRootDirectory);
+            if (dev.Storage is null)
+                continue;
             foreach (var st in dev.Storage)
             {
-                if (st.Bytes == 0u)
+                if (st is null || st.Bytes == 0u)
                     continue;
                 string? domain = !string.IsNullOrWhiteSpace(st.MemoryDomain)
                     ? st.MemoryDomain.Trim()
@@ -188,10 +190,13 @@ internal static class StorageLayoutBuilder
 
         try
         {
-            foreach (var res in device.Resources)
+            if (device.Resources is not null)
             {
-                if (res is not null)
-                    AppendCRefStorages(res.Config, list);
+                foreach (var res in device.Resources)
+                {
+                    if (res is not null)
+                        AppendCRefStorages(res.Config, list);
+                }
             }
 
             if (!string.IsNullOrEmpty(device.Family?.Name))
@@ -199,7 +204,7 @@ internal static class StorageLayoutBuilder
 
             AppendCRefStorages(device.HwConfig, list);
         }
-        catch (Exception ex) when (ex is InvalidDataException or KeyNotFoundException)
+        catch (Exception ex) when (ex is InvalidDataException or KeyNotFoundException or ArgumentException)
         {
             // Malformed CValue diagnostics are emitted by ValidateBoardCValues.
         }
@@ -233,10 +238,13 @@ internal static class StorageLayoutBuilder
             var dtbStorages = CollectDeviceCRefStoragesInDtbOrder(device);
             var seenInDtb = new HashSet<StorageRequest>(dtbStorages, ReferenceEqualityComparer.Instance);
             var combined = new List<StorageRequest>(dtbStorages);
-            foreach (var st in device.Storage)
+            if (device.Storage is not null)
             {
-                if (st is not null && seenInDtb.Add(st))
-                    combined.Add(st);
+                foreach (var st in device.Storage)
+                {
+                    if (st is not null && seenInDtb.Add(st))
+                        combined.Add(st);
+                }
             }
 
             foreach (var st in combined)
@@ -296,13 +304,22 @@ internal static class StorageLayoutBuilder
                 break;
 
             case CStruct st:
-                foreach (var field in st.Fields)
-                    AppendCRefStorages(field.Value, target);
+                if (st.Fields is not null)
+                {
+                    foreach (var field in st.Fields)
+                    {
+                        if (field is not null)
+                            AppendCRefStorages(field.Value, target);
+                    }
+                }
                 break;
 
             case CArray arr:
-                foreach (var item in arr.Items)
-                    AppendCRefStorages(item, target);
+                if (arr.Items is not null)
+                {
+                    foreach (var item in arr.Items)
+                        AppendCRefStorages(item, target);
+                }
                 break;
         }
     }

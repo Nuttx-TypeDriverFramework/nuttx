@@ -1,5 +1,6 @@
 using System.Buffers.Binary;
 using System.Globalization;
+using System.Numerics;
 using System.Text;
 
 namespace CSConfig.Hardware;
@@ -53,17 +54,42 @@ public static class PlatformDtbWriter
     private const uint FdtNop = 4u;
     private const uint FdtEnd = 9u;
 
-    public static byte[] Write(IPlatform platform, ReadOnlySpan<byte> firmwareFingerprint)
+    public static byte[] Write(
+        IPlatform platform,
+        ReadOnlySpan<byte> firmwareFingerprint = default,
+        ReadOnlySpan<byte> clockHash = default)
     {
         ArgumentNullException.ThrowIfNull(platform);
-        if (firmwareFingerprint.Length != FingerprintSize)
+        if (!firmwareFingerprint.IsEmpty && firmwareFingerprint.Length != FingerprintSize)
             throw new ArgumentException($"Firmware fingerprint must be exactly {FingerprintSize} bytes.", nameof(firmwareFingerprint));
+        if (!clockHash.IsEmpty && clockHash.Length != ClockHash.HashSize)
+            throw new ArgumentException($"Clock hash must be exactly {ClockHash.HashSize} bytes.", nameof(clockHash));
 
-        var compileCtx = new ValidationContext();
-        platform.Chip.CompileBoardDevices(platform, compileCtx);
-        compileCtx.ThrowIfErrors();
+        string boardLabel = string.IsNullOrWhiteSpace(platform.BoardName) ? "<unnamed>" : platform.BoardName;
+        SourceRef boardSrc = platform.Source ?? new SourceRef(boardLabel, "BoardDefinition");
+        ValidateRootMetadata(platform, boardSrc);
+        if (platform.Providers is null)
+            throw new InvalidDataException($"{boardSrc.File}:{nameof(IPlatform.Providers)} OSCFG_TOPOLOGY: Platform Providers must not be null.");
+        if (platform.Devices is null)
+            throw new InvalidDataException($"{boardSrc.File}:{nameof(IPlatform.Devices)} OSCFG_TOPOLOGY: Platform Devices must not be null.");
+        if (platform.Aliases is null)
+            throw new InvalidDataException($"{boardSrc.File}:{nameof(IPlatform.Aliases)} OSCFG_TOPOLOGY: Platform Aliases must not be null.");
+        if (platform.Chosen is null)
+            throw new InvalidDataException($"{boardSrc.File}:{nameof(IPlatform.Chosen)} OSCFG_TOPOLOGY: Platform Chosen must not be null.");
+        if (platform.MemoryWindows is null)
+            throw new InvalidDataException($"{boardSrc.File}:{nameof(IPlatform.MemoryWindows)} OSCFG_DMA_DOMAIN: Platform MemoryWindows must not be null.");
 
-        SourceRef boardSrc = platform.Source ?? new SourceRef(platform.BoardName, "BoardDefinition");
+        if (!platform.IsCompiled)
+        {
+            var compileCtx = new ValidationContext();
+            platform.Chip.CompileBoardDevices(platform, compileCtx);
+            compileCtx.ThrowIfErrors();
+        }
+
+        ReadOnlySpan<byte> effectiveClockHash = clockHash.IsEmpty
+            ? ClockHash.Compute(platform)
+            : clockHash;
+
         SourceRef aliasSrc = new(boardSrc.File, nameof(BoardDefinition.Aliases));
         SourceRef chosenSrc = platform.Chosen.Source ?? new SourceRef(boardSrc.File, nameof(BoardDefinition.Chosen));
 
@@ -74,52 +100,11 @@ public static class PlatformDtbWriter
         foreach (var d in sortedDevices)
             devicesByName.Add(d.Name, d);
 
-        var seenRawAliases = new HashSet<string>(StringComparer.Ordinal);
-        var seenAliasProps = new HashSet<string>(StringComparer.Ordinal);
-        var validatedAliases = new List<AliasEntry>(platform.Aliases.Count);
-        foreach (var entry in platform.Aliases)
-        {
-            if (entry is null)
-            {
-                throw new InvalidDataException(
-                    $"{aliasSrc.File}:{aliasSrc.Member} OSCFG_TOPOLOGY: Alias entry on board '{platform.BoardName}' must not be null.");
-            }
-
-            string alias = entry.Name;
-            string target = entry.Target;
-
-            if (string.IsNullOrEmpty(alias) ||
-                alias.Contains('/') ||
-                alias.Contains('\0') ||
-                alias.Any(c => c is < '!' or > '~'))
-            {
-                throw new InvalidDataException(
-                    $"{aliasSrc.File}:{aliasSrc.Member} OSCFG_TOPOLOGY: Alias name '{alias}' on board '{platform.BoardName}' must be non-empty printable ASCII without whitespace or '/'.");
-            }
-
-            if (!seenRawAliases.Add(alias))
-            {
-                throw new InvalidDataException(
-                    $"{aliasSrc.File}:{aliasSrc.Member} OSCFG_TOPOLOGY: Duplicate alias '{alias}' on board '{platform.BoardName}'.");
-            }
-
-            string sanitizedAlias = SanitizePropertyName(alias);
-            if (!seenAliasProps.Add(sanitizedAlias))
-            {
-                throw new InvalidDataException(
-                    $"{aliasSrc.File}:{aliasSrc.Member} OSCFG_TOPOLOGY: Duplicate sanitized alias name '{sanitizedAlias}' on board '{platform.BoardName}'.");
-            }
-
-            if (string.IsNullOrWhiteSpace(target))
-                throw new InvalidDataException($"{aliasSrc.File}:{aliasSrc.Member} OSCFG_TOPOLOGY: Alias '{alias}' on board '{platform.BoardName}' must target a non-empty device name.");
-
-            if (!devicesByName.ContainsKey(target))
-                throw new InvalidDataException($"{aliasSrc.File}:{aliasSrc.Member} OSCFG_TOPOLOGY: Alias '{alias}' points to missing device '{target}' on board '{platform.BoardName}'.");
-
-            validatedAliases.Add(entry);
-        }
-
-        validatedAliases.Sort((a, b) => StringComparer.Ordinal.Compare(a.Name, b.Name));
+        List<AliasEntry> validatedAliases = ValidateAndSortAliases(
+            platform.Aliases,
+            devicesByName,
+            platform.BoardName,
+            aliasSrc);
 
         IDeviceNode? consoleDevice = null;
         if (!string.IsNullOrWhiteSpace(platform.Chosen.Console))
@@ -128,10 +113,10 @@ public static class PlatformDtbWriter
                 throw new InvalidDataException($"{chosenSrc.File}:{chosenSrc.Member} OSCFG_TOPOLOGY: Chosen console device '{platform.Chosen.Console}' was not found on board '{platform.BoardName}'.");
         }
 
-        var providerPhandles = new Dictionary<string, uint>(StringComparer.Ordinal);
+        var providerPhandles = new Dictionary<IProviderNode, uint>(ReferenceEqualityComparer.Instance);
         uint nextPhandle = 1u;
         foreach (var provider in sortedProviders)
-            providerPhandles.Add(provider.Symbol, nextPhandle++);
+            providerPhandles.Add(provider, nextPhandle++);
 
         var devicePhandles = new Dictionary<IDeviceNode, uint>(ReferenceEqualityComparer.Instance);
         foreach (var device in sortedDevices)
@@ -141,7 +126,9 @@ public static class PlatformDtbWriter
         dtb.BeginNode("");
         dtb.PropertyU32("format-version", FormatVersion);
         dtb.PropertyU32("crc32", 0u);
-        dtb.Property("firmware-fingerprint", firmwareFingerprint);
+        if (!firmwareFingerprint.IsEmpty)
+            dtb.Property("firmware-fingerprint", firmwareFingerprint);
+        dtb.Property("clock-hash", effectiveClockHash);
         dtb.PropertyString("compatible", $"{platform.Chip.Architecture},{platform.Chip.Name}");
         dtb.PropertyString("board", platform.BoardName);
         dtb.PropertyString("part", platform.Chip.Name);
@@ -150,8 +137,19 @@ public static class PlatformDtbWriter
 
         if (platform.MemoryWindows.Count > 0)
         {
-            const uint validAccessMask = (uint)MemoryAccess.ReadWriteExecute;
-            var sortedWindows = platform.MemoryWindows
+            var winErrors = new List<string>();
+            IReadOnlyList<MemoryWindow> validatedWindows = BoardPlatform.ValidateMemoryWindows(
+                platform.MemoryWindows,
+                platform.Chip.AddressBits,
+                "Memory window",
+                winErrors);
+            if (winErrors.Count > 0)
+            {
+                throw new InvalidDataException(
+                    $"{boardSrc.File}:{nameof(IPlatform.MemoryWindows)} OSCFG_DMA_DOMAIN: {winErrors[0]}");
+            }
+
+            var sortedWindows = validatedWindows
                 .OrderBy(w => w.CpuBase)
                 .ThenBy(w => w.DmaBase)
                 .ThenBy(w => w.Size)
@@ -162,19 +160,13 @@ public static class PlatformDtbWriter
             for (int i = 0; i < sortedWindows.Length; i++)
             {
                 var w = sortedWindows[i];
-                uint accessBits = (uint)w.Access;
-                if (w.Access == MemoryAccess.None || (accessBits & ~validAccessMask) != 0u)
-                {
-                    throw new InvalidDataException(
-                        $"{boardSrc.File}:{nameof(IPlatform.MemoryWindows)} OSCFG_DMA_DOMAIN: Memory window '{w.Name}' has invalid MemoryAccess flags (0x{accessBits:X}).");
-                }
                 dtb.BeginNode("item-" + i.ToString(CultureInfo.InvariantCulture));
                 dtb.PropertyString("name", w.Name);
                 dtb.PropertyU64("cpu-base", w.CpuBase);
                 dtb.PropertyU64("dma-base", w.DmaBase);
                 dtb.PropertyU64("size", w.Size);
                 dtb.PropertyU64("master-mask", w.MasterMask);
-                dtb.PropertyU32("access", accessBits);
+                dtb.PropertyU32("access", (uint)w.Access);
                 dtb.PropertyU32("cache-policy", (uint)w.CachePolicy);
                 dtb.PropertyU32("cache-line-bytes", w.CacheLineBytes);
                 dtb.EndNode();
@@ -195,23 +187,533 @@ public static class PlatformDtbWriter
             dtb.PropertyString(entry.Name, entry.Target);
         dtb.EndNode();
 
+        EmitProvidersNode(dtb, sortedProviders, providerPhandles, boardSrc);
+        EmitDevicesNode(dtb, sortedDevices, devicePhandles, providerPhandles, boardSrc);
+
+        dtb.EndNode();
+
+        byte[] fdtBytes = dtb.Finish();
+        StampRootCrc32(fdtBytes);
+        return fdtBytes;
+    }
+
+    public static byte[] WriteOverlay(
+        IPlatform basePlatform,
+        IReadOnlyList<IDeviceNode> overlayDevices,
+        Aliases overlayAliases,
+        ReadOnlySpan<byte> clockHash = default)
+    {
+        ArgumentNullException.ThrowIfNull(overlayAliases);
+        return WriteOverlayCore(basePlatform, overlayDevices, overlayAliases, prevalidatedAliases: null, clockHash);
+    }
+
+    internal static byte[] WriteOverlayValidated(
+        IPlatform basePlatform,
+        IReadOnlyList<IDeviceNode> overlayDevices,
+        IReadOnlyList<AliasEntry> validatedAliases,
+        ReadOnlySpan<byte> clockHash = default)
+    {
+        ArgumentNullException.ThrowIfNull(validatedAliases);
+        return WriteOverlayCore(basePlatform, overlayDevices, overlayAliases: null, prevalidatedAliases: validatedAliases, clockHash);
+    }
+
+    private static byte[] WriteOverlayCore(
+        IPlatform basePlatform,
+        IReadOnlyList<IDeviceNode> overlayDevices,
+        Aliases? overlayAliases,
+        IReadOnlyList<AliasEntry>? prevalidatedAliases,
+        ReadOnlySpan<byte> clockHash)
+    {
+        ArgumentNullException.ThrowIfNull(basePlatform);
+        ArgumentNullException.ThrowIfNull(overlayDevices);
+        if (!clockHash.IsEmpty && clockHash.Length != ClockHash.HashSize)
+            throw new ArgumentException($"Clock hash must be exactly {ClockHash.HashSize} bytes.", nameof(clockHash));
+
+        string boardLabel = string.IsNullOrWhiteSpace(basePlatform.BoardName) ? "<unnamed>" : basePlatform.BoardName;
+        SourceRef boardSrc = basePlatform.Source ?? new SourceRef(boardLabel, nameof(OverlayDefinition));
+        ValidateRootMetadata(basePlatform, boardSrc);
+        if (basePlatform.Providers is null)
+            throw new InvalidDataException($"{boardSrc.File}:{nameof(IPlatform.Providers)} OSCFG_TOPOLOGY: Base platform Providers must not be null.");
+        if (basePlatform.Devices is null)
+            throw new InvalidDataException($"{boardSrc.File}:{nameof(IPlatform.Devices)} OSCFG_TOPOLOGY: Base platform Devices must not be null.");
+        SourceRef aliasSrc = new(boardSrc.File, nameof(BoardDefinition.Aliases));
+
+        if (overlayDevices.Count == 0)
+            throw new InvalidDataException($"{boardSrc.File}:Devices OSCFG_TOPOLOGY: Overlay must declare at least one device.");
+
+        ReadOnlySpan<byte> effectiveClockHash = clockHash.IsEmpty
+            ? ClockHash.Compute(basePlatform)
+            : clockHash;
+
+        var baseDeviceSet = new HashSet<IDeviceNode>(ReferenceEqualityComparer.Instance);
+        var baseNames = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var d in basePlatform.Devices)
+        {
+            if (d is null)
+                throw new InvalidDataException($"{boardSrc.File}:Devices OSCFG_TOPOLOGY: Base platform devices must not contain null entries.");
+            baseDeviceSet.Add(d);
+            if (!string.IsNullOrEmpty(d.Name))
+                baseNames.Add(d.Name);
+        }
+        var baseProvidersBySymbol = new Dictionary<string, IProviderNode>(StringComparer.Ordinal);
+        foreach (var p in SortAndValidateProviders(basePlatform.Providers, boardSrc))
+            baseProvidersBySymbol.Add(p.Symbol, p);
+
+        var seenNames = new HashSet<string>(StringComparer.Ordinal);
+        var overlaySet = new HashSet<IDeviceNode>(ReferenceEqualityComparer.Instance);
+        foreach (var d in overlayDevices)
+        {
+            if (d is null)
+                throw new InvalidDataException($"{boardSrc.File}:Devices OSCFG_TOPOLOGY: Overlay devices must not contain null entries.");
+            SourceRef devSrc = d.Source ?? boardSrc;
+            ValidateDeviceIdentity(d, devSrc, "Overlay device", requireOverlayLevel: true);
+            if (baseNames.Contains(d.Name))
+                throw new InvalidDataException($"{devSrc.File}:{devSrc.Member} OSCFG_TOPOLOGY: Overlay device name '{d.Name}' collides with base board device.");
+            if (!seenNames.Add(d.Name))
+                throw new InvalidDataException($"{devSrc.File}:{devSrc.Member} OSCFG_TOPOLOGY: Duplicate overlay device name '{d.Name}'.");
+            if (!overlaySet.Add(d))
+                throw new InvalidDataException($"{devSrc.File}:{devSrc.Member} OSCFG_TOPOLOGY: Duplicate overlay device node reference '{d.Name}'.");
+            if (d is IMemoryWindowContributor)
+                throw new InvalidDataException($"{devSrc.File}:{devSrc.Member} OSCFG_TOPOLOGY: Overlay device '{d.Name}' implements IMemoryWindowContributor, which is forbidden in runtime overlays.");
+        }
+
+        var referencedBaseSet = new HashSet<IDeviceNode>(ReferenceEqualityComparer.Instance);
+        var referencedProvidersBySymbol = new Dictionary<string, IProviderNode>(StringComparer.Ordinal);
+
+        foreach (var d in overlayDevices)
+        {
+            SourceRef devSrc = d.Source ?? boardSrc;
+            if (d.Parent is { } parent)
+            {
+                if (ReferenceEquals(parent, d))
+                    throw new InvalidDataException($"{devSrc.File}:{devSrc.Member} OSCFG_TOPOLOGY: Overlay device '{d.Name}' cannot be its own parent.");
+                if (baseDeviceSet.Contains(parent))
+                {
+                    if (referencedBaseSet.Add(parent))
+                        ValidateDeviceIdentity(parent, parent.Source ?? boardSrc, "Referenced base device");
+                }
+                else if (!overlaySet.Contains(parent))
+                {
+                    throw new InvalidDataException($"{devSrc.File}:{devSrc.Member} OSCFG_TOPOLOGY: Overlay device '{d.Name}' references unknown parent '{parent.Name}'.");
+                }
+                if ((int)d.Level < (int)parent.Level)
+                    throw new InvalidDataException($"{devSrc.File}:{devSrc.Member} OSCFG_TOPOLOGY: Overlay device '{d.Name}' InitLevel '{d.Level}' cannot precede parent '{parent.Name}' InitLevel '{parent.Level}'.");
+            }
+
+            foreach (var refDev in CollectReferencedDevices(d))
+            {
+                if (ReferenceEquals(refDev, d))
+                    throw new InvalidDataException($"{devSrc.File}:{devSrc.Member} OSCFG_TOPOLOGY: Overlay device '{d.Name}' cannot reference itself via CRefNode.");
+                if (baseDeviceSet.Contains(refDev))
+                {
+                    if (referencedBaseSet.Add(refDev))
+                        ValidateDeviceIdentity(refDev, refDev.Source ?? boardSrc, "Referenced base device");
+                }
+                else if (!overlaySet.Contains(refDev))
+                {
+                    throw new InvalidDataException($"{devSrc.File}:{devSrc.Member} OSCFG_TOPOLOGY: Overlay device '{d.Name}' CRefNode references unknown device '{refDev.Name}'.");
+                }
+                if ((int)d.Level < (int)refDev.Level)
+                    throw new InvalidDataException($"{devSrc.File}:{devSrc.Member} OSCFG_TOPOLOGY: Overlay device '{d.Name}' InitLevel '{d.Level}' cannot precede referenced device '{refDev.Name}' InitLevel '{refDev.Level}'.");
+            }
+
+            foreach (var prov in CollectReferencedProviders(d))
+            {
+                if (string.IsNullOrEmpty(prov.Symbol) ||
+                    !baseProvidersBySymbol.TryGetValue(prov.Symbol, out var registered) ||
+                    !ReferenceEquals(registered, prov))
+                {
+                    throw new InvalidDataException($"{devSrc.File}:{devSrc.Member} OSCFG_TOPOLOGY: Overlay device '{d.Name}' references unknown provider '{prov.Symbol ?? "<null>"}'.");
+                }
+                referencedProvidersBySymbol.TryAdd(prov.Symbol, prov);
+            }
+        }
+
+        IReadOnlyList<IDeviceNode> sortedOverlayDevices = OrderDevices(overlayDevices, out IReadOnlyList<IDeviceNode> cycleDevices);
+        if (cycleDevices.Count > 0)
+        {
+            var cycleSrc = cycleDevices[0].Source ?? boardSrc;
+            var cycleNames = cycleDevices.Select(d => d.Name).OrderBy(n => n, StringComparer.Ordinal);
+            throw new InvalidDataException(
+                $"{cycleSrc.File}:{cycleSrc.Member} OSCFG_TOPOLOGY: Cyclic overlay device dependency detected involving: {string.Join(", ", cycleNames)}.");
+        }
+
+        IReadOnlyList<AliasEntry> validatedAliases;
+        if (prevalidatedAliases is not null)
+        {
+            validatedAliases = prevalidatedAliases;
+        }
+        else
+        {
+            var overlayDevicesByName = new Dictionary<string, IDeviceNode>(StringComparer.Ordinal);
+            foreach (var d in sortedOverlayDevices)
+                overlayDevicesByName.Add(d.Name, d);
+
+            var aliasCtx = new ValidationContext();
+            validatedAliases = ValidateAndSortOverlayAliases(
+                basePlatform,
+                overlayAliases!,
+                overlayDevicesByName,
+                basePlatform.BoardName,
+                aliasSrc,
+                sourceDir: null,
+                aliasCtx);
+            HardwareDiagnostics.ThrowNormalizedIfErrors(aliasCtx, sourceRootDirectory: null);
+        }
+
+        IProviderNode[] sortedProviders = referencedProvidersBySymbol.Values
+            .OrderBy(p => p.Symbol, StringComparer.Ordinal)
+            .ToArray();
+        IDeviceNode[] sortedBaseDevices = referencedBaseSet
+            .OrderBy(d => d.Name, StringComparer.Ordinal)
+            .ToArray();
+
+        var providerPhandles = new Dictionary<IProviderNode, uint>(ReferenceEqualityComparer.Instance);
+        uint nextPhandle = 1u;
+        foreach (var provider in sortedProviders)
+            providerPhandles.Add(provider, nextPhandle++);
+
+        var devicePhandles = new Dictionary<IDeviceNode, uint>(ReferenceEqualityComparer.Instance);
+        foreach (var baseDev in sortedBaseDevices)
+            devicePhandles.Add(baseDev, nextPhandle++);
+        foreach (var ovDev in sortedOverlayDevices)
+            devicePhandles.Add(ovDev, nextPhandle++);
+
+        var dtb = new DtbWriter();
+        dtb.BeginNode("");
+        dtb.PropertyU32("format-version", FormatVersion);
+        dtb.PropertyU32("crc32", 0u);
+        dtb.PropertyU32("is-overlay", 1u);
+        dtb.Property("clock-hash", effectiveClockHash);
+        dtb.PropertyString("compatible", $"{basePlatform.Chip.Architecture},{basePlatform.Chip.Name}");
+        dtb.PropertyString("board", basePlatform.BoardName);
+        dtb.PropertyString("part", basePlatform.Chip.Name);
+        dtb.PropertyString("architecture", basePlatform.Chip.Architecture);
+
+        EmitProvidersNode(dtb, sortedProviders, providerPhandles, boardSrc);
+
+        if (sortedBaseDevices.Length > 0)
+        {
+            dtb.BeginNode("base-devices");
+            dtb.PropertyU32("count", checked((uint)sortedBaseDevices.Length));
+            foreach (var baseDev in sortedBaseDevices)
+            {
+                dtb.BeginNode(baseDev.Name);
+                dtb.PropertyU32("phandle", devicePhandles[baseDev]);
+                dtb.PropertyString("family", baseDev.Family.Name);
+                dtb.PropertyString("compatible", baseDev.Driver.Compatible);
+                dtb.EndNode();
+            }
+            dtb.EndNode();
+        }
+
+        EmitDevicesNode(dtb, sortedOverlayDevices, devicePhandles, providerPhandles, boardSrc);
+
+        if (validatedAliases.Count > 0)
+        {
+            dtb.BeginNode("aliases");
+            foreach (var entry in validatedAliases)
+                dtb.PropertyString(entry.Name, entry.Target);
+            dtb.EndNode();
+        }
+
+        dtb.EndNode();
+
+        byte[] fdtBytes = dtb.Finish();
+        StampRootCrc32(fdtBytes);
+        return fdtBytes;
+    }
+
+    private static void ValidateRootMetadata(IPlatform platform, SourceRef boardSrc)
+    {
+        if (string.IsNullOrWhiteSpace(platform.BoardName) || !CValueValidation.TryValidateStrictUtf8String(platform.BoardName, out _))
+            throw new InvalidDataException($"{boardSrc.File}:Name OSCFG_TOPOLOGY: Board name must be a non-empty valid UTF-8 string without control characters.");
+        if (platform.Chip is null)
+            throw new InvalidDataException($"{boardSrc.File}:Chip OSCFG_TOPOLOGY: Platform Chip must not be null.");
+        if (string.IsNullOrWhiteSpace(platform.Chip.Name) || !CValueValidation.TryValidateStrictUtf8String(platform.Chip.Name, out _))
+            throw new InvalidDataException($"{boardSrc.File}:Chip OSCFG_TOPOLOGY: Chip.Name must be a non-empty valid UTF-8 string without control characters.");
+        if (string.IsNullOrWhiteSpace(platform.Chip.Architecture) || !CValueValidation.TryValidateStrictUtf8String(platform.Chip.Architecture, out _))
+            throw new InvalidDataException($"{boardSrc.File}:Chip OSCFG_TOPOLOGY: Chip.Architecture must be a non-empty valid UTF-8 string without control characters.");
+        if (platform.Chip.AddressBits is not (32 or 64))
+            throw new InvalidDataException($"{boardSrc.File}:Chip OSCFG_TOPOLOGY: Chip.AddressBits must be 32 or 64, got {platform.Chip.AddressBits}.");
+        if (platform.Clock is null)
+            throw new InvalidDataException($"{boardSrc.File}:Clock OSCFG_TOPOLOGY: Platform Clock must not be null.");
+    }
+
+    private static void ValidateDeviceIdentity(
+        IDeviceNode device,
+        SourceRef devSrc,
+        string labelPrefix,
+        bool requireOverlayLevel = false)
+    {
+        if (!CValueValidation.IsValidIdentifier(device.Name))
+            throw new InvalidDataException($"{devSrc.File}:{devSrc.Member} OSCFG_TOPOLOGY: {labelPrefix} name '{device.Name}' must be a valid C identifier.");
+        if (device.Family is null ||
+            string.IsNullOrWhiteSpace(device.Family.Name) ||
+            !CValueValidation.TryValidateStrictUtf8String(device.Family.Name, out _))
+        {
+            throw new InvalidDataException($"{devSrc.File}:{devSrc.Member} OSCFG_TOPOLOGY: {labelPrefix} '{device.Name}' must declare a non-empty valid Family.");
+        }
+        if (device.Driver is null)
+            throw new InvalidDataException($"{devSrc.File}:{devSrc.Member} OSCFG_TOPOLOGY: {labelPrefix} '{device.Name}' must declare a non-null Driver.");
+        if (string.IsNullOrWhiteSpace(device.Driver.Compatible) ||
+            !CValueValidation.TryValidateStrictUtf8String(device.Driver.Compatible, out _))
+        {
+            throw new InvalidDataException($"{devSrc.File}:{devSrc.Member} OSCFG_TOPOLOGY: {labelPrefix} '{device.Name}' Driver.Compatible must be a non-empty valid string.");
+        }
+        if (string.IsNullOrWhiteSpace(device.Driver.Symbol) ||
+            !CValueValidation.TryValidateStrictUtf8String(device.Driver.Symbol, out _))
+        {
+            throw new InvalidDataException($"{devSrc.File}:{devSrc.Member} OSCFG_TOPOLOGY: {labelPrefix} '{device.Name}' Driver.Symbol must be a non-empty valid string.");
+        }
+        if (device.Driver.Family != device.Family)
+        {
+            throw new InvalidDataException(
+                $"{devSrc.File}:{devSrc.Member} OSCFG_TOPOLOGY: {labelPrefix} '{device.Name}' driver '{device.Driver.Symbol}' belongs to family '{device.Driver.Family?.Name ?? "<null>"}', expected '{device.Family.Name}'.");
+        }
+        if (!Enum.IsDefined(device.Level))
+        {
+            throw new InvalidDataException(
+                $"{devSrc.File}:{devSrc.Member} OSCFG_TOPOLOGY: {labelPrefix} '{device.Name}' declares undefined InitLevel value '{(int)device.Level}'.");
+        }
+        if (requireOverlayLevel && device.Level < InitLevel.SocInfra)
+        {
+            throw new InvalidDataException(
+                $"{devSrc.File}:{devSrc.Member} OSCFG_TOPOLOGY: {labelPrefix} '{device.Name}' InitLevel '{device.Level}' must be >= InitLevel.SocInfra (20).");
+        }
+    }
+
+    internal static List<AliasEntry> ValidateAndSortOverlayAliases(
+        IPlatform basePlatform,
+        Aliases overlayAliases,
+        IReadOnlyDictionary<string, IDeviceNode> overlayByName,
+        string overlayName,
+        SourceRef aliasesSrc,
+        string? sourceDir,
+        ValidationContext ctx)
+    {
+        var boundBaseAliases = new HashSet<string>(StringComparer.Ordinal);
+        if (basePlatform.Aliases is not null)
+        {
+            foreach (var entry in basePlatform.Aliases)
+            {
+                if (entry is not null && !string.IsNullOrWhiteSpace(entry.Name))
+                    boundBaseAliases.Add(entry.Name);
+            }
+        }
+
+        var unboundOptionalBaseAliases = new Dictionary<string, FamilyRef>(StringComparer.Ordinal);
+        if (basePlatform.Firmware?.OptionalAliases is { } optionalAliases)
+        {
+            foreach (var opt in optionalAliases)
+            {
+                if (!string.IsNullOrWhiteSpace(opt.Alias) && !boundBaseAliases.Contains(opt.Alias))
+                    unboundOptionalBaseAliases.TryAdd(opt.Alias, opt.Family);
+            }
+        }
+
+        var baseDeviceNames = new HashSet<string>(StringComparer.Ordinal);
+        if (basePlatform.Devices is not null)
+        {
+            foreach (var baseDev in basePlatform.Devices)
+            {
+                if (baseDev is not null && !string.IsNullOrWhiteSpace(baseDev.Name))
+                    baseDeviceNames.Add(baseDev.Name);
+            }
+        }
+
+        var seenRawAliases = new HashSet<string>(StringComparer.Ordinal);
+        var selfBoundOptionalAliases = new HashSet<string>(StringComparer.Ordinal);
+        var validatedAliases = new List<AliasEntry>(overlayAliases.Count);
+        foreach (var entry in overlayAliases)
+        {
+            if (entry is null)
+            {
+                ctx.Error(aliasesSrc, "OSCFG_TOPOLOGY", $"Overlay '{overlayName}' alias entry must not be null.");
+                continue;
+            }
+
+            SourceRef entrySrc = entry.Source is { File.Length: > 0 }
+                ? entry.Source.Normalize(sourceDir)
+                : aliasesSrc;
+
+            if (entry.Optionality != AliasOptionality.Unspecified)
+            {
+                ctx.Error(entrySrc, "OSCFG_TOPOLOGY",
+                    $"Overlay alias '{entry.Name}' must use Alias.Bind or Alias.BindSelf; Alias.Required and Alias.Optional are forbidden in runtime overlays.");
+            }
+
+            if (string.IsNullOrWhiteSpace(entry.Name))
+            {
+                ctx.Error(entrySrc, "OSCFG_TOPOLOGY", "Overlay alias name must not be empty.");
+                continue;
+            }
+
+            if (!seenRawAliases.Add(entry.Name))
+            {
+                ctx.Error(entrySrc, "OSCFG_TOPOLOGY", $"Duplicate overlay alias '{entry.Name}' in overlay '{overlayName}'.");
+                continue;
+            }
+
+            if (!HardwareDiagnostics.IsValidAliasName(entry.Name))
+            {
+                ctx.Error(entrySrc, "OSCFG_TOPOLOGY",
+                    $"Overlay alias name '{entry.Name}' must be non-empty printable ASCII without whitespace or '/'.");
+            }
+
+            if (boundBaseAliases.Contains(entry.Name))
+            {
+                ctx.Error(entrySrc, "OSCFG_TOPOLOGY",
+                    $"Overlay alias '{entry.Name}' collides with already-bound base board alias on '{basePlatform.BoardName}'.");
+            }
+            else if (baseDeviceNames.Contains(entry.Name))
+            {
+                ctx.Error(entrySrc, "OSCFG_CONFLICT",
+                    $"Overlay alias '{entry.Name}' collides with existing base device name on '{basePlatform.BoardName}'.");
+            }
+            else if (!unboundOptionalBaseAliases.ContainsKey(entry.Name) &&
+                     overlayByName.TryGetValue(entry.Name, out var namedOverlayDev) &&
+                     !string.Equals(entry.Name, entry.Target, StringComparison.Ordinal))
+            {
+                ctx.Error(entrySrc, "OSCFG_CONFLICT",
+                    $"Overlay alias '{entry.Name}' collides with another overlay device name '{namedOverlayDev.Name}' in overlay '{overlayName}'.");
+            }
+
+            if (unboundOptionalBaseAliases.ContainsKey(entry.Name) &&
+                string.Equals(entry.Name, entry.Target, StringComparison.Ordinal))
+            {
+                selfBoundOptionalAliases.Add(entry.Name);
+            }
+
+            if (string.IsNullOrWhiteSpace(entry.Target) || !overlayByName.TryGetValue(entry.Target, out var targetDev))
+            {
+                ctx.Error(entrySrc, "OSCFG_TOPOLOGY",
+                    $"Overlay alias '{entry.Name}' must target a device declared in overlay '{overlayName}' (target '{entry.Target}' not found in overlay devices).");
+            }
+            else if (!targetDev.SupportsAlias)
+            {
+                ctx.Error(entrySrc, "OSCFG_ALIAS",
+                    $"Overlay alias '{entry.Name}' cannot bind to device '{entry.Target}' with family '{targetDev.Family?.Name ?? "<null>"}' (SupportsAlias=false).");
+            }
+            else if (unboundOptionalBaseAliases.TryGetValue(entry.Name, out var expectedFamily) &&
+                     expectedFamily is not null &&
+                     targetDev.Family != expectedFamily)
+            {
+                ctx.Error(entrySrc, "OSCFG_CONFIG_MISSING",
+                    $"Overlay '{overlayName}' optional alias '{entry.Name}' maps to '{entry.Target}' ({targetDev.Family?.Name ?? "<null>"}), expected family '{expectedFamily.Name}'.");
+            }
+
+            validatedAliases.Add(entry);
+        }
+
+        foreach (var (ovDevName, ovDev) in overlayByName)
+        {
+            SourceRef ovDevSrc = (ovDev.Source ?? aliasesSrc).Normalize(sourceDir);
+            if (boundBaseAliases.Contains(ovDevName))
+            {
+                ctx.Error(ovDevSrc, "OSCFG_CONFLICT",
+                    $"Overlay device '{ovDevName}' collides with already-bound base board alias on '{basePlatform.BoardName}'.");
+            }
+            else if (unboundOptionalBaseAliases.ContainsKey(ovDevName) &&
+                     !selfBoundOptionalAliases.Contains(ovDevName))
+            {
+                ctx.Error(ovDevSrc, "OSCFG_CONFLICT",
+                    $"Overlay device '{ovDevName}' collides with unbound optional base alias on '{basePlatform.BoardName}'; bind it via Alias.BindSelf(\"{ovDevName}\") or use a distinct device name.");
+            }
+        }
+
+        validatedAliases.Sort((a, b) => StringComparer.Ordinal.Compare(a.Name, b.Name));
+        return validatedAliases;
+    }
+
+    private static List<AliasEntry> ValidateAndSortAliases(
+        Aliases aliases,
+        Dictionary<string, IDeviceNode> devicesByName,
+        string boardName,
+        SourceRef aliasSrc)
+    {
+        var seenRawAliases = new HashSet<string>(StringComparer.Ordinal);
+        var validatedAliases = new List<AliasEntry>(aliases.Count);
+        foreach (var entry in aliases)
+        {
+            if (entry is null)
+            {
+                throw new InvalidDataException(
+                    $"{aliasSrc.File}:{aliasSrc.Member} OSCFG_TOPOLOGY: Alias entry on board '{boardName}' must not be null.");
+            }
+
+            string alias = entry.Name;
+            string target = entry.Target;
+
+            if (!HardwareDiagnostics.IsValidAliasName(alias))
+            {
+                throw new InvalidDataException(
+                    $"{aliasSrc.File}:{aliasSrc.Member} OSCFG_TOPOLOGY: Alias name '{alias}' on board '{boardName}' must be non-empty printable ASCII without whitespace or '/'.");
+            }
+
+            if (!seenRawAliases.Add(alias))
+            {
+                throw new InvalidDataException(
+                    $"{aliasSrc.File}:{aliasSrc.Member} OSCFG_TOPOLOGY: Duplicate alias '{alias}' on board '{boardName}'.");
+            }
+
+            if (!Enum.IsDefined(entry.Optionality))
+            {
+                throw new InvalidDataException(
+                    $"{aliasSrc.File}:{aliasSrc.Member} OSCFG_TOPOLOGY: Alias '{alias}' on board '{boardName}' has undefined AliasOptionality '{(int)entry.Optionality}'.");
+            }
+
+            if (string.IsNullOrWhiteSpace(target))
+                throw new InvalidDataException($"{aliasSrc.File}:{aliasSrc.Member} OSCFG_TOPOLOGY: Alias '{alias}' on board '{boardName}' must target a non-empty device name.");
+
+            if (!devicesByName.TryGetValue(target, out var targetDev))
+                throw new InvalidDataException($"{aliasSrc.File}:{aliasSrc.Member} OSCFG_TOPOLOGY: Alias '{alias}' points to missing device '{target}' on board '{boardName}'.");
+
+            if (!targetDev.SupportsAlias)
+            {
+                throw new InvalidDataException(
+                    $"{aliasSrc.File}:{aliasSrc.Member} OSCFG_ALIAS: Alias '{alias}' cannot bind to device '{target}' with family '{targetDev.Family.Name}' (SupportsAlias=false).");
+            }
+
+            validatedAliases.Add(entry);
+        }
+
+        validatedAliases.Sort((a, b) => StringComparer.Ordinal.Compare(a.Name, b.Name));
+        return validatedAliases;
+    }
+
+    private static void EmitProvidersNode(
+        DtbWriter dtb,
+        IReadOnlyList<IProviderNode> sortedProviders,
+        Dictionary<IProviderNode, uint> providerPhandles,
+        SourceRef boardSrc)
+    {
         dtb.BeginNode("providers");
         dtb.PropertyU32("count", checked((uint)sortedProviders.Count));
         foreach (var provider in sortedProviders)
         {
             dtb.BeginNode(provider.Symbol);
-            dtb.PropertyU32("phandle", providerPhandles[provider.Symbol]);
+            dtb.PropertyU32("phandle", providerPhandles[provider]);
             dtb.PropertyString("symbol", provider.Symbol);
             dtb.PropertyString("resource-kind", FormatResourceKind(provider.Kind, boardSrc));
             dtb.PropertyU32("kind", (uint)provider.Kind);
             dtb.EndNode();
         }
         dtb.EndNode();
+    }
 
+    private static void EmitDevicesNode(
+        DtbWriter dtb,
+        IReadOnlyList<IDeviceNode> sortedDevices,
+        Dictionary<IDeviceNode, uint> devicePhandles,
+        Dictionary<IProviderNode, uint> providerPhandles,
+        SourceRef boardSrc)
+    {
         dtb.BeginNode("devices");
         dtb.PropertyU32("count", checked((uint)sortedDevices.Count));
         foreach (var device in sortedDevices)
         {
+            SourceRef devSrc = device.Source ?? boardSrc;
             dtb.BeginNode(device.Name);
             dtb.PropertyU32("phandle", devicePhandles[device]);
             dtb.PropertyString("compatible", device.Driver.Compatible);
@@ -227,31 +729,82 @@ public static class PlatformDtbWriter
             for (int i = 0; i < resources.Length; i++)
             {
                 var res = resources[i];
-                if (res.Provider is null || !providerPhandles.TryGetValue(res.Provider.Symbol, out uint provPhandle))
+                if (res is null || res.Provider is null ||
+                    !providerPhandles.TryGetValue(res.Provider, out uint provPhandle))
                 {
                     throw new InvalidDataException(
-                        $"{device.Source.File}:{device.Source.Member} OSCFG_TOPOLOGY: Device '{device.Name}' resource[{i}] references unknown provider '{res.Provider?.Symbol ?? "<null>"}'.");
+                        $"{devSrc.File}:{devSrc.Member} OSCFG_TOPOLOGY: Device '{device.Name}' resource[{i}] references unknown provider '{res?.Provider?.Symbol ?? "<null>"}'.");
                 }
 
                 dtb.BeginNode("item-" + i.ToString(CultureInfo.InvariantCulture));
                 dtb.PropertyU32("provider", provPhandle);
                 dtb.PropertyU32("kind", (uint)res.Provider.Kind);
-                EmitNamedCValue(dtb, "config", res.Config, devicePhandles, providerPhandles, device.Source);
+                EmitNamedCValue(dtb, "config", res.Config, devicePhandles, providerPhandles, devSrc);
                 dtb.EndNode();
             }
             dtb.EndNode();
 
-            EmitNamedCValue(dtb, "family-config", device.FamilyConfig, devicePhandles, providerPhandles, device.Source);
-            EmitNamedCValue(dtb, "hw-config", device.HwConfig, devicePhandles, providerPhandles, device.Source);
+            EmitNamedCValue(dtb, "family-config", device.FamilyConfig, devicePhandles, providerPhandles, devSrc);
+            EmitNamedCValue(dtb, "hw-config", device.HwConfig, devicePhandles, providerPhandles, devSrc);
             dtb.EndNode();
         }
         dtb.EndNode();
+    }
 
-        dtb.EndNode();
+    private static IReadOnlyList<IProviderNode> CollectReferencedProviders(IDeviceNode device)
+    {
+        var providers = new List<IProviderNode>();
+        var seen = new HashSet<IProviderNode>(ReferenceEqualityComparer.Instance);
 
-        byte[] fdtBytes = dtb.Finish();
-        StampRootCrc32(fdtBytes);
-        return fdtBytes;
+        void AddProvider(IProviderNode? p)
+        {
+            if (p is not null && seen.Add(p))
+                providers.Add(p);
+        }
+
+        void Walk(CValue? value)
+        {
+            switch (value)
+            {
+                case null:
+                    return;
+                case CRefProvider rp:
+                    AddProvider(rp.Provider);
+                    return;
+                case CStruct st:
+                    if (st.Fields is not null)
+                    {
+                        foreach (var field in st.Fields)
+                        {
+                            if (field is not null)
+                                Walk(field.Value);
+                        }
+                    }
+                    return;
+                case CArray arr:
+                    if (arr.Items is not null)
+                    {
+                        foreach (var item in arr.Items)
+                            Walk(item);
+                    }
+                    return;
+            }
+        }
+
+        if (device.Resources is not null)
+        {
+            foreach (var res in device.Resources)
+            {
+                if (res is null)
+                    continue;
+                AddProvider(res.Provider);
+                Walk(res.Config);
+            }
+        }
+
+        Walk(device.FamilyConfig);
+        Walk(device.HwConfig);
+        return providers;
     }
 
     public static void StampRootCrc32(Span<byte> fdtBytes)
@@ -374,11 +927,19 @@ public static class PlatformDtbWriter
         var list = new List<IProviderNode>(providers.Count);
         foreach (var provider in providers)
         {
+            if (provider is null)
+                throw new InvalidDataException($"{boardSrc.File}:{nameof(IChip.Providers)} OSCFG_TOPOLOGY: Provider list must not contain null entries.");
             if (string.IsNullOrEmpty(provider.Symbol) ||
                 provider.Symbol.Contains('/') ||
-                provider.Symbol.Contains('\0'))
+                provider.Symbol.Contains('\0') ||
+                provider.Symbol.Any(static c => c < 0x20 || c == 0x7F) ||
+                !CValueValidation.TryValidateStrictUtf8String(provider.Symbol, out _))
             {
                 throw new InvalidDataException($"{boardSrc.File}:{nameof(IChip.Providers)} OSCFG_TOPOLOGY: Provider symbol '{provider.Symbol}' is invalid for FDT node naming.");
+            }
+            if (!Enum.IsDefined(provider.Kind))
+            {
+                throw new InvalidDataException($"{boardSrc.File}:{nameof(IChip.Providers)} OSCFG_TOPOLOGY: Provider '{provider.Symbol}' has undefined ResourceKind '{(int)provider.Kind}'.");
             }
             if (!seen.Add(provider.Symbol))
                 throw new InvalidDataException($"{boardSrc.File}:{nameof(IChip.Providers)} OSCFG_TOPOLOGY: Duplicate provider symbol '{provider.Symbol}'.");
@@ -406,12 +967,21 @@ public static class PlatformDtbWriter
                         refs.Add(rn.Node);
                     return;
                 case CStruct st:
-                    foreach (var field in st.Fields)
-                        Walk(field.Value);
+                    if (st.Fields is not null)
+                    {
+                        foreach (var field in st.Fields)
+                        {
+                            if (field is not null)
+                                Walk(field.Value);
+                        }
+                    }
                     return;
                 case CArray arr:
-                    foreach (var item in arr.Items)
-                        Walk(item);
+                    if (arr.Items is not null)
+                    {
+                        foreach (var item in arr.Items)
+                            Walk(item);
+                    }
                     return;
             }
         }
@@ -529,30 +1099,37 @@ public static class PlatformDtbWriter
 
         foreach (var d in devices)
         {
-            if (!CValueValidation.IsValidIdentifier(d.Name))
-                throw new InvalidDataException($"{d.Source.File}:{d.Source.Member} OSCFG_TOPOLOGY: Device name '{d.Name}' on board '{boardName}' must be a valid C identifier.");
+            if (d is null)
+                throw new InvalidDataException($"{boardSrc.File}:Devices OSCFG_TOPOLOGY: Devices on board '{boardName}' must not contain null entries.");
+            SourceRef devSrc = d.Source ?? boardSrc;
+            ValidateDeviceIdentity(d, devSrc, $"Device on board '{boardName}'");
             if (!seenNames.Add(d.Name))
-                throw new InvalidDataException($"{d.Source.File}:{d.Source.Member} OSCFG_TOPOLOGY: Duplicate device name '{d.Name}' on board '{boardName}'.");
+                throw new InvalidDataException($"{devSrc.File}:{devSrc.Member} OSCFG_TOPOLOGY: Duplicate device name '{d.Name}' on board '{boardName}'.");
             if (!nodeSet.Add(d))
-                throw new InvalidDataException($"{d.Source.File}:{d.Source.Member} OSCFG_TOPOLOGY: Duplicate device node reference '{d.Name}' on board '{boardName}'.");
+                throw new InvalidDataException($"{devSrc.File}:{devSrc.Member} OSCFG_TOPOLOGY: Duplicate device node reference '{d.Name}' on board '{boardName}'.");
         }
 
         foreach (var d in devices)
         {
+            SourceRef devSrc = d.Source ?? boardSrc;
             if (d.Parent is { } parent)
             {
                 if (ReferenceEquals(parent, d))
-                    throw new InvalidDataException($"{d.Source.File}:{d.Source.Member} OSCFG_TOPOLOGY: Device '{d.Name}' cannot be its own parent.");
+                    throw new InvalidDataException($"{devSrc.File}:{devSrc.Member} OSCFG_TOPOLOGY: Device '{d.Name}' cannot be its own parent.");
                 if (!nodeSet.Contains(parent))
-                    throw new InvalidDataException($"{d.Source.File}:{d.Source.Member} OSCFG_TOPOLOGY: Device '{d.Name}' references missing parent '{parent.Name}' on board '{boardName}'.");
+                    throw new InvalidDataException($"{devSrc.File}:{devSrc.Member} OSCFG_TOPOLOGY: Device '{d.Name}' references missing parent '{parent.Name}' on board '{boardName}'.");
+                if ((int)d.Level < (int)parent.Level)
+                    throw new InvalidDataException($"{devSrc.File}:{devSrc.Member} OSCFG_TOPOLOGY: Device '{d.Name}' InitLevel '{d.Level}' cannot precede parent '{parent.Name}' InitLevel '{parent.Level}'.");
             }
 
             foreach (var refDev in CollectReferencedDevices(d))
             {
                 if (ReferenceEquals(refDev, d))
-                    throw new InvalidDataException($"{d.Source.File}:{d.Source.Member} OSCFG_TOPOLOGY: Device '{d.Name}' cannot reference itself via CRefNode.");
+                    throw new InvalidDataException($"{devSrc.File}:{devSrc.Member} OSCFG_TOPOLOGY: Device '{d.Name}' cannot reference itself via CRefNode.");
                 if (!nodeSet.Contains(refDev))
-                    throw new InvalidDataException($"{d.Source.File}:{d.Source.Member} OSCFG_TOPOLOGY: Device '{d.Name}' CRefNode references unknown device '{refDev.Name}' on board '{boardName}'.");
+                    throw new InvalidDataException($"{devSrc.File}:{devSrc.Member} OSCFG_TOPOLOGY: Device '{d.Name}' CRefNode references unknown device '{refDev.Name}' on board '{boardName}'.");
+                if ((int)d.Level < (int)refDev.Level)
+                    throw new InvalidDataException($"{devSrc.File}:{devSrc.Member} OSCFG_TOPOLOGY: Device '{d.Name}' InitLevel '{d.Level}' cannot precede referenced device '{refDev.Name}' InitLevel '{refDev.Level}'.");
             }
         }
 
@@ -591,9 +1168,15 @@ public static class PlatformDtbWriter
         string name,
         CValue value,
         IReadOnlyDictionary<IDeviceNode, uint> devicePhandles,
-        IReadOnlyDictionary<string, uint> providerPhandles,
+        IReadOnlyDictionary<IProviderNode, uint> providerPhandles,
         SourceRef ownerSource)
     {
+        if (value is null)
+        {
+            throw new InvalidDataException(
+                $"{ownerSource.File}:{ownerSource.Member} OSCFG_CONFIG_MISSING: Property '{name}' must not be null.");
+        }
+
         string propName = SanitizePropertyName(name);
         switch (value)
         {
@@ -610,6 +1193,11 @@ public static class PlatformDtbWriter
                 break;
 
             case CStr s:
+                if (!CValueValidation.TryValidateStrictUtf8String(s.Value, out string? strErr))
+                {
+                    throw new InvalidDataException(
+                        $"{ownerSource.File}:{ownerSource.Member} OSCFG_CONFIG_MISSING: Property '{name}' {strErr}");
+                }
                 dtb.PropertyString(propName, s.Value);
                 break;
 
@@ -624,7 +1212,7 @@ public static class PlatformDtbWriter
 
             case CIdent id:
                 if (!CValueValidation.IsValidIdentifier(id.Name))
-                    throw new InvalidDataException($"{ownerSource.File}:{ownerSource.Member} OSCFG_CONFIG_MISSING: Invalid C identifier '{id.Name}' for property '{name}'.");
+                    throw new InvalidDataException($"{ownerSource.File}:{ownerSource.Member} OSCFG_CONFIG_MISSING: Invalid C identifier '{id.Name ?? "<null>"}' for property '{name}'.");
                 if (id.NumericValue is ulong num)
                 {
                     ValidateCIntRange(num, id.NumericKind, ownerSource);
@@ -644,40 +1232,87 @@ public static class PlatformDtbWriter
                 break;
 
             case CRefNode rn:
-                if (!devicePhandles.TryGetValue(rn.Node, out uint nodePhandle))
+                if (rn.Node is null || !devicePhandles.TryGetValue(rn.Node, out uint nodePhandle))
                 {
                     throw new InvalidDataException(
-                        $"{ownerSource.File}:{ownerSource.Member} OSCFG_TOPOLOGY: CRefNode references unknown device '{rn.Node.Name}'.");
+                        $"{ownerSource.File}:{ownerSource.Member} OSCFG_TOPOLOGY: CRefNode references unknown device '{rn.Node?.Name ?? "<null>"}'.");
                 }
                 dtb.PropertyU32(propName, nodePhandle);
                 break;
 
             case CRefProvider rp:
-                if (!providerPhandles.TryGetValue(rp.Provider.Symbol, out uint provPhandle))
+                if (rp.Provider is null ||
+                    !providerPhandles.TryGetValue(rp.Provider, out uint provPhandle))
                 {
                     throw new InvalidDataException(
-                        $"{ownerSource.File}:{ownerSource.Member} OSCFG_TOPOLOGY: CRefProvider references unknown provider '{rp.Provider.Symbol}'.");
+                        $"{ownerSource.File}:{ownerSource.Member} OSCFG_TOPOLOGY: CRefProvider references unknown provider '{rp.Provider?.Symbol ?? "<null>"}'.");
                 }
                 dtb.PropertyU32(propName, provPhandle);
                 break;
 
             case CRefStorage rs:
+                if (rs.Storage is null)
+                {
+                    throw new InvalidDataException(
+                        $"{ownerSource.File}:{ownerSource.Member} OSCFG_TOPOLOGY: CRefStorage property '{name}' references a null StorageRequest.");
+                }
+                if (string.IsNullOrEmpty(rs.Storage.Name) || rs.Storage.Bytes == 0u)
+                {
+                    throw new InvalidDataException(
+                        $"{ownerSource.File}:{ownerSource.Member} OSCFG_CONFIG_MISSING: CRefStorage '{rs.Storage.Name ?? "<empty>"}' for property '{name}' must specify a non-empty name and non-zero byte length.");
+                }
+                if (!CValueValidation.TryValidateStrictUtf8String(rs.Storage.Name, out string? storageNameErr))
+                {
+                    throw new InvalidDataException(
+                        $"{ownerSource.File}:{ownerSource.Member} OSCFG_CONFIG_MISSING: CRefStorage name for property '{name}' {storageNameErr}");
+                }
+                string? trimmedDomain = string.IsNullOrWhiteSpace(rs.Storage.MemoryDomain)
+                    ? null
+                    : rs.Storage.MemoryDomain.Trim();
+                if (trimmedDomain is not null &&
+                    !CValueValidation.TryValidateStrictUtf8String(trimmedDomain, out string? storageDomainErr))
+                {
+                    throw new InvalidDataException(
+                        $"{ownerSource.File}:{ownerSource.Member} OSCFG_CONFIG_MISSING: CRefStorage '{rs.Storage.Name}' memory domain for property '{name}' {storageDomainErr}");
+                }
+                uint storageAlign = rs.Storage.Align == 0u ? 1u : rs.Storage.Align;
+                if (!BitOperations.IsPow2(storageAlign))
+                {
+                    throw new InvalidDataException(
+                        $"{ownerSource.File}:{ownerSource.Member} OSCFG_DMA_DOMAIN: CRefStorage '{rs.Storage.Name}' for property '{name}' alignment ({rs.Storage.Align}) must be a power of two.");
+                }
                 dtb.BeginNode(propName);
                 dtb.PropertyString("storage-name", rs.Storage.Name);
                 dtb.PropertyU32("bytes", rs.Storage.Bytes);
                 dtb.PropertyU32("align", rs.Storage.Align);
-                if (!string.IsNullOrWhiteSpace(rs.Storage.MemoryDomain))
-                    dtb.PropertyString("memory-domain", rs.Storage.MemoryDomain.Trim());
+                if (trimmedDomain is not null)
+                    dtb.PropertyString("memory-domain", trimmedDomain);
                 dtb.EndNode();
                 break;
 
             case CStruct st:
+                if (!CValueValidation.IsValidStructType(st.Type))
+                {
+                    throw new InvalidDataException(
+                        $"{ownerSource.File}:{ownerSource.Member} OSCFG_CONFIG_MISSING: Property '{name}' has invalid C struct type name '{st.Type?.Name ?? "<null>"}'.");
+                }
+                if (st.Fields is null)
+                {
+                    throw new InvalidDataException(
+                        $"{ownerSource.File}:{ownerSource.Member} OSCFG_CONFIG_MISSING: Property '{name}' struct '{st.Type.Name}' Fields must not be null.");
+                }
                 dtb.BeginNode(propName);
                 var seenFields = new HashSet<string>(StringComparer.Ordinal);
-                foreach (var field in st.Fields)
+                for (int i = 0; i < st.Fields.Count; i++)
                 {
+                    var field = st.Fields[i];
+                    if (field is null)
+                    {
+                        throw new InvalidDataException(
+                            $"{ownerSource.File}:{ownerSource.Member} OSCFG_CONFIG_MISSING: Property '{name}' struct '{st.Type.Name}' field[{i}] must not be null.");
+                    }
                     if (!CValueValidation.IsValidIdentifier(field.Name))
-                        throw new InvalidDataException($"{ownerSource.File}:{ownerSource.Member} OSCFG_CONFIG_MISSING: Invalid C field identifier '{field.Name}' in struct '{st.Type.Name}'.");
+                        throw new InvalidDataException($"{ownerSource.File}:{ownerSource.Member} OSCFG_CONFIG_MISSING: Invalid C field identifier '{field.Name ?? "<null>"}' in struct '{st.Type.Name}'.");
                     string fieldProp = SanitizePropertyName(field.Name);
                     if (!seenFields.Add(fieldProp))
                         throw new InvalidDataException($"{ownerSource.File}:{ownerSource.Member} OSCFG_CONFIG_MISSING: Duplicate field '{fieldProp}' in struct '{st.Type.Name}'.");
@@ -687,9 +1322,19 @@ public static class PlatformDtbWriter
                 break;
 
             case CArray arr:
+                if (!CValueValidation.IsValidArrayElementType(arr.Element))
+                {
+                    throw new InvalidDataException(
+                        $"{ownerSource.File}:{ownerSource.Member} OSCFG_CONFIG_MISSING: Property '{name}' has null or unnamed CArray element type.");
+                }
+                if (arr.Items is null)
+                {
+                    throw new InvalidDataException(
+                        $"{ownerSource.File}:{ownerSource.Member} OSCFG_CONFIG_MISSING: Property '{name}' CArray Items must not be null.");
+                }
                 if (arr.Items.Count == 0)
                 {
-                    if (IsScalarArrayElementTypeName(arr.Element.Name))
+                    if (CValueValidation.IsScalarArrayElementTypeName(arr.Element.Name))
                     {
                         dtb.PropertyEmpty(propName);
                         break;
@@ -736,14 +1381,6 @@ public static class PlatformDtbWriter
 
     private static bool Is64Bit(CIntKind kind) =>
         kind is CIntKind.U64 or CIntKind.I64 or CIntKind.Hex64 or CIntKind.Size or CIntKind.UIntPtr;
-
-    private static bool IsScalarArrayElementTypeName(string? cTypeName) => cTypeName?.Trim() switch
-    {
-        "uint8_t" or "int8_t" or "uint16_t" or "int16_t"
-            or "uint32_t" or "int32_t" or "uint64_t" or "int64_t"
-            or "bool" or "size_t" or "uintptr_t" => true,
-        _ => false
-    };
 
     private static bool TryExtractScalarItem(
         CValue item,

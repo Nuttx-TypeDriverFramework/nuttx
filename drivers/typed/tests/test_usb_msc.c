@@ -1099,19 +1099,22 @@ static const os_driver_entry k_drv_tbl[] =
     .compatible = "mock,udc",
     .driver = &g_mock_udc_drv,
     .hw_fields = k_dummy_fields,
-    .hw_field_count = 1u
+    .hw_field_count = 1u,
+    .family = OS_FAMILY_USB_DEV
   },
   {
     .compatible = "typed,usb-msc-bot",
     .driver = &os_usb_msc_driver,
     .hw_fields = NULL,
-    .hw_field_count = 0u
+    .hw_field_count = 0u,
+    .family = OS_FAMILY_USB_MSC
   },
   {
     .compatible = "mock,block",
     .driver = &g_mock_blk_drv,
     .hw_fields = k_dummy_fields,
-    .hw_field_count = 1u
+    .hw_field_count = 1u,
+    .family = OS_FAMILY_BLOCK
   }
 };
 

@@ -11,14 +11,18 @@ public static class NuttXDtbEmitter
         ArgumentNullException.ThrowIfNull(profile);
         ArgumentNullException.ThrowIfNull(platform);
         byte[] fingerprint = FirmwareFingerprintEmitter.ComputeBytes(profile);
-        return EmitDtb(platform, fingerprint);
+        byte[] mainClockHash = ClockHash.Compute(profile.MainPlatform);
+        return EmitDtb(platform, fingerprint, mainClockHash);
     }
 
-    public static byte[] EmitDtb(IPlatform platform, ReadOnlySpan<byte> firmwareFingerprint)
+    public static byte[] EmitDtb(
+        IPlatform platform,
+        ReadOnlySpan<byte> firmwareFingerprint,
+        ReadOnlySpan<byte> clockHash = default)
     {
         ArgumentNullException.ThrowIfNull(platform);
         using var _ = FamilyDmaValidation.UsePlatformValidationScope(platform.Chip, platform.MemoryWindows);
-        return PlatformDtbWriter.Write(platform, firmwareFingerprint);
+        return PlatformDtbWriter.Write(platform, firmwareFingerprint, clockHash);
     }
 
     public static string EmitHex(IPlatform platform, ReadOnlySpan<byte> dtbBytes)

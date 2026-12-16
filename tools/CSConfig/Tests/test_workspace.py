@@ -45,9 +45,17 @@ class WorkspaceTest(unittest.TestCase):
             self.assertFalse((build / "dtb/board.dtb").exists())
             self.assertFalse((build / "dtb/board-dtb.hex").exists())
             self.assertEqual(
+                sorted(p.name for p in (build / "dtb/board-sdk").iterdir()),
+                ["ICS.stm32h723zg.board.dll", "Memory.w25qxx.device.dll", "Network.yt8512h.device.dll", "ST.stm32h7.soc.dll"],
+            )
+            self.assertEqual(
                 sorted(p.name for p in (build / "generated/typed").iterdir()),
-                ["board-dtb.hex", "board.dtb", "default_dtb.c", "derived_constants_check.c", "devices.h", "firmware_fingerprint.h", "firmware_layout.ld", "firmware_memory.ld",
+                ["board-dtb.hex", "board-sdk", "board.dtb", "default_dtb.c", "derived_constants_check.c", "devices.h", "firmware_fingerprint.h", "firmware_layout.ld", "firmware_memory.ld",
                  "ics-stm32h723zg-b-dtb.hex", "ics-stm32h723zg-b.dtb", "onchip_heap_spec.json", "typed_firmware.c"],
+            )
+            self.assertEqual(
+                sorted(p.name for p in (build / "generated/typed/board-sdk").iterdir()),
+                ["ICS.stm32h723zg.board.dll", "Memory.w25qxx.device.dll", "Network.yt8512h.device.dll", "ST.stm32h7.soc.dll"],
             )
             self.assertEqual(list(build.rglob("*.dts")), [])
             self.assertFalse(header.exists())

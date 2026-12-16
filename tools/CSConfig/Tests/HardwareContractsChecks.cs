@@ -390,8 +390,9 @@ static void TestPlatformDtbWriterAndDecoder()
 {
     var clkProvider = new StubProvider("vendor_clk", "<vendor_clk.h>", ResourceKind.Clock);
     var busParent = new TopologyDeviceNode("z_bus", InitLevel.Bus, parent: null, provider: clkProvider);
-    // Lower InitLevel than parent, but must still be sorted AFTER z_bus due to parent-before-child constraint.
-    var childDev = new TopologyDeviceNode("a_child", InitLevel.SocInfra, parent: busParent, provider: clkProvider, peerRef: busParent);
+    // Same InitLevel as parent and lexicographically earlier ("a_child" < "z_bus"),
+    // yet must still be sorted AFTER z_bus due to parent-before-child constraint.
+    var childDev = new TopologyDeviceNode("a_child", InitLevel.Bus, parent: busParent, provider: clkProvider, peerRef: busParent);
 
     byte[] fingerprint = Enumerable.Range(0, PlatformDtbWriter.FingerprintSize).Select(i => (byte)(0xB0 + i)).ToArray();
     var platform = new StubPlatform(
@@ -477,14 +478,19 @@ static void TestPlatformDtbWriterAndDecoder()
     var missingParentPlatform = new StubPlatform("missing-p", new StubChip(), new StubClockPlan(), [orphan], [clkProvider], Aliases.Empty, new Chosen());
     AssertThrows<InvalidDataException>(() => PlatformDtbWriter.Write(missingParentPlatform, fingerprint), "Missing parent must throw OSCFG_TOPOLOGY.");
 
-    // Deterministic /memory-windows sort: (CpuBase, DmaBase, Size, Name)
+    // Inverted InitLevel rejection (C decoder dtb_decode.c:2988 rejects parent->init_level > dev->init_level).
+    var invertedChild = new TopologyDeviceNode("inv_child", InitLevel.SocInfra, parent: busParent, provider: clkProvider);
+    var invertedLevelPlatform = new StubPlatform("inv-level", new StubChip(), new StubClockPlan(), [invertedChild, busParent], [clkProvider], Aliases.Empty, new Chosen());
+    AssertThrows<InvalidDataException>(() => PlatformDtbWriter.Write(invertedLevelPlatform, fingerprint), "Child InitLevel preceding parent InitLevel must throw OSCFG_TOPOLOGY.");
+
+    // Deterministic /memory-windows sort by CpuBase on valid non-overlapping windows,
+    // plus rejection of overlapping CpuBase spans (matching C dtb_decode.c:2322).
     var unsortedWindows = new MemoryWindow[]
     {
         new("WIN_Z", 0x30000000UL, 0x30000000UL, 0x10000UL, 0x1UL, MemoryAccess.ReadWrite, CachePolicy.None, 0u),
-        new("WIN_B", 0x20000000UL, 0x20000000UL, 0x20000UL, 0x1UL, MemoryAccess.ReadWrite, CachePolicy.None, 0u),
-        new("WIN_A", 0x20000000UL, 0x20000000UL, 0x20000UL, 0x1UL, MemoryAccess.ReadWrite, CachePolicy.None, 0u),
-        new("WIN_SMALL", 0x20000000UL, 0x20000000UL, 0x10000UL, 0x1UL, MemoryAccess.ReadWrite, CachePolicy.None, 0u),
-        new("WIN_DMA0", 0x20000000UL, 0x10000000UL, 0x20000UL, 0x1UL, MemoryAccess.ReadWrite, CachePolicy.None, 0u),
+        new("WIN_B", 0x20020000UL, 0x20020000UL, 0x20000UL, 0x1UL, MemoryAccess.ReadWrite, CachePolicy.None, 0u),
+        new("WIN_A", 0x20000000UL, 0x20000000UL, 0x10000UL, 0x1UL, MemoryAccess.ReadWrite, CachePolicy.None, 0u),
+        new("WIN_LOW", 0x10000000UL, 0x10000000UL, 0x10000UL, 0x1UL, MemoryAccess.ReadWrite, CachePolicy.None, 0u),
     };
     var sortedWinPlatform = new StubPlatform(
         "sorted-win-board", new StubChip(), new StubClockPlan(),
@@ -497,8 +503,20 @@ static void TestPlatformDtbWriterAndDecoder()
         .GetProperty("memory-windows").GetProperty("nodes").EnumerateObject()
         .Select(p => p.Value.GetProperty("properties").GetProperty("name").GetProperty("value").GetString())
         .ToArray();
-    Assert(winNodes.SequenceEqual(["WIN_DMA0", "WIN_SMALL", "WIN_A", "WIN_B", "WIN_Z"]),
-        $"Expected /memory-windows sorted by (CpuBase, DmaBase, Size, Name), got [{string.Join(", ", winNodes)}].");
+    Assert(winNodes.SequenceEqual(["WIN_LOW", "WIN_A", "WIN_B", "WIN_Z"]),
+        $"Expected /memory-windows sorted by CpuBase, got [{string.Join(", ", winNodes)}].");
+
+    var overlappingWindows = new MemoryWindow[]
+    {
+        new("WIN_OV1", 0x20000000UL, 0x20000000UL, 0x20000UL, 0x1UL, MemoryAccess.ReadWrite, CachePolicy.None, 0u),
+        new("WIN_OV2", 0x20010000UL, 0x20010000UL, 0x20000UL, 0x1UL, MemoryAccess.ReadWrite, CachePolicy.None, 0u),
+    };
+    var overlapWinPlatform = new StubPlatform(
+        "overlap-win-board", new StubChip(), new StubClockPlan(),
+        [busParent], [clkProvider], [Alias.Bind("log", "z_bus")], new Chosen { Console = "z_bus" },
+        memoryWindows: overlappingWindows);
+    AssertThrows<InvalidDataException>(() => PlatformDtbWriter.Write(overlapWinPlatform, fingerprint),
+        "Overlapping /memory-windows CpuBase spans must throw OSCFG_DMA_DOMAIN.");
 }
 
 static void AssertThrows<TException>(Action action, string message) where TException : Exception

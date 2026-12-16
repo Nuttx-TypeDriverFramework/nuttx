@@ -106,14 +106,17 @@ public abstract class StoragePoolFamilyPackageBase : DeviceCountFamilyPackageBas
                 continue;
 
             count = SaturatingAdd(count, 1UL);
-            foreach (var st in device.Storage)
+            if (device.Storage is not null)
             {
-                if (st is not null && st.Bytes > 0u && string.IsNullOrWhiteSpace(st.MemoryDomain))
+                foreach (var st in device.Storage)
                 {
-                    ulong itemBytes = AlignStorageItemsInUsage
-                        ? AlignUpSaturating(st.Bytes, Math.Max(minAlign, st.Align))
-                        : st.Bytes;
-                    storageBytes = SaturatingAdd(storageBytes, itemBytes);
+                    if (st is not null && st.Bytes > 0u && string.IsNullOrWhiteSpace(st.MemoryDomain))
+                    {
+                        ulong itemBytes = AlignStorageItemsInUsage
+                            ? AlignUpSaturating(st.Bytes, Math.Max(minAlign, st.Align))
+                            : st.Bytes;
+                        storageBytes = SaturatingAdd(storageBytes, itemBytes);
+                    }
                 }
             }
         }

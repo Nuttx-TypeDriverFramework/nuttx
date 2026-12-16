@@ -66,8 +66,8 @@ internal static class SchemaExtractor
         foreach (var prov in mainPlatform.Providers)
         {
             var values = mainPlatform.Devices
-                .SelectMany(d => d.Resources)
-                .Where(r => string.Equals(r.Provider.Symbol, prov.Symbol, StringComparison.Ordinal))
+                .SelectMany(d => d.Resources ?? [])
+                .Where(r => r?.Provider is not null && string.Equals(r.Provider.Symbol, prov.Symbol, StringComparison.Ordinal))
                 .Select(r => r.Config);
             map[prov.Symbol] = MergeSchemas(values, prov.ConfigType.Name, schemaPrototype: prov.ConfigSchema);
         }
@@ -76,15 +76,20 @@ internal static class SchemaExtractor
 
     public static void ValidateDerivedConfigAgainstSchema(
         StructSchema? firmwareSchema,
-        CValue derivedValue,
+        CValue? derivedValue,
         string expectedTypeName,
         SourceRef source,
         string subjectLabel,
         ValidationContext ctx)
     {
-        ArgumentNullException.ThrowIfNull(derivedValue);
         ArgumentNullException.ThrowIfNull(source);
         ArgumentNullException.ThrowIfNull(ctx);
+
+        if (derivedValue is null)
+        {
+            ctx.Error(source, "OSCFG_CONFIG_MISSING", $"{subjectLabel} must not be null.");
+            return;
+        }
 
         if (derivedValue is CNull)
         {
@@ -106,7 +111,7 @@ internal static class SchemaExtractor
         if (firmwareSchema is null)
         {
             ctx.Error(source, "OSCFG_CONFIG_MISSING",
-                $"{subjectLabel} provides CStruct '{st.Type.Name}', but firmware has no decode schema for '{expectedTypeName}'.");
+                $"{subjectLabel} provides CStruct '{st.Type?.Name ?? "<null>"}', but firmware has no decode schema for '{expectedTypeName}'.");
             return;
         }
 
@@ -123,6 +128,8 @@ internal static class SchemaExtractor
         {
             if (schemaPrototype is not CStruct protoStruct)
                 throw new InvalidDataException($"OSCFG_CONFIG_MISSING: Expected CStruct or CNull for config schema prototype, got '{schemaPrototype.GetType().Name}'.");
+            if (!CValueValidation.IsValidStructType(protoStruct.Type))
+                throw new InvalidDataException($"OSCFG_CONFIG_MISSING: Config schema prototype CStruct has invalid type name '{protoStruct.Type?.Name ?? "<null>"}'.");
             merged = BuildStructSchema(protoStruct, expectedTypeName ?? protoStruct.Type.Name, isPrototype: true);
         }
         return MergeSchemaValues(merged, values, expectedTypeName, isPrototype: false);
@@ -136,10 +143,14 @@ internal static class SchemaExtractor
     {
         foreach (var val in values)
         {
+            if (val is null)
+                throw new InvalidDataException("OSCFG_CONFIG_MISSING: Expected CStruct or CNull for config schema, got '<null>'.");
             if (val is CNull)
                 continue;
             if (val is not CStruct st)
                 throw new InvalidDataException($"OSCFG_CONFIG_MISSING: Expected CStruct or CNull for config schema, got '{val.GetType().Name}'.");
+            if (!CValueValidation.IsValidStructType(st.Type))
+                throw new InvalidDataException($"OSCFG_CONFIG_MISSING: Config schema CStruct has invalid type name '{st.Type?.Name ?? "<null>"}'.");
 
             string typeName = expectedTypeName ?? st.Type.Name;
             if (merged is null)
@@ -153,7 +164,7 @@ internal static class SchemaExtractor
     private static bool IsUnsignedCountKind(CIntKind kind) =>
         kind is CIntKind.U8 or CIntKind.U16 or CIntKind.U32 or CIntKind.U64 or CIntKind.Size;
 
-    private static bool TryGetUnsignedCountValue(CValue value, out ulong count)
+    private static bool TryGetUnsignedCountValue(CValue? value, out ulong count)
     {
         if (value is CInt ci)
         {
@@ -199,13 +210,18 @@ internal static class SchemaExtractor
                 continue;
             }
 
-            if (!isPrototype && st.Fields[i].Value is CArray arr)
+            if (!isPrototype &&
+                st.Fields is not null &&
+                i < st.Fields.Count &&
+                countIdx < st.Fields.Count &&
+                st.Fields[i] is { Value: CArray { Items: not null } arr } &&
+                st.Fields[countIdx] is { } countEntry)
             {
-                if (!TryGetUnsignedCountValue(st.Fields[countIdx].Value, out ulong declared) ||
+                if (!TryGetUnsignedCountValue(countEntry.Value, out ulong declared) ||
                     declared != (ulong)arr.Items.Count)
                 {
                     reportError("OSCFG_VALUE_RANGE",
-                        $"Array field '{schema.CTypeName}.{field.Name}' has {arr.Items.Count} item(s), but CountField '{field.CountField}' is '{st.Fields[countIdx].Value}'.");
+                        $"Array field '{schema.CTypeName}.{field.Name}' has {arr.Items.Count} item(s), but CountField '{field.CountField}' is '{countEntry.Value?.ToString() ?? "<null>"}'.");
                 }
             }
         }
@@ -213,26 +229,6 @@ internal static class SchemaExtractor
 
     private static void ThrowSchemaError(string code, string message) =>
         throw new InvalidDataException($"{code}: {message}");
-
-    internal static bool TryInferScalarArrayElement(string? cType, out CIntKind kind, out bool isBool)
-    {
-        isBool = false;
-        switch (cType?.Trim())
-        {
-            case "uint8_t":   kind = CIntKind.U8;      return true;
-            case "int8_t":    kind = CIntKind.I8;      return true;
-            case "uint16_t":  kind = CIntKind.U16;     return true;
-            case "int16_t":   kind = CIntKind.I16;     return true;
-            case "uint32_t":  kind = CIntKind.U32;     return true;
-            case "int32_t":   kind = CIntKind.I32;     return true;
-            case "uint64_t":  kind = CIntKind.U64;     return true;
-            case "int64_t":   kind = CIntKind.I64;     return true;
-            case "size_t":    kind = CIntKind.Size;    return true;
-            case "uintptr_t": kind = CIntKind.UIntPtr; return true;
-            case "bool":      kind = CIntKind.U8;      isBool = true; return true;
-            default:          kind = CIntKind.U32;     return false;
-        }
-    }
 
     private static void ValidateStructAgainstSchema(
         StructSchema expectedSchema,
@@ -242,10 +238,18 @@ internal static class SchemaExtractor
         ValidationContext ctx,
         bool checkTypeName = true)
     {
-        if (checkTypeName && !string.Equals(expectedSchema.CTypeName, actualStruct.Type.Name, StringComparison.Ordinal))
+        if (checkTypeName &&
+            (actualStruct.Type is null || !string.Equals(expectedSchema.CTypeName, actualStruct.Type.Name, StringComparison.Ordinal)))
         {
             ctx.Error(source, "OSCFG_CONFIG_MISSING",
-                $"{subjectLabel} struct type mismatch: expected '{expectedSchema.CTypeName}', got '{actualStruct.Type.Name}'.");
+                $"{subjectLabel} struct type mismatch: expected '{expectedSchema.CTypeName}', got '{actualStruct.Type?.Name ?? "<null>"}'.");
+            return;
+        }
+
+        if (actualStruct.Fields is null)
+        {
+            ctx.Error(source, "OSCFG_CONFIG_MISSING",
+                $"{subjectLabel} struct '{expectedSchema.CTypeName}' Fields must not be null.");
             return;
         }
 
@@ -260,10 +264,16 @@ internal static class SchemaExtractor
         {
             var expected = expectedSchema.Fields[i];
             var actual = actualStruct.Fields[i];
+            if (actual is null)
+            {
+                ctx.Error(source, "OSCFG_CONFIG_MISSING",
+                    $"{subjectLabel} struct '{expectedSchema.CTypeName}' field[{i}] must not be null.");
+                continue;
+            }
             if (!string.Equals(expected.Name, actual.Name, StringComparison.Ordinal))
             {
                 ctx.Error(source, "OSCFG_CONFIG_MISSING",
-                    $"{subjectLabel} struct '{expectedSchema.CTypeName}' field[{i}] mismatch: expected '{expected.Name}', got '{actual.Name}'.");
+                    $"{subjectLabel} struct '{expectedSchema.CTypeName}' field[{i}] mismatch: expected '{expected.Name}', got '{actual.Name ?? "<null>"}'.");
                 continue;
             }
 
@@ -279,12 +289,18 @@ internal static class SchemaExtractor
 
     private static void ValidateFieldAgainstSchema(
         FieldSchemaEntry expected,
-        CValue actualValue,
+        CValue? actualValue,
         string parentStructName,
         SourceRef source,
         string subjectLabel,
         ValidationContext ctx)
     {
+        if (actualValue is null)
+        {
+            ctx.Error(source, "OSCFG_CONFIG_MISSING",
+                $"{subjectLabel} field '{parentStructName}.{expected.Name}' must not be null.");
+            return;
+        }
         if (expected.Kind == FieldSchemaKind.PtrOrNull)
         {
             if (actualValue is not CNull)
@@ -315,7 +331,7 @@ internal static class SchemaExtractor
             string cat = ex.Message.Contains("OSCFG_VALUE_RANGE", StringComparison.Ordinal)
                 ? "OSCFG_VALUE_RANGE"
                 : "OSCFG_CONFIG_MISSING";
-            ctx.Error(source, cat, $"{subjectLabel}: {DiagnosticFormatter.StripOscfgPrefix(ex.Message)}");
+            ctx.Error(source, cat, $"{subjectLabel}: {HardwareDiagnostics.StripOscfgPrefix(ex.Message)}");
             return;
         }
 
@@ -351,6 +367,20 @@ internal static class SchemaExtractor
 
         if (expected.Kind == FieldSchemaKind.Array && actualValue is CArray arrActual)
         {
+            if (!CValueValidation.IsValidArrayElementType(arrActual.Element))
+            {
+                ctx.Error(source, "OSCFG_CONFIG_MISSING",
+                    $"{subjectLabel} array field '{parentStructName}.{expected.Name}' has null or unnamed element type.");
+                return;
+            }
+
+            if (arrActual.Items is null)
+            {
+                ctx.Error(source, "OSCFG_CONFIG_MISSING",
+                    $"{subjectLabel} array field '{parentStructName}.{expected.Name}' Items must not be null.");
+                return;
+            }
+
             if (!string.Equals(expected.ElementCType, arrActual.Element.Name, StringComparison.Ordinal))
             {
                 ctx.Error(source, "OSCFG_CONFIG_MISSING",
@@ -377,7 +407,7 @@ internal static class SchemaExtractor
                         ValidateStructAgainstSchema(expected.ArrayElementStruct, stItem, source, subjectLabel, ctx);
                     else
                         ctx.Error(source, "OSCFG_CONFIG_MISSING",
-                            $"{subjectLabel} array field '{parentStructName}.{expected.Name}' element must be CStruct '{expected.ArrayElementStruct.CTypeName}', got '{item.GetType().Name}'.");
+                            $"{subjectLabel} array field '{parentStructName}.{expected.Name}' element must be CStruct '{expected.ArrayElementStruct.CTypeName}', got '{item?.GetType().Name ?? "<null>"}'.");
                 }
             }
             else if (actual.ArrayElementStruct != null)
@@ -396,12 +426,20 @@ internal static class SchemaExtractor
 
     private static StructSchema BuildStructSchema(CStruct st, string typeName, bool isPrototype)
     {
+        if (!CValueValidation.IsValidStructType(st.Type))
+            throw new InvalidDataException($"OSCFG_CONFIG_MISSING: Invalid C struct type name '{st.Type?.Name ?? "<null>"}'.");
+        if (st.Fields is null)
+            throw new InvalidDataException($"OSCFG_CONFIG_MISSING: Struct '{st.Type.Name}' Fields must not be null.");
+
         var schema = new StructSchema { CTypeName = typeName };
         var seen = new HashSet<string>(StringComparer.Ordinal);
-        foreach (var field in st.Fields)
+        for (int i = 0; i < st.Fields.Count; i++)
         {
+            var field = st.Fields[i];
+            if (field is null)
+                throw new InvalidDataException($"OSCFG_CONFIG_MISSING: Struct '{st.Type.Name}' field[{i}] must not be null.");
             if (!CValueValidation.IsValidIdentifier(field.Name))
-                throw new InvalidDataException($"OSCFG_CONFIG_MISSING: Invalid C field identifier '{field.Name}' in struct '{st.Type.Name}'.");
+                throw new InvalidDataException($"OSCFG_CONFIG_MISSING: Invalid C field identifier '{field.Name ?? "<null>"}' in struct '{st.Type.Name}'.");
             if (!seen.Add(field.Name))
                 throw new InvalidDataException($"OSCFG_CONFIG_MISSING: Duplicate field '{field.Name}' in struct '{st.Type.Name}'.");
 
@@ -413,6 +451,9 @@ internal static class SchemaExtractor
 
     private static void MergeIntoStructSchema(StructSchema target, CStruct st, bool isPrototype)
     {
+        if (st.Fields is null)
+            throw new InvalidDataException($"OSCFG_CONFIG_MISSING: Struct '{target.CTypeName}' Fields must not be null.");
+
         if (target.Fields.Count != st.Fields.Count)
         {
             throw new InvalidDataException(
@@ -422,11 +463,13 @@ internal static class SchemaExtractor
         for (int i = 0; i < st.Fields.Count; i++)
         {
             var incoming = st.Fields[i];
+            if (incoming is null)
+                throw new InvalidDataException($"OSCFG_CONFIG_MISSING: Struct '{target.CTypeName}' field[{i}] must not be null.");
             var existing = target.Fields[i];
             if (!string.Equals(existing.Name, incoming.Name, StringComparison.Ordinal))
             {
                 throw new InvalidDataException(
-                    $"OSCFG_CONFIG_MISSING: Struct '{target.CTypeName}' field[{i}] mismatch ('{existing.Name}' vs '{incoming.Name}').");
+                    $"OSCFG_CONFIG_MISSING: Struct '{target.CTypeName}' field[{i}] mismatch ('{existing.Name}' vs '{incoming.Name ?? "<null>"}').");
             }
 
             target.Fields[i] = MergeFieldSchema(existing, incoming.Value, target.CTypeName, isPrototype);
@@ -434,8 +477,11 @@ internal static class SchemaExtractor
         ValidateStructCountFields(target, st, isPrototype, ThrowSchemaError);
     }
 
-    private static FieldSchemaEntry BuildFieldSchema(string name, CValue value, bool isPrototype)
+    private static FieldSchemaEntry BuildFieldSchema(string name, CValue? value, bool isPrototype)
     {
+        if (value is null)
+            throw new InvalidDataException($"OSCFG_CONFIG_MISSING: Field '{name}' must not be null.");
+
         switch (value)
         {
             case CInt i:
@@ -460,6 +506,8 @@ internal static class SchemaExtractor
             case CRefStorage:
                 return new FieldSchemaEntry(name, FieldSchemaKind.RefStorage, CIntKind.U32, null, null, null, 0u);
             case CStruct st:
+                if (!CValueValidation.IsValidStructType(st.Type))
+                    throw new InvalidDataException($"OSCFG_CONFIG_MISSING: Field '{name}' has invalid C struct type name '{st.Type?.Name ?? "<null>"}'.");
                 return new FieldSchemaEntry(name, FieldSchemaKind.Struct, CIntKind.U32, BuildStructSchema(st, st.Type.Name, isPrototype), null, null, 0u);
             case CArray arr:
                 return BuildArrayFieldSchema(name, arr, isPrototype);
@@ -470,9 +518,14 @@ internal static class SchemaExtractor
 
     private static FieldSchemaEntry BuildArrayFieldSchema(string name, CArray arr, bool isPrototype)
     {
+        if (!CValueValidation.IsValidArrayElementType(arr.Element))
+            throw new InvalidDataException($"OSCFG_CONFIG_MISSING: CArray field '{name}' has null or unnamed element type.");
+        if (arr.Items is null)
+            throw new InvalidDataException($"OSCFG_CONFIG_MISSING: CArray field '{name}' Items must not be null.");
+
         if (arr.Items.Count == 0)
         {
-            if (TryInferScalarArrayElement(arr.Element.Name, out var inferredKind, out var inferredBool))
+            if (CValueValidation.TryInferScalarArrayElement(arr.Element.Name, out var inferredKind, out var inferredBool))
                 return new FieldSchemaEntry(name, FieldSchemaKind.Array, inferredKind, null, arr.Element.Name, null, 0u, inferredBool, arr.CountField);
             throw new InvalidDataException($"OSCFG_CONFIG_MISSING: Empty CArray for field '{name}' is forbidden.");
         }
@@ -495,7 +548,7 @@ internal static class SchemaExtractor
             else if (it is CIdent cid && cid.NumericValue.HasValue)
                 itemKind = CValueValidation.NormalizeIntKind(cid.NumericKind);
             else
-                throw new InvalidDataException($"OSCFG_CONFIG_MISSING: Unsupported or mixed element '{it.GetType().Name}' in CArray field '{name}'.");
+                throw new InvalidDataException($"OSCFG_CONFIG_MISSING: Unsupported or mixed element '{it?.GetType().Name ?? "<null>"}' in CArray field '{name}'.");
 
             if (scalarKind is null)
                 scalarKind = itemKind;
@@ -506,8 +559,11 @@ internal static class SchemaExtractor
         return new FieldSchemaEntry(name, FieldSchemaKind.Array, scalarKind!.Value, null, arr.Element.Name, null, checked((uint)arr.Items.Count), ArrayElementIsBool: false, CountField: arr.CountField);
     }
 
-    private static FieldSchemaEntry MergeFieldSchema(FieldSchemaEntry existing, CValue incoming, string parentStructName, bool isPrototype)
+    private static FieldSchemaEntry MergeFieldSchema(FieldSchemaEntry existing, CValue? incoming, string parentStructName, bool isPrototype)
     {
+        if (incoming is null)
+            throw new InvalidDataException($"OSCFG_CONFIG_MISSING: Field '{parentStructName}.{existing.Name}' must not be null.");
+
         if (existing.Kind == FieldSchemaKind.PtrOrNull)
         {
             if (incoming is CNull)
@@ -535,10 +591,10 @@ internal static class SchemaExtractor
 
         if (existing.Kind == FieldSchemaKind.Struct && existing.NestedStruct != null && incoming is CStruct stIncoming)
         {
-            if (!string.Equals(existing.NestedStruct.CTypeName, stIncoming.Type.Name, StringComparison.Ordinal))
+            if (!string.Equals(existing.NestedStruct.CTypeName, stIncoming.Type?.Name, StringComparison.Ordinal))
             {
                 throw new InvalidDataException(
-                    $"OSCFG_CONFIG_MISSING: Field '{parentStructName}.{existing.Name}' struct type mismatch ('{existing.NestedStruct.CTypeName}' vs '{stIncoming.Type.Name}').");
+                    $"OSCFG_CONFIG_MISSING: Field '{parentStructName}.{existing.Name}' struct type mismatch ('{existing.NestedStruct.CTypeName}' vs '{stIncoming.Type?.Name ?? "<null>"}').");
             }
             MergeIntoStructSchema(existing.NestedStruct, stIncoming, isPrototype);
             return existing;

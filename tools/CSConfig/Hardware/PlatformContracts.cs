@@ -63,10 +63,18 @@ public interface IChip
     IReadOnlyList<IProviderNode> Providers { get; }
     IReadOnlyList<DmaRegionBudget> PlatformDmaBudgets => [];
     void CompileBoardDevices(IPlatform platform, ValidationContext ctx) { }
+    void CompileOverlayDevices(
+        IPlatform basePlatform,
+        IReadOnlyList<IDeviceNode> overlayDevices,
+        ValidationContext ctx) { }
     void ValidateDerivedDevices(
         IPlatform mainPlatform,
         IReadOnlyList<IDeviceNode> derivedDevices,
         ValidationContext ctx) { }
+    void ValidateOverlayDevices(
+        IPlatform basePlatform,
+        IReadOnlyList<IDeviceNode> overlayDevices,
+        ValidationContext ctx) => ValidateDerivedDevices(basePlatform, overlayDevices, ctx);
     IReadOnlyList<CObjectDecl> BuildFirmwareObjects(IPlatform mainPlatform, IReadOnlyList<IDeviceNode> firmwareDevices)
     {
         if (mainPlatform.Clock.BuildFirmwareObject(firmwareDevices, mainPlatform.Firmware.AlsoSupport) is { } clkObj)
@@ -105,6 +113,7 @@ public interface IPlatform
 {
     string BoardName { get; }
     bool IsDerived { get; }
+    bool IsCompiled => false;
     SourceRef? Source => null;
     IChip Chip { get; }
     IClockPlan Clock { get; }

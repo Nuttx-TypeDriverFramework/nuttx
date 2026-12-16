@@ -998,7 +998,13 @@ static const os_provider_entry g_test_providers[] =
 
 static const os_driver_entry g_test_drivers[] =
 {
-  { "test,mock-block", &g_mock_block_driver, g_block_hw_fields, 1u, NULL, 0u, 0u }
+  {
+    .compatible = "test,mock-block",
+    .driver = &g_mock_block_driver,
+    .hw_fields = g_block_hw_fields,
+    .hw_field_count = 1u,
+    .family = OS_FAMILY_BLOCK
+  }
 };
 
 static const os_storage_pool_desc g_test_spools[] =
@@ -1026,7 +1032,7 @@ static const os_family_entry g_test_families[] =
 
 static os_alias_entry g_test_aliases[] =
 {
-  { "sdcard", OS_FAMILY_BLOCK, false, NULL }
+  { .alias = "sdcard", .family = OS_FAMILY_BLOCK, .optional = false, .target = NULL, .compatible = NULL }
 };
 
 static const os_block_alias k_alias_sdcard = { "sdcard", false };

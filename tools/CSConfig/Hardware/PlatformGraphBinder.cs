@@ -13,11 +13,23 @@ public static class PlatformGraphBinder
         IClockPlan? clock,
         string fallbackSourceFile,
         string? sourceRootDir,
-        ValidationContext ctx)
+        ValidationContext ctx) =>
+        Bind(roots, chip, clock, fallbackSourceFile, sourceRootDir, ctx, out _, preboundRemap: null);
+
+    public static IReadOnlyList<IDeviceNode>? Bind(
+        IEnumerable<IDeviceNode>? roots,
+        IChip chip,
+        IClockPlan? clock,
+        string fallbackSourceFile,
+        string? sourceRootDir,
+        ValidationContext ctx,
+        out IReadOnlyDictionary<IDeviceNode, IDeviceNode> remapOut,
+        IReadOnlyDictionary<IDeviceNode, IDeviceNode>? preboundRemap = null)
     {
         ArgumentNullException.ThrowIfNull(chip);
         ArgumentNullException.ThrowIfNull(ctx);
 
+        remapOut = new Dictionary<IDeviceNode, IDeviceNode>(ReferenceEqualityComparer.Instance);
         string effectiveFile = string.IsNullOrWhiteSpace(fallbackSourceFile) ? "board.cs" : fallbackSourceFile;
         SourceRef devicesSrc = new SourceRef(effectiveFile, nameof(BoardDefinition.Devices)).Normalize(sourceRootDir);
 
@@ -238,6 +250,7 @@ public static class PlatformGraphBinder
         for (int i = 0; i < count; i++)
             dependents[i] = [];
 
+        int prereqErrorsBefore = ctx.Errors.Count;
         var addedPrereqs = new HashSet<int>();
         for (int i = 0; i < count; i++)
         {
@@ -255,19 +268,29 @@ public static class PlatformGraphBinder
                 }
             }
 
-            IDeviceNode? effectiveParent = assignedParent.TryGetValue(node, out var ap) ? ap : node.Parent;
-            AddPrereq(effectiveParent);
-
-            if (node is IBindableDeviceNode bindable)
+            try
             {
-                IEnumerable<IDeviceNode>? declaredRefs = bindable.DeclaredReferences;
-                if (declaredRefs is not null)
+                IDeviceNode? effectiveParent = assignedParent.TryGetValue(node, out var ap) ? ap : node.Parent;
+                AddPrereq(effectiveParent);
+
+                if (node is IBindableDeviceNode bindable)
                 {
-                    foreach (var dep in declaredRefs)
-                        AddPrereq(dep);
+                    IEnumerable<IDeviceNode>? declaredRefs = bindable.DeclaredReferences;
+                    if (declaredRefs is not null)
+                    {
+                        foreach (var dep in declaredRefs)
+                            AddPrereq(dep);
+                    }
                 }
             }
+            catch (Exception ex) when (ex is InvalidDataException or KeyNotFoundException or ArgumentException or TargetInvocationException or TypeInitializationException)
+            {
+                HardwareDiagnostics.NormalizeDiagnosticException(ex, SafeNodeSource(node), sourceRootDir, ctx);
+            }
         }
+
+        if (ctx.Errors.Count > prereqErrorsBefore)
+            return null;
 
         var ready = new PriorityQueue<int, int>();
         for (int i = 0; i < count; i++)
@@ -276,7 +299,14 @@ public static class PlatformGraphBinder
                 ready.Enqueue(i, i);
         }
 
-        var remap = new Dictionary<IDeviceNode, IDeviceNode>(count, ReferenceEqualityComparer.Instance);
+        var remap = new Dictionary<IDeviceNode, IDeviceNode>(
+            count + (preboundRemap?.Count ?? 0),
+            ReferenceEqualityComparer.Instance);
+        if (preboundRemap is not null)
+        {
+            foreach (var (preOrig, preBound) in preboundRemap)
+                remap[preOrig] = preBound;
+        }
         int processed = 0;
         while (ready.Count > 0)
         {
@@ -291,22 +321,30 @@ public static class PlatformGraphBinder
                     resolvedAssignedParent = remap.TryGetValue(rawAssigned, out var boundAssigned) ? boundAssigned : rawAssigned;
 
                 var nodeCtx = new NodeBindContext(chip, clock, resolvedAssignedParent, remap, ctx, isRemapOnly: false);
-                IDeviceNode bound = bindable.Bind(nodeCtx);
-                if (bound is null)
+                try
                 {
-                    ctx.Error(SafeNodeSource(orig), "OSCFG_TOPOLOGY",
-                        $"Bind() on device '{SafeNodeLabel(orig)}' returned null.");
+                    IDeviceNode bound = bindable.Bind(nodeCtx);
+                    if (bound is null)
+                    {
+                        ctx.Error(SafeNodeSource(orig), "OSCFG_TOPOLOGY",
+                            $"Bind() on device '{SafeNodeLabel(orig)}' returned null.");
+                        remap[orig] = orig;
+                    }
+                    else if (ReferenceEquals(bound, bindable))
+                    {
+                        ctx.Error(SafeNodeSource(orig), "OSCFG_TOPOLOGY",
+                            $"Bind() on device '{SafeNodeLabel(orig)}' must return a new immutable instance.");
+                        remap[orig] = bound;
+                    }
+                    else
+                    {
+                        remap[orig] = bound;
+                    }
+                }
+                catch (Exception ex) when (ex is InvalidDataException or KeyNotFoundException or ArgumentException or TargetInvocationException or TypeInitializationException)
+                {
+                    HardwareDiagnostics.NormalizeDiagnosticException(ex, SafeNodeSource(orig), sourceRootDir, ctx);
                     remap[orig] = orig;
-                }
-                else if (ReferenceEquals(bound, bindable))
-                {
-                    ctx.Error(SafeNodeSource(orig), "OSCFG_TOPOLOGY",
-                        $"Bind() on device '{SafeNodeLabel(orig)}' must return a new immutable instance.");
-                    remap[orig] = bound;
-                }
-                else
-                {
-                    remap[orig] = bound;
                 }
             }
             else
@@ -361,6 +399,7 @@ public static class PlatformGraphBinder
         var result = new IDeviceNode[count];
         for (int i = 0; i < count; i++)
             result[i] = remap[orderedOrig[i]];
+        remapOut = remap;
         return result;
     }
 
@@ -369,16 +408,29 @@ public static class PlatformGraphBinder
         IReadOnlyDictionary<IDeviceNode, IDeviceNode> replacements,
         IChip chip,
         IClockPlan? clock,
-        ValidationContext ctx)
+        ValidationContext ctx) =>
+        RemapOnly(devices, replacements, chip, clock, ctx, out _);
+
+    public static IReadOnlyList<IDeviceNode> RemapOnly(
+        IReadOnlyList<IDeviceNode> devices,
+        IReadOnlyDictionary<IDeviceNode, IDeviceNode> replacements,
+        IChip chip,
+        IClockPlan? clock,
+        ValidationContext ctx,
+        out IReadOnlyDictionary<IDeviceNode, IDeviceNode> appliedRemap)
     {
         ArgumentNullException.ThrowIfNull(devices);
         ArgumentNullException.ThrowIfNull(replacements);
         ArgumentNullException.ThrowIfNull(chip);
         ArgumentNullException.ThrowIfNull(ctx);
 
+        var initialRemap = new Dictionary<IDeviceNode, IDeviceNode>(replacements, ReferenceEqualityComparer.Instance);
         int count = devices.Count;
         if (count == 0 || replacements.Count == 0)
+        {
+            appliedRemap = initialRemap;
             return devices;
+        }
 
         var indexByNode = new Dictionary<IDeviceNode, int>(count, ReferenceEqualityComparer.Instance);
         for (int i = 0; i < count; i++)
@@ -395,6 +447,28 @@ public static class PlatformGraphBinder
         var affected = new HashSet<int>();
         var queue = new Queue<int>();
         var seenPrereqs = new HashSet<int>();
+
+        static SourceRef SafeRemapSource(IDeviceNode node)
+        {
+            try
+            {
+                if (node.Source is { } src)
+                    return src;
+            }
+            catch
+            {
+            }
+
+            try
+            {
+                string label = string.IsNullOrWhiteSpace(node.Name) ? nameof(BoardDefinition.Devices) : node.Name;
+                return new SourceRef("board.cs", label);
+            }
+            catch
+            {
+                return new SourceRef("board.cs", nameof(BoardDefinition.Devices));
+            }
+        }
 
         for (int i = 0; i < count; i++)
         {
@@ -418,12 +492,20 @@ public static class PlatformGraphBinder
                 }
             }
 
-            InspectDep(node.Parent);
-            IEnumerable<IDeviceNode>? declaredRefs = bindable.DeclaredReferences;
-            if (declaredRefs is not null)
+            try
             {
-                foreach (var dep in declaredRefs)
-                    InspectDep(dep);
+                InspectDep(node.Parent);
+                IEnumerable<IDeviceNode>? declaredRefs = bindable.DeclaredReferences;
+                if (declaredRefs is not null)
+                {
+                    foreach (var dep in declaredRefs)
+                        InspectDep(dep);
+                }
+            }
+            catch (Exception ex) when (ex is InvalidDataException or KeyNotFoundException or ArgumentException or TargetInvocationException or TypeInitializationException)
+            {
+                HardwareDiagnostics.NormalizeDiagnosticException(ex, SafeRemapSource(node), sourceRootDirectory: null, ctx);
+                continue;
             }
 
             if (directlyAffected && affected.Add(i))
@@ -443,7 +525,10 @@ public static class PlatformGraphBinder
 
         // Zero-overhead fast path when no node references any replaced instance.
         if (affected.Count == 0)
+        {
+            appliedRemap = initialRemap;
             return devices;
+        }
 
         var inDegree = new Dictionary<int, int>(affected.Count);
         var ready = new PriorityQueue<int, int>();
@@ -460,7 +545,7 @@ public static class PlatformGraphBinder
                 ready.Enqueue(idx, idx);
         }
 
-        var remap = new Dictionary<IDeviceNode, IDeviceNode>(replacements, ReferenceEqualityComparer.Instance);
+        var remap = initialRemap;
         while (ready.Count > 0)
         {
             int idx = ready.Dequeue();
@@ -468,9 +553,17 @@ public static class PlatformGraphBinder
             if (orig is IBindableDeviceNode bindable)
             {
                 var nodeCtx = new NodeBindContext(chip, clock, assignedParent: null, remap, ctx, isRemapOnly: true);
-                IDeviceNode updated = bindable.Bind(nodeCtx);
-                if (updated is not null)
-                    remap[orig] = updated;
+                try
+                {
+                    IDeviceNode updated = bindable.Bind(nodeCtx);
+                    if (updated is not null)
+                        remap[orig] = updated;
+                }
+                catch (Exception ex) when (ex is InvalidDataException or KeyNotFoundException or ArgumentException or TargetInvocationException or TypeInitializationException)
+                {
+                    HardwareDiagnostics.NormalizeDiagnosticException(ex, SafeRemapSource(orig), sourceRootDirectory: null, ctx);
+                    remap[orig] = orig;
+                }
             }
 
             foreach (int depConsumer in dependents[idx])
@@ -487,6 +580,7 @@ public static class PlatformGraphBinder
         var result = new IDeviceNode[count];
         for (int i = 0; i < count; i++)
             result[i] = affected.Contains(i) && remap.TryGetValue(devices[i], out var updated) ? updated : devices[i];
+        appliedRemap = remap;
         return result;
     }
 

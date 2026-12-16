@@ -424,7 +424,8 @@ static const os_driver_entry k_drv_tbl[] =
     .compatible = "mock,am-block",
     .driver = &g_am_mock_drv,
     .hw_fields = k_hw_fields,
-    .hw_field_count = 1u
+    .hw_field_count = 1u,
+    .family = OS_FAMILY_BLOCK
   }
 };
 

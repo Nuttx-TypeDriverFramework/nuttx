@@ -6,6 +6,8 @@ internal sealed class TypedMenu : Menu
 {
     public Config<bool> TypedDriverFramework { get; private set; } = null!;
     public Config<bool> OsDma { get; private set; } = null!;
+    public Config<int> OsPlatformOverlayMaxBytes { get; private set; } = null!;
+    public Config<int> OsPlatformOverlayMaxDevices { get; private set; } = null!;
 
     internal TypedMenu()
     {
@@ -25,6 +27,18 @@ internal sealed class TypedMenu : Menu
         {
             OsDma = this.Config<bool>("OS_DMA")
                 .Default(false);
+
+            OsPlatformOverlayMaxBytes = this.Config<int>("OS_PLATFORM_OVERLAY_MAX_BYTES")
+                .Prompt("Maximum runtime DTB overlay blob size (bytes)")
+                .Range(512, 262144)
+                .Default(16384)
+                .Help("Upper bound in bytes accepted by os_platform_apply_dtb().");
+
+            OsPlatformOverlayMaxDevices = this.Config<int>("OS_PLATFORM_OVERLAY_MAX_DEVICES")
+                .Prompt("Maximum runtime DTB overlay device count")
+                .Range(1, 256)
+                .Default(64)
+                .Help("Upper bound on device nodes accepted in a single runtime DTB overlay.");
 
             this.Include<global::Nuttx.ConfigDescriptions.Nuttx.Drivers.Typed.Uart.UartMenu>();
 

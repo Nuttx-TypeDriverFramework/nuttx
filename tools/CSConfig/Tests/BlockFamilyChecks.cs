@@ -1673,7 +1673,7 @@ static void VerifyRuntimeCDecode(
               sd0_cfg == NULL ||
               strcmp(sd0_cfg->vfs_path, "/dev/sd0") != 0 ||
               sd0_cfg->bounce_buf == NULL ||
-              ((uintptr_t)sd0_cfg->bounce_buf % 64u) != 0u ||
+              ((uintptr_t)sd0_cfg->bounce_buf % 32u) != 0u ||
               sd0_cfg->bounce_bytes != 4096u ||
               sd0_cfg->max_hz != 50000000u ||
               sd0_cfg->dma.tx_master_id != 7u ||
@@ -1708,10 +1708,10 @@ static void VerifyRuntimeCDecode(
           sd0_cfg = (const os_block_family_config_t *)(uintptr_t)os_platform_find_by_name("sd0")->family_config;
           if (strcmp(emmc0_cfg->vfs_path, "/dev/storage/mmc0") != 0 ||
               emmc0_cfg->bounce_bytes != 8192u ||
-              ((uintptr_t)emmc0_cfg->bounce_buf % 64u) != 0u ||
+              ((uintptr_t)emmc0_cfg->bounce_buf % 32u) != 0u ||
               strcmp(sd0_cfg->vfs_path, "/dev/sd0") != 0 ||
               sd0_cfg->bounce_bytes != 4096u ||
-              ((uintptr_t)sd0_cfg->bounce_buf % 64u) != 0u ||
+              ((uintptr_t)sd0_cfg->bounce_buf % 32u) != 0u ||
               emmc0_cfg->bounce_buf == sd0_cfg->bounce_buf)
             {
               fprintf(stderr, "derived dual slot bounce_buf slice mismatch\n");
@@ -2092,7 +2092,7 @@ static void VerifyAllFourProvidersRuntimeCBoot(
           os_device_dma_release(dev);
           return OS_RESULT_OK;
         }
-        OS_DRIVER(fake_sdmmc_driver, struct fake_sdmmc_hw_config, fake_sdmmc_probe);
+        OS_DRIVER_NO_MMIO_EX(fake_sdmmc_driver, struct fake_sdmmc_hw_config, fake_sdmmc_probe, 0u, 1u);
 
         extern const os_platform_boot_desc g_os_platform_boot_desc;
 

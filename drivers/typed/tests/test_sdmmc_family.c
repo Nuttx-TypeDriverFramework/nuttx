@@ -1796,7 +1796,7 @@ static os_result mock_sdmmc_drv_probe(const os_device_desc *dev,
   return os_sdmmc_slot_init(&g_sdmmc_slot, dev, &g_hc.base, &g_hc.caps);
 }
 
-OS_DRIVER(g_mock_sdmmc_driver, struct mock_sdmmc_drv_cfg, mock_sdmmc_drv_probe);
+OS_DRIVER_NO_MMIO_EX(g_mock_sdmmc_driver, struct mock_sdmmc_drv_cfg, mock_sdmmc_drv_probe, 0u, 1u);
 
 /* Minimal standard FDT builder in .bss */
 typedef struct fdt_buf
@@ -2010,7 +2010,13 @@ static const os_provider_entry g_providers[] =
 
 static const os_driver_entry g_drivers[] =
 {
-  { "test,mock-sdmmc", &g_mock_sdmmc_driver, g_sdmmc_hw_fields, 1u, NULL, 0u, 0u }
+  {
+    .compatible = "test,mock-sdmmc",
+    .driver = &g_mock_sdmmc_driver,
+    .hw_fields = g_sdmmc_hw_fields,
+    .hw_field_count = 1u,
+    .family = OS_FAMILY_BLOCK
+  }
 };
 
 static const os_storage_pool_desc g_spools[] =
@@ -2046,7 +2052,7 @@ static const os_family_entry g_families[] =
 
 static os_alias_entry g_aliases[] =
 {
-  { "sdcard", OS_FAMILY_BLOCK, false, NULL }
+  { .alias = "sdcard", .family = OS_FAMILY_BLOCK, .optional = false, .target = NULL, .compatible = NULL }
 };
 
 static const os_block_alias k_alias_sdcard = { "sdcard", false };

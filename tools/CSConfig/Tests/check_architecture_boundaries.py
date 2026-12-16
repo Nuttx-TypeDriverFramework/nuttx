@@ -163,6 +163,8 @@ DEPENDENCY_RULES = {
             "CSConfig.Wpf",
             "CSConfig.NuttX",
             "CSConfig.Runtime",
+            "Microsoft.CodeAnalysis",
+            "Microsoft.CodeAnalysis.CSharp",
         },
         "forbidden_transitive": {
             "CSConfig.Codegen",
@@ -1326,6 +1328,8 @@ def run_self_tests(real_root: Path) -> int:
             '<Reference Include="CSConfig.Codegen, Version=1.0.0.0" />'
             '<Reference Include="Alias" HintPath="../Cli/bin/CSConfig.Cli.dll" />'
             '<Reference Include="Alias2"><HintPath>..\\Hosting\\CSConfig.Hosting.dll</HintPath></Reference>'
+            '<Reference Include="Microsoft.CodeAnalysis" />'
+            '<PackageReference Include="Microsoft.CodeAnalysis.CSharp" />'
             '</ItemGroup></Project>',
             encoding="utf-8",
         )
@@ -1348,6 +1352,8 @@ def run_self_tests(real_root: Path) -> int:
         assert any("CSConfig.Hardware.csproj" in v and "CSConfig.Codegen" in v for v in v6), f"Missed Reference Include: {v6}"
         assert any("CSConfig.Hardware.csproj" in v and "CSConfig.Cli.dll" in v for v in v6), f"Missed Reference HintPath attr: {v6}"
         assert any("CSConfig.Hardware.csproj" in v and "CSConfig.Hosting.dll" in v for v in v6), f"Missed Reference HintPath child: {v6}"
+        assert any("CSConfig.Hardware.csproj" in v and "Microsoft.CodeAnalysis" in v and "CSharp" not in v for v in v6), f"Missed Hardware Microsoft.CodeAnalysis direct ref: {v6}"
+        assert any("CSConfig.Hardware.csproj" in v and "Microsoft.CodeAnalysis.CSharp" in v for v in v6), f"Missed Hardware Microsoft.CodeAnalysis.CSharp direct ref: {v6}"
         assert any("CSConfig.Codegen.csproj" in v and "CSConfig.Config" in v for v in v6), f"Missed PackageReference forbidden dep: {v6}"
         assert any("CSConfig.Codegen.csproj" in v and "NuttX.Sdk" in v for v in v6), f"Missed PackageReference nuttx: {v6}"
         assert not any("CSConfig.Config.csproj" in v for v in v6), f"False positive on CSConfig.Config.csproj Roslyn/System.Memory refs: {v6}"

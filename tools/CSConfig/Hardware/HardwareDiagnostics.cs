@@ -1,10 +1,9 @@
 using System.Reflection;
 using System.Text.RegularExpressions;
-using CSConfig.Hardware;
 
-namespace CSConfig.NuttX;
+namespace CSConfig.Hardware;
 
-internal static class DiagnosticFormatter
+public static class HardwareDiagnostics
 {
     private static readonly Regex FormattedDiagRegex = new(
         @"^(?<file>(?:[A-Za-z]:)?[^:\r\n]+):(?<member>[^:\s]+)\s+(?<cat>OSCFG_[A-Z0-9_]+):\s*(?<desc>.+)$",
@@ -37,7 +36,6 @@ internal static class DiagnosticFormatter
             if (CanonicalCategoryRegex.IsMatch(trimmed))
                 return trimmed;
         }
-
         return defaultCategory;
     }
 
@@ -102,4 +100,47 @@ internal static class DiagnosticFormatter
         NormalizeDiagnosticException(ex, fallbackSource, sourceRootDirectory, ctx, defaultCategory);
         return string.Join(Environment.NewLine, ctx.Errors.Select(e => e.Format()));
     }
+
+    public static void ForwardNormalizedDiagnostics(
+        ValidationContext source,
+        ValidationContext target,
+        string? sourceRootDirectory,
+        string defaultCategory = "OSCFG_TOPOLOGY")
+    {
+        ArgumentNullException.ThrowIfNull(source);
+        ArgumentNullException.ThrowIfNull(target);
+
+        foreach (var diag in source.Diagnostics)
+        {
+            SourceRef normSrc = diag.Source.Normalize(sourceRootDirectory);
+            string cleanDesc = StripOscfgPrefix(diag.Description);
+            string cat = NormalizeDiagnosticCategory(diag.Category, defaultCategory);
+            if (diag.Severity == DiagnosticSeverity.Error)
+                target.Error(normSrc, cat, cleanDesc);
+            else
+                target.Warning(normSrc, cat, cleanDesc);
+        }
+    }
+
+    public static void ThrowNormalizedIfErrors(ValidationContext ctx, string? sourceRootDirectory)
+    {
+        ArgumentNullException.ThrowIfNull(ctx);
+
+        var errors = ctx.Errors;
+        if (errors.Count == 0)
+            return;
+
+        var formatted = new List<string>(errors.Count);
+        foreach (var err in errors)
+        {
+            SourceRef normSrc = err.Source.Normalize(sourceRootDirectory);
+            string cleanDesc = StripOscfgPrefix(err.Description);
+            string cat = NormalizeDiagnosticCategory(err.Category);
+            formatted.Add($"{normSrc.File}:{normSrc.Member} {cat}: {cleanDesc}");
+        }
+        throw new InvalidDataException(string.Join(Environment.NewLine, formatted));
+    }
+
+    public static bool IsValidAliasName(string? alias) =>
+        !string.IsNullOrEmpty(alias) && alias.All(static c => c is >= '!' and <= '~' and not '/');
 }

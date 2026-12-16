@@ -6,6 +6,8 @@ namespace CSConfig.Hardware;
 public sealed class DtbWriter
 {
     private const uint Magic = 0xd00dfeed;
+    private static readonly UTF8Encoding StrictUtf8 =
+        new(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true);
     private readonly MemoryStream structure = new();
     private readonly MemoryStream strings = new();
     private readonly Dictionary<string, uint> stringOffsets = new(StringComparer.Ordinal);
@@ -18,6 +20,8 @@ public sealed class DtbWriter
     public void BeginNode(string name)
     {
         CheckOpen();
+        if (name is null)
+            throw Bad("node name must not be null");
         if (!rootStarted)
         {
             if (name.Length != 0) throw Bad("root node name must be empty");
@@ -27,8 +31,17 @@ public sealed class DtbWriter
             name.Contains('\0') || !nodeChildren.Peek().Add(name))
             throw Bad("invalid child node name");
 
+        byte[] bytes;
+        try
+        {
+            bytes = StrictUtf8.GetBytes(name);
+        }
+        catch (EncoderFallbackException)
+        {
+            throw Bad("invalid Unicode surrogate sequence in node name");
+        }
+
         Word(structure, 1);
-        var bytes = Encoding.UTF8.GetBytes(name);
         structure.Write(bytes);
         structure.WriteByte(0);
         Pad(structure);
@@ -88,13 +101,13 @@ public sealed class DtbWriter
     public void PropertyString(string name, string value)
     {
         ArgumentNullException.ThrowIfNull(value);
-        if (value.Contains('\0'))
-            throw Bad($"embedded NUL in string property '{name}'");
+        if (!CValueValidation.TryValidateStrictUtf8String(value, out string? strErr))
+            throw Bad($"string property '{name}' {strErr}");
 
-        int byteCount = Encoding.UTF8.GetByteCount(value);
+        int byteCount = StrictUtf8.GetByteCount(value);
         byte[]? rented = byteCount + 1 <= 256 ? null : new byte[byteCount + 1];
         Span<byte> buffer = byteCount + 1 <= 256 ? stackalloc byte[byteCount + 1] : rented;
-        Encoding.UTF8.GetBytes(value, buffer);
+        StrictUtf8.GetBytes(value, buffer);
         buffer[byteCount] = 0;
         Property(name, buffer);
     }
@@ -106,11 +119,9 @@ public sealed class DtbWriter
         int count = 0;
         foreach (string item in values)
         {
-            if (item is null)
-                throw Bad($"null string element in string list property '{name}'");
-            if (item.Contains('\0'))
-                throw Bad($"embedded NUL in string list property '{name}'");
-            byte[] encoded = Encoding.UTF8.GetBytes(item);
+            if (!CValueValidation.TryValidateStrictUtf8String(item, out string? strErr))
+                throw Bad($"string list property '{name}' element {strErr}");
+            byte[] encoded = StrictUtf8.GetBytes(item);
             ms.Write(encoded);
             ms.WriteByte(0);
             count++;

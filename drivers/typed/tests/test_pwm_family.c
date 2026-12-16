@@ -363,12 +363,19 @@ static os_result mock_pwm_probe(const os_device_desc *d, const uint8_t *c)
 
 static const os_driver g_mock_drv =
 {
-  "mock_pwm", mock_pwm_probe, 0u, 1u, 0u, 0u
+  .name = "mock_pwm",
+  .probe = mock_pwm_probe,
+  .hw_config_size = 0u,
+  .hw_config_align = 1u,
+  .priv_size = 0u,
+  .priv_align = 0u,
+  .exclusive_mmio_base = NULL,
+  .flags = 0u
 };
 
 static const os_driver_entry g_drv_entries[1] =
 {
-  { "test,pwm", &g_mock_drv, NULL, 0u, NULL, 0u, 0u }
+  { .compatible = "test,pwm", .driver = &g_mock_drv, .family = OS_FAMILY_PWM }
 };
 
 static const os_family_entry g_fam_entries[1] =
@@ -570,10 +577,10 @@ static int setup_mock_pwm_platform(void)
     WB32(blob + crc_off, crc);
 #undef WB32
 
-    g_aliases[0] = (os_alias_entry){ "led_pwm", OS_FAMILY_PWM, false, NULL };
-    g_aliases[1] = (os_alias_entry){ "fan_pwm", OS_FAMILY_PWM, false, NULL };
-    g_aliases[2] = (os_alias_entry){ "aux_pwm", OS_FAMILY_PWM, false, NULL };
-    g_aliases[3] = (os_alias_entry){ "missing_opt", OS_FAMILY_PWM, true, NULL };
+    g_aliases[0] = (os_alias_entry){ .alias = "led_pwm",     .family = OS_FAMILY_PWM, .optional = false, .target = NULL, .compatible = NULL };
+    g_aliases[1] = (os_alias_entry){ .alias = "fan_pwm",     .family = OS_FAMILY_PWM, .optional = false, .target = NULL, .compatible = NULL };
+    g_aliases[2] = (os_alias_entry){ .alias = "aux_pwm",     .family = OS_FAMILY_PWM, .optional = false, .target = NULL, .compatible = NULL };
+    g_aliases[3] = (os_alias_entry){ .alias = "missing_opt", .family = OS_FAMILY_PWM, .optional = true,  .target = NULL, .compatible = NULL };
 
     memset(&bd, 0, sizeof(bd));
     bd.drivers            = g_drv_entries;

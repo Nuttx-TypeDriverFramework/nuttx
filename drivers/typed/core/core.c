@@ -22,6 +22,9 @@
 #  include <stdlib.h>
 #else
 #  include <stdlib.h>
+#  ifdef _WIN32
+#    include <malloc.h>
+#  endif
 #endif
 
 #ifndef CLOCK_MONOTONIC
@@ -2065,6 +2068,58 @@ void os_typed_free(void *ptr)
 {
 #ifdef __NuttX__
   kmm_free(ptr);
+#else
+  free(ptr);
+#endif
+}
+
+void *os_typed_zalloc_aligned(size_t bytes, size_t align)
+{
+  void *ptr = NULL;
+
+  if (bytes == 0u || align == 0u || (align & (align - 1u)) != 0u)
+    {
+      return NULL;
+    }
+
+#ifdef __NuttX__
+  ptr = kmm_memalign(align, bytes);
+#elif defined(_WIN32)
+  ptr = _aligned_malloc(bytes, align);
+#else
+  {
+    size_t eff_align = align < sizeof(void *) ? sizeof(void *) : align;
+    size_t alloc_bytes;
+
+    if (bytes > SIZE_MAX - (eff_align - 1u))
+      {
+        return NULL;
+      }
+
+    alloc_bytes = (bytes + (eff_align - 1u)) & ~(eff_align - 1u);
+    ptr = aligned_alloc(eff_align, alloc_bytes);
+  }
+#endif
+
+  if (ptr != NULL)
+    {
+      memset(ptr, 0, bytes);
+    }
+
+  return ptr;
+}
+
+void os_typed_free_aligned(void *ptr)
+{
+  if (ptr == NULL)
+    {
+      return;
+    }
+
+#ifdef __NuttX__
+  kmm_free(ptr);
+#elif defined(_WIN32)
+  _aligned_free(ptr);
 #else
   free(ptr);
 #endif

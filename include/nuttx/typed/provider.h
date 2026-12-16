@@ -2,6 +2,7 @@
 #define __INCLUDE_NUTTX_TYPED_PROVIDER_H
 
 #include <nuttx/typed/types.h>
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -23,6 +24,11 @@ typedef struct os_provider
   os_resource_kind kind;
   size_t config_size;
   size_t config_align;
+  bool (*validate_config)(const struct os_provider *self,
+                          const uint8_t *config);
+  bool (*conflicts)(const struct os_provider *self,
+                    const uint8_t *cfg_a,
+                    const uint8_t *cfg_b);
 } os_provider;
 
 typedef struct os_resource
@@ -112,7 +118,36 @@ typedef struct os_dma_provider
   OS_PROVIDER_CONFIG_TYPE(sym, cfg_type); \
   extern const os_dma_provider sym
 
-#define OS_CLOCK_PROVIDER(sym, cfg_type, enable_fn, disable_fn, rate_fn) \
+#define _OS_PROVIDER_VAL_THUNK(fn_name, cfg_type, validate_fn) \
+  static bool fn_name(const os_provider *self, const uint8_t *raw) \
+  { \
+    (void)self; \
+    return raw != NULL && validate_fn((const cfg_type *)(uintptr_t)raw); \
+  }
+
+#define _OS_PROVIDER_CONF_THUNK(fn_name, cfg_type, conflicts_fn) \
+  static bool fn_name(const os_provider *self, \
+                      const uint8_t *raw_a, \
+                      const uint8_t *raw_b) \
+  { \
+    (void)self; \
+    return raw_a != NULL && raw_b != NULL && \
+           conflicts_fn((const cfg_type *)(uintptr_t)raw_a, \
+                        (const cfg_type *)(uintptr_t)raw_b); \
+  }
+
+#define _OS_PROVIDER_BASE_INIT(sym_str, rkind, cfg_type, val_ptr, conf_ptr) \
+  { \
+    .symbol = (sym_str), \
+    .kind = (rkind), \
+    .config_size = sizeof(cfg_type), \
+    .config_align = _Alignof(cfg_type), \
+    .validate_config = (val_ptr), \
+    .conflicts = (conf_ptr) \
+  }
+
+#define _OS_CLOCK_PROVIDER_DEF(sym, sym_str, cfg_type, enable_fn, disable_fn, \
+                               rate_fn, val_ptr, conf_ptr) \
   static os_result _os_clk_en_##sym(const os_clock_provider *self, const uint8_t *raw) \
   { \
     (void)self; \
@@ -131,13 +166,30 @@ typedef struct os_dma_provider
   } \
   const os_clock_provider sym = \
   { \
-    .base = { #sym, OS_RESOURCE_CLOCK, sizeof(cfg_type), _Alignof(cfg_type) }, \
+    .base = _OS_PROVIDER_BASE_INIT(sym_str, OS_RESOURCE_CLOCK, cfg_type, val_ptr, conf_ptr), \
     .enable = _os_clk_en_##sym, \
     .disable = _os_clk_dis_##sym, \
     .get_rate_hz = _os_clk_rate_##sym \
   }
 
-#define OS_PIN_PROVIDER(sym, cfg_type, apply_fn, release_fn) \
+#define OS_CLOCK_PROVIDER(sym, cfg_type, enable_fn, disable_fn, rate_fn) \
+  _OS_CLOCK_PROVIDER_DEF(sym, #sym, cfg_type, enable_fn, disable_fn, rate_fn, NULL, NULL)
+
+#define OS_CLOCK_PROVIDER_VALIDATE(sym, cfg_type, enable_fn, disable_fn, rate_fn, \
+                                   validate_fn) \
+  _OS_PROVIDER_VAL_THUNK(_os_clk_val_##sym, cfg_type, validate_fn) \
+  _OS_CLOCK_PROVIDER_DEF(sym, #sym, cfg_type, enable_fn, disable_fn, rate_fn, \
+                         _os_clk_val_##sym, NULL)
+
+#define OS_CLOCK_PROVIDER_EX(sym, cfg_type, enable_fn, disable_fn, rate_fn, \
+                             validate_fn, conflicts_fn) \
+  _OS_PROVIDER_VAL_THUNK(_os_clk_val_##sym, cfg_type, validate_fn) \
+  _OS_PROVIDER_CONF_THUNK(_os_clk_conf_##sym, cfg_type, conflicts_fn) \
+  _OS_CLOCK_PROVIDER_DEF(sym, #sym, cfg_type, enable_fn, disable_fn, rate_fn, \
+                         _os_clk_val_##sym, _os_clk_conf_##sym)
+
+#define _OS_PIN_PROVIDER_DEF(sym, sym_str, cfg_type, apply_fn, release_fn, \
+                             val_ptr, conf_ptr) \
   static os_result _os_pin_apply_##sym(const os_pin_provider *self, const uint8_t *raw) \
   { \
     (void)self; \
@@ -150,73 +202,84 @@ typedef struct os_dma_provider
   } \
   const os_pin_provider sym = \
   { \
-    .base = { #sym, OS_RESOURCE_PIN, sizeof(cfg_type), _Alignof(cfg_type) }, \
+    .base = _OS_PROVIDER_BASE_INIT(sym_str, OS_RESOURCE_PIN, cfg_type, val_ptr, conf_ptr), \
     .apply = _os_pin_apply_##sym, \
     .release = _os_pin_rel_##sym \
+  }
+
+#define OS_PIN_PROVIDER(sym, cfg_type, apply_fn, release_fn) \
+  _OS_PIN_PROVIDER_DEF(sym, #sym, cfg_type, apply_fn, release_fn, NULL, NULL)
+
+#define OS_PIN_PROVIDER_EX(sym, cfg_type, apply_fn, release_fn, validate_fn, conflicts_fn) \
+  _OS_PROVIDER_VAL_THUNK(_os_pin_val_##sym, cfg_type, validate_fn) \
+  _OS_PROVIDER_CONF_THUNK(_os_pin_conf_##sym, cfg_type, conflicts_fn) \
+  _OS_PIN_PROVIDER_DEF(sym, #sym, cfg_type, apply_fn, release_fn, \
+                       _os_pin_val_##sym, _os_pin_conf_##sym)
+
+#define _OS_IRQ_PROVIDER_DEF(sym, sym_str, cfg_type, enable_fn, disable_fn, \
+                             attach_fn, sync_ptr, val_ptr, conf_ptr) \
+  static os_result _os_irq_en_##sym(const os_irq_provider *self, const uint8_t *raw) \
+  { \
+    (void)self; \
+    return enable_fn((const cfg_type *)(uintptr_t)raw); \
+  } \
+  static os_result _os_irq_dis_##sym(const os_irq_provider *self, const uint8_t *raw) \
+  { \
+    (void)self; \
+    return disable_fn((const cfg_type *)(uintptr_t)raw); \
+  } \
+  static os_result _os_irq_att_##sym(const os_irq_provider *self, \
+                                     const uint8_t *raw, os_irq_listener *listener) \
+  { \
+    (void)self; \
+    return attach_fn((const cfg_type *)(uintptr_t)raw, listener); \
+  } \
+  const os_irq_provider sym = \
+  { \
+    .base = _OS_PROVIDER_BASE_INIT(sym_str, OS_RESOURCE_IRQ, cfg_type, val_ptr, conf_ptr), \
+    .enable = _os_irq_en_##sym, \
+    .disable = _os_irq_dis_##sym, \
+    .attach = _os_irq_att_##sym, \
+    .synchronize = (sync_ptr) \
+  }
+
+#define _OS_IRQ_SYNC_THUNK(fn_name, cfg_type, sync_fn) \
+  static os_result fn_name(const os_irq_provider *self, const uint8_t *raw) \
+  { \
+    (void)self; \
+    return sync_fn((const cfg_type *)(uintptr_t)raw); \
   }
 
 /* UP-only 5-arg IRQ provider macro (sets .synchronize = NULL; rejected with
  * OS_UNSUPPORTED on CONFIG_SMP=y). Use OS_IRQ_PROVIDER_SMP for SMP providers.
  */
 #define OS_IRQ_PROVIDER(sym, cfg_type, enable_fn, disable_fn, attach_fn) \
-  static os_result _os_irq_en_##sym(const os_irq_provider *self, const uint8_t *raw) \
-  { \
-    (void)self; \
-    return enable_fn((const cfg_type *)(uintptr_t)raw); \
-  } \
-  static os_result _os_irq_dis_##sym(const os_irq_provider *self, const uint8_t *raw) \
-  { \
-    (void)self; \
-    return disable_fn((const cfg_type *)(uintptr_t)raw); \
-  } \
-  static os_result _os_irq_att_##sym(const os_irq_provider *self, \
-                                     const uint8_t *raw, os_irq_listener *listener) \
-  { \
-    (void)self; \
-    return attach_fn((const cfg_type *)(uintptr_t)raw, listener); \
-  } \
-  const os_irq_provider sym = \
-  { \
-    .base = { #sym, OS_RESOURCE_IRQ, sizeof(cfg_type), _Alignof(cfg_type) }, \
-    .enable = _os_irq_en_##sym, \
-    .disable = _os_irq_dis_##sym, \
-    .attach = _os_irq_att_##sym, \
-    .synchronize = NULL \
-  }
+  _OS_IRQ_PROVIDER_DEF(sym, #sym, cfg_type, enable_fn, disable_fn, attach_fn, \
+                       NULL, NULL, NULL)
+
+#define OS_IRQ_PROVIDER_EX(sym, cfg_type, enable_fn, disable_fn, attach_fn, \
+                           validate_fn, conflicts_fn) \
+  _OS_PROVIDER_VAL_THUNK(_os_irq_val_##sym, cfg_type, validate_fn) \
+  _OS_PROVIDER_CONF_THUNK(_os_irq_conf_##sym, cfg_type, conflicts_fn) \
+  _OS_IRQ_PROVIDER_DEF(sym, #sym, cfg_type, enable_fn, disable_fn, attach_fn, \
+                       NULL, _os_irq_val_##sym, _os_irq_conf_##sym)
 
 /* SMP-capable 6-arg IRQ provider macro binding non-NULL synchronize callback. */
 #define OS_IRQ_PROVIDER_SMP(sym, cfg_type, enable_fn, disable_fn, attach_fn, sync_fn) \
-  static os_result _os_irq_en_##sym(const os_irq_provider *self, const uint8_t *raw) \
-  { \
-    (void)self; \
-    return enable_fn((const cfg_type *)(uintptr_t)raw); \
-  } \
-  static os_result _os_irq_dis_##sym(const os_irq_provider *self, const uint8_t *raw) \
-  { \
-    (void)self; \
-    return disable_fn((const cfg_type *)(uintptr_t)raw); \
-  } \
-  static os_result _os_irq_att_##sym(const os_irq_provider *self, \
-                                     const uint8_t *raw, os_irq_listener *listener) \
-  { \
-    (void)self; \
-    return attach_fn((const cfg_type *)(uintptr_t)raw, listener); \
-  } \
-  static os_result _os_irq_sync_##sym(const os_irq_provider *self, const uint8_t *raw) \
-  { \
-    (void)self; \
-    return sync_fn((const cfg_type *)(uintptr_t)raw); \
-  } \
-  const os_irq_provider sym = \
-  { \
-    .base = { #sym, OS_RESOURCE_IRQ, sizeof(cfg_type), _Alignof(cfg_type) }, \
-    .enable = _os_irq_en_##sym, \
-    .disable = _os_irq_dis_##sym, \
-    .attach = _os_irq_att_##sym, \
-    .synchronize = _os_irq_sync_##sym \
-  }
+  _OS_IRQ_SYNC_THUNK(_os_irq_sync_##sym, cfg_type, sync_fn) \
+  _OS_IRQ_PROVIDER_DEF(sym, #sym, cfg_type, enable_fn, disable_fn, attach_fn, \
+                       _os_irq_sync_##sym, NULL, NULL)
 
-#define OS_DMA_PROVIDER(sym, cfg_type, reserve_fn, release_fn) \
+#define OS_IRQ_PROVIDER_SMP_EX(sym, cfg_type, enable_fn, disable_fn, attach_fn, sync_fn, \
+                               validate_fn, conflicts_fn) \
+  _OS_IRQ_SYNC_THUNK(_os_irq_sync_##sym, cfg_type, sync_fn) \
+  _OS_PROVIDER_VAL_THUNK(_os_irq_val_##sym, cfg_type, validate_fn) \
+  _OS_PROVIDER_CONF_THUNK(_os_irq_conf_##sym, cfg_type, conflicts_fn) \
+  _OS_IRQ_PROVIDER_DEF(sym, #sym, cfg_type, enable_fn, disable_fn, attach_fn, \
+                       _os_irq_sync_##sym, _os_irq_val_##sym, _os_irq_conf_##sym)
+
+#define _OS_DMA_PROVIDER_DEF(sym, sym_str, cfg_type, reserve_fn, release_fn, \
+                             val_ptr, conf_ptr) \
   static os_result _os_dma_res_##sym(const os_dma_provider *self, \
                                      const uint8_t *raw, os_dma_token *out_token) \
   { \
@@ -235,10 +298,19 @@ typedef struct os_dma_provider
   } \
   const os_dma_provider sym = \
   { \
-    .base = { #sym, OS_RESOURCE_DMA, sizeof(cfg_type), _Alignof(cfg_type) }, \
+    .base = _OS_PROVIDER_BASE_INIT(sym_str, OS_RESOURCE_DMA, cfg_type, val_ptr, conf_ptr), \
     .reserve = _os_dma_res_##sym, \
     .release = _os_dma_rel_##sym \
   }
+
+#define OS_DMA_PROVIDER(sym, cfg_type, reserve_fn, release_fn) \
+  _OS_DMA_PROVIDER_DEF(sym, #sym, cfg_type, reserve_fn, release_fn, NULL, NULL)
+
+#define OS_DMA_PROVIDER_EX(sym, cfg_type, reserve_fn, release_fn, validate_fn, conflicts_fn) \
+  _OS_PROVIDER_VAL_THUNK(_os_dma_val_##sym, cfg_type, validate_fn) \
+  _OS_PROVIDER_CONF_THUNK(_os_dma_conf_##sym, cfg_type, conflicts_fn) \
+  _OS_DMA_PROVIDER_DEF(sym, #sym, cfg_type, reserve_fn, release_fn, \
+                       _os_dma_val_##sym, _os_dma_conf_##sym)
 
 #ifdef __cplusplus
 }

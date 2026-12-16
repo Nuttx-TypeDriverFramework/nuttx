@@ -588,6 +588,10 @@ static int test_eth_full_lifecycle(void)
   TEST_CHECK(eth_dev == &g_eth_storage);
   g_mac.eth_dev = eth_dev;
   TEST_CHECK(os_eth_find_by_device(&g_eth_dev_desc) == eth_dev);
+  g_eth_dev_desc.state = OS_DEVICE_STATE_FAILED;
+  TEST_CHECK(os_eth_find_by_device(&g_eth_dev_desc) == NULL);
+  g_eth_dev_desc.state = OS_DEVICE_STATE_READY;
+  TEST_CHECK(os_eth_find_by_device(&g_eth_dev_desc) == eth_dev);
   TEST_CHECK(!os_netdev_bridge_is_registered(&eth_dev->bridge));
 
   /* Stage 40 PHY probe reads PHYID over parent MDIO before attach_phy */
@@ -1147,7 +1151,7 @@ static os_result mock_eth_drv_probe(const os_device_desc *dev,
   return OS_RESULT_OK;
 }
 
-OS_DRIVER(mock_eth_driver, mock_eth_hw_cfg, mock_eth_drv_probe);
+OS_DRIVER_NO_MMIO_EX(mock_eth_driver, mock_eth_hw_cfg, mock_eth_drv_probe, 0u, 1u);
 
 typedef struct mock_phy_hw_cfg
 {
@@ -1413,8 +1417,8 @@ static int test_eth_boot_integration(void)
   };
   static const os_driver_entry k_drivers[] =
   {
-    { "mock,eth", &mock_eth_driver, k_eth_hw_fields, 1u, NULL, 0u, 0u },
-    { "mock,phy", &mock_phy_driver, k_phy_hw_fields, 1u, NULL, 0u, 0u },
+    { .compatible = "mock,eth", .driver = &mock_eth_driver, .hw_fields = k_eth_hw_fields, .hw_field_count = 1u, .family = OS_FAMILY_ETH },
+    { .compatible = "mock,phy", .driver = &mock_phy_driver, .hw_fields = k_phy_hw_fields, .hw_field_count = 1u, .family = OS_FAMILY_NONE },
   };
 
   static os_eth_dev s_eth_pool[1];

@@ -1396,7 +1396,7 @@ ConvertedConfig LoadSyntheticTuningVisibility(IHardwareFacts facts) => Converted
                 public IReadOnlyDictionary<string, string> Identity { get; } = new Dictionary<string, string>();
                 public IReadOnlyList<MemoryWindow> MemoryWindows { get; } =
                 [
-                    new MemoryWindow("flash", 0x0800_0000, 0x0800_0000, 0x0010_0000, 1UL, MemoryAccess.ReadExecute, CachePolicy.WriteThrough)
+                    new MemoryWindow("flash", 0x0800_0000, 0x0800_0000, 0x0010_0000, 1UL, MemoryAccess.ReadExecute, CachePolicy.WriteThrough, 32u)
                 ];
                 public IReadOnlyList<IProviderNode> Providers { get; } = [];
             }

@@ -936,7 +936,7 @@ static int test_w25qxx_mtd_and_two_board_storage_alias(void)
   _Alignas(8) uint8_t cfg_arena[2048];
   os_alias_entry aliases[1] =
   {
-    { "storage", OS_FAMILY_MTD, true, NULL }
+    { .alias = "storage", .family = OS_FAMILY_MTD, .optional = true, .target = NULL, .compatible = NULL }
   };
   os_family_entry families[2] =
   {
@@ -972,10 +972,22 @@ static int test_w25qxx_mtd_and_two_board_storage_alias(void)
   static w25qxx_priv_storage w25qxx_priv_pool[1];
   const os_driver_entry drivers[2] =
   {
-    { "st,stm32h7-spi", &g_mock_spi_driver, g_spi_hw_fields, 1u, NULL, 0u, 0u },
     {
-      "winbond,w25qxx", &w25qxx_driver, g_w25qxx_hw_fields, 5u,
-      (uint8_t *)w25qxx_priv_pool, 1u, (uint32_t)sizeof(w25qxx_priv_storage)
+      .compatible = "st,stm32h7-spi",
+      .driver = &g_mock_spi_driver,
+      .hw_fields = g_spi_hw_fields,
+      .hw_field_count = 1u,
+      .family = OS_FAMILY_SPI
+    },
+    {
+      .compatible = "winbond,w25qxx",
+      .driver = &w25qxx_driver,
+      .hw_fields = g_w25qxx_hw_fields,
+      .hw_field_count = 5u,
+      .priv_pool = (uint8_t *)w25qxx_priv_pool,
+      .priv_pool_cap = 1u,
+      .priv_stride = (uint32_t)sizeof(w25qxx_priv_storage),
+      .family = OS_FAMILY_MTD
     }
   };
   const os_provider_entry providers[1] =

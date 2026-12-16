@@ -315,6 +315,7 @@ public abstract record UsbDevNodeBase : DeviceNode, IUsbDeviceNode, IBindableDev
     public override void Validate(ValidationContext ctx)
     {
         ArgumentNullException.ThrowIfNull(ctx);
+        lastValidatedStorage = null;
 
         FamilyDmaValidation.ValidateStandaloneDeviceName(ctx, Source, Name);
 
@@ -377,6 +378,15 @@ public abstract record UsbDevNodeBase : DeviceNode, IUsbDeviceNode, IBindableDev
             {
                 ctx.Error(Source, "OSCFG_CONFIG_MISSING",
                     $"USB device '{Name}' uses TransportMode.Irq and must not bind DMA master IDs.");
+            }
+
+            if (!string.IsNullOrWhiteSpace(BufferMemoryDomain))
+            {
+                lastValidatedStorage = (this, SetupDmaStorage, Ep0Storage);
+                FamilyDmaValidation.ValidateBufferPoolReachability(
+                    ctx, Source, $"USB device '{Name}'", "EP0/Setup buffer",
+                    Chip, MemoryWindows, BufferMemoryDomain, 0UL, "CPU",
+                    (ulong)Ep0BufBytes + EffectiveSetupDmaBufBytes);
             }
         }
 

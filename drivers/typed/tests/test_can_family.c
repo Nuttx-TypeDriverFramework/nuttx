@@ -605,12 +605,19 @@ static os_result mock_can_probe(const os_device_desc *d, const uint8_t *c)
 
 static const os_driver g_mock_can_drv =
 {
-  "mock_can", mock_can_probe, 0u, 1u, 0u, 0u
+  .name = "mock_can",
+  .probe = mock_can_probe,
+  .hw_config_size = 0u,
+  .hw_config_align = 1u,
+  .priv_size = 0u,
+  .priv_align = 0u,
+  .exclusive_mmio_base = NULL,
+  .flags = 0u
 };
 
 static const os_driver_entry g_drv_entries[1] =
 {
-  { "test,can", &g_mock_can_drv, NULL, 0u, NULL, 0u, 0u }
+  { .compatible = "test,can", .driver = &g_mock_can_drv, .family = OS_FAMILY_CAN }
 };
 
 static const os_family_entry g_fam_entries[1] =
@@ -809,10 +816,10 @@ static int setup_mock_can_platform(void)
     WB32(blob + crc_off, crc);
 #undef WB32
 
-    g_aliases[0] = (os_alias_entry){ "can0_fd",      OS_FAMILY_CAN, false, NULL };
-    g_aliases[1] = (os_alias_entry){ "can1_classic", OS_FAMILY_CAN, false, NULL };
-    g_aliases[2] = (os_alias_entry){ "can2_poll",    OS_FAMILY_CAN, false, NULL };
-    g_aliases[3] = (os_alias_entry){ "opt_can",      OS_FAMILY_CAN, true,  NULL };
+    g_aliases[0] = (os_alias_entry){ .alias = "can0_fd",      .family = OS_FAMILY_CAN, .optional = false, .target = NULL, .compatible = NULL };
+    g_aliases[1] = (os_alias_entry){ .alias = "can1_classic", .family = OS_FAMILY_CAN, .optional = false, .target = NULL, .compatible = NULL };
+    g_aliases[2] = (os_alias_entry){ .alias = "can2_poll",    .family = OS_FAMILY_CAN, .optional = false, .target = NULL, .compatible = NULL };
+    g_aliases[3] = (os_alias_entry){ .alias = "opt_can",      .family = OS_FAMILY_CAN, .optional = true,  .target = NULL, .compatible = NULL };
 
     memset(&bd, 0, sizeof(bd));
     bd.drivers            = g_drv_entries;

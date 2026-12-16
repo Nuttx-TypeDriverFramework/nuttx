@@ -118,25 +118,49 @@ public static class ArtifactStaging
 
             Directory.CreateDirectory(published);
             var comparer = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
-            var expectedNames = new HashSet<string>(comparer);
+            var expectedRelPaths = new HashSet<string>(comparer);
             var publishedFiles = new List<string>();
 
-            foreach (string stagedFile in Directory.GetFiles(staging))
+            foreach (string stagedFile in Directory.GetFiles(staging, "*", SearchOption.AllDirectories))
             {
-                string fileName = Path.GetFileName(stagedFile);
-                expectedNames.Add(fileName);
-                string destFile = Path.Combine(published, fileName);
+                string relPath = Path.GetRelativePath(staging, stagedFile);
+                expectedRelPaths.Add(relPath);
+                string destFile = Path.Combine(published, relPath);
+                if (Path.GetDirectoryName(destFile) is { Length: > 0 } destDir)
+                {
+                    EnsureDirectoryReady(published, destDir, comparer);
+                    Directory.CreateDirectory(destDir);
+                }
+
+                if (Directory.Exists(destFile))
+                    Directory.Delete(destFile, recursive: true);
+
                 byte[] newBytes = File.ReadAllBytes(stagedFile);
                 if (!File.Exists(destFile) || !File.ReadAllBytes(destFile).AsSpan().SequenceEqual(newBytes))
                     File.Move(stagedFile, destFile, overwrite: true);
                 publishedFiles.Add(destFile);
             }
 
-            foreach (string existingFile in Directory.GetFiles(published))
+            foreach (string existingFile in Directory.GetFiles(published, "*", SearchOption.AllDirectories))
             {
-                string fileName = Path.GetFileName(existingFile);
-                if (!expectedNames.Contains(fileName))
+                string relPath = Path.GetRelativePath(published, existingFile);
+                if (!expectedRelPaths.Contains(relPath))
                     File.Delete(existingFile);
+            }
+
+            string[] existingDirs = Directory.GetDirectories(published, "*", SearchOption.AllDirectories);
+            Array.Sort(existingDirs, static (a, b) =>
+            {
+                int cmp = CountPathDepth(b).CompareTo(CountPathDepth(a));
+                if (cmp != 0)
+                    return cmp;
+                cmp = b.Length.CompareTo(a.Length);
+                return cmp != 0 ? cmp : StringComparer.Ordinal.Compare(b, a);
+            });
+            foreach (string existingDir in existingDirs)
+            {
+                if (Directory.Exists(existingDir) && !Directory.EnumerateFileSystemEntries(existingDir).Any())
+                    Directory.Delete(existingDir, recursive: false);
             }
 
             publishedFiles.Sort(StringComparer.Ordinal);
@@ -270,6 +294,36 @@ public static class ArtifactStaging
         catch (UnauthorizedAccessException)
         {
         }
+    }
+
+    private static void EnsureDirectoryReady(string rootDir, string destDir, StringComparer comparer)
+    {
+        var ancestors = new Stack<string>();
+        string? cur = destDir;
+        while (!string.IsNullOrEmpty(cur) && !comparer.Equals(cur, rootDir))
+        {
+            ancestors.Push(cur);
+            cur = Path.GetDirectoryName(cur);
+        }
+
+        while (ancestors.Count > 0)
+        {
+            string segment = ancestors.Pop();
+            if (File.Exists(segment))
+                File.Delete(segment);
+        }
+    }
+
+    private static int CountPathDepth(string path)
+    {
+        int depth = 0;
+        for (int i = 0; i < path.Length; i++)
+        {
+            char c = path[i];
+            if (c == Path.DirectorySeparatorChar || c == Path.AltDirectorySeparatorChar)
+                depth++;
+        }
+        return depth;
     }
 
     private static void TryDeleteFile(string path)

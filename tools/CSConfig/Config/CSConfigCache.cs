@@ -4,6 +4,8 @@ using System.Runtime.InteropServices;
 
 namespace CSConfig.Runtime;
 
+public readonly record struct CachedDllPair(string LoadPath, string PureIlPath);
+
 public static class CSConfigCache
 {
     public static string? ActiveWorkspaceCacheDir { get; set; }
@@ -75,32 +77,26 @@ public static class CSConfigCache
         bool enableReadyToRun = false,
         IEnumerable<string>? extraR2RReferences = null)
     {
+        ArgumentNullException.ThrowIfNull(emitPeStream);
+
         string dllPath = GetDllPath(category, sha256, enableReadyToRun);
         if (File.Exists(dllPath))
             return dllPath;
 
         string dir = Path.GetDirectoryName(dllPath)!;
         Directory.CreateDirectory(dir);
-        string lockPath = Path.Combine(dir, "." + sha256 + ".lock");
+        string lockPath = GetCategoryLockPath(category, sha256);
         using var lockStream = AcquireFileLock(lockPath);
 
         if (File.Exists(dllPath))
             return dllPath;
-
-        using var ms = new MemoryStream();
-        emitPeStream(ms);
 
         string tmpToken = Guid.NewGuid().ToString("N");
         string tmpIlPath = Path.Combine(dir, "." + tmpToken + ".il.dll");
         string tmpR2RPath = Path.Combine(dir, "." + tmpToken + ".r2r.dll");
         try
         {
-            using (var file = new FileStream(tmpIlPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
-            {
-                ms.Position = 0;
-                ms.CopyTo(file);
-                file.Flush();
-            }
+            WriteEmittedPeToFile(emitPeStream, tmpIlPath);
 
             string publishSource = tmpIlPath;
             if (enableReadyToRun && TryCompileReadyToRun(tmpIlPath, tmpR2RPath, extraR2RReferences))
@@ -115,6 +111,82 @@ public static class CSConfigCache
         }
 
         return dllPath;
+    }
+
+    public static CachedDllPair GetOrBuildDllPair(
+        string category,
+        string sha256,
+        Action<Stream> emitPeStream,
+        bool enableReadyToRun = false,
+        IEnumerable<string>? extraR2RReferences = null)
+    {
+        ArgumentNullException.ThrowIfNull(emitPeStream);
+
+        string ilPath = GetDllPath(category, sha256, enableReadyToRun: false);
+        if (!enableReadyToRun)
+        {
+            string built = GetOrBuildDll(category, sha256, emitPeStream, enableReadyToRun: false);
+            return new CachedDllPair(built, built);
+        }
+
+        string r2rPath = GetDllPath(category, sha256, enableReadyToRun: true);
+        if (File.Exists(ilPath) && File.Exists(r2rPath))
+            return new CachedDllPair(r2rPath, ilPath);
+
+        string ilDir = Path.GetDirectoryName(ilPath)!;
+        string r2rDir = Path.GetDirectoryName(r2rPath)!;
+        Directory.CreateDirectory(ilDir);
+        Directory.CreateDirectory(r2rDir);
+
+        string lockPath = GetCategoryLockPath(category, sha256);
+        using var lockStream = AcquireFileLock(lockPath);
+
+        if (File.Exists(ilPath) && File.Exists(r2rPath))
+            return new CachedDllPair(r2rPath, ilPath);
+
+        string tmpToken = Guid.NewGuid().ToString("N");
+        string tmpIlPath = Path.Combine(ilDir, "." + tmpToken + ".il.dll");
+        string tmpR2RPath = Path.Combine(r2rDir, "." + tmpToken + ".r2r.dll");
+        try
+        {
+            if (!File.Exists(ilPath))
+            {
+                WriteEmittedPeToFile(emitPeStream, tmpIlPath);
+                File.Move(tmpIlPath, ilPath, overwrite: true);
+            }
+
+            if (!File.Exists(r2rPath))
+            {
+                if (!TryCompileReadyToRun(ilPath, tmpR2RPath, extraR2RReferences))
+                    File.Copy(ilPath, tmpR2RPath, overwrite: true);
+
+                File.Move(tmpR2RPath, r2rPath, overwrite: true);
+            }
+        }
+        finally
+        {
+            TryDelete(tmpIlPath);
+            TryDelete(tmpR2RPath);
+        }
+
+        return new CachedDllPair(r2rPath, ilPath);
+    }
+
+    private static string GetCategoryLockPath(string category, string sha256)
+    {
+        string categoryRoot = Path.GetDirectoryName(GetDllPath(category, sha256, enableReadyToRun: false))!;
+        Directory.CreateDirectory(categoryRoot);
+        return Path.Combine(categoryRoot, "." + sha256 + ".lock");
+    }
+
+    private static void WriteEmittedPeToFile(Action<Stream> emitPeStream, string targetPath)
+    {
+        using var ms = new MemoryStream();
+        emitPeStream(ms);
+        using var file = new FileStream(targetPath, FileMode.CreateNew, FileAccess.Write, FileShare.None);
+        ms.Position = 0;
+        ms.CopyTo(file);
+        file.Flush();
     }
 
     private static bool TryCompileReadyToRun(string ilPath, string outPath, IEnumerable<string>? extraReferences)

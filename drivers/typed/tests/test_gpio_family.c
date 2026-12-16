@@ -229,12 +229,19 @@ static os_result mock_gpio_probe(const os_device_desc *d, const uint8_t *c)
 
 static const os_driver g_mock_drv =
 {
-  "mock_gpio", mock_gpio_probe, 0u, 1u, 0u, 0u
+  .name = "mock_gpio",
+  .probe = mock_gpio_probe,
+  .hw_config_size = 0u,
+  .hw_config_align = 1u,
+  .priv_size = 0u,
+  .priv_align = 0u,
+  .exclusive_mmio_base = NULL,
+  .flags = 0u
 };
 
 static const os_driver_entry g_drv_entries[1] =
 {
-  { "test,gpio", &g_mock_drv, NULL, 0u, NULL, 0u, 0u }
+  { .compatible = "test,gpio", .driver = &g_mock_drv, .family = OS_FAMILY_GPIO }
 };
 
 static const os_family_entry g_fam_entries[1] =
@@ -461,13 +468,13 @@ static int setup_mock_gpio_platform(void)
     WB32(blob + crc_off, crc);
 #undef WB32
 
-    g_aliases[0] = (os_alias_entry){ "led0", OS_FAMILY_GPIO, false, NULL };
-    g_aliases[1] = (os_alias_entry){ "phy_rst", OS_FAMILY_GPIO, false, NULL };
-    g_aliases[2] = (os_alias_entry){ "dip0", OS_FAMILY_GPIO, false, NULL };
-    g_aliases[3] = (os_alias_entry){ "key0", OS_FAMILY_GPIO, false, NULL };
-    g_aliases[4] = (os_alias_entry){ "irq_ah", OS_FAMILY_GPIO, false, NULL };
-    g_aliases[5] = (os_alias_entry){ "irq_al", OS_FAMILY_GPIO, false, NULL };
-    g_aliases[6] = (os_alias_entry){ "missing_opt", OS_FAMILY_GPIO, true, NULL };
+    g_aliases[0] = (os_alias_entry){ .alias = "led0",        .family = OS_FAMILY_GPIO, .optional = false, .target = NULL, .compatible = NULL };
+    g_aliases[1] = (os_alias_entry){ .alias = "phy_rst",     .family = OS_FAMILY_GPIO, .optional = false, .target = NULL, .compatible = NULL };
+    g_aliases[2] = (os_alias_entry){ .alias = "dip0",        .family = OS_FAMILY_GPIO, .optional = false, .target = NULL, .compatible = NULL };
+    g_aliases[3] = (os_alias_entry){ .alias = "key0",        .family = OS_FAMILY_GPIO, .optional = false, .target = NULL, .compatible = NULL };
+    g_aliases[4] = (os_alias_entry){ .alias = "irq_ah",      .family = OS_FAMILY_GPIO, .optional = false, .target = NULL, .compatible = NULL };
+    g_aliases[5] = (os_alias_entry){ .alias = "irq_al",      .family = OS_FAMILY_GPIO, .optional = false, .target = NULL, .compatible = NULL };
+    g_aliases[6] = (os_alias_entry){ .alias = "missing_opt", .family = OS_FAMILY_GPIO, .optional = true,  .target = NULL, .compatible = NULL };
 
     memset(&bd, 0, sizeof(bd));
     bd.drivers            = g_drv_entries;

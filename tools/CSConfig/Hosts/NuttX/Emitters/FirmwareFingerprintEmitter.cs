@@ -1,6 +1,4 @@
-using System.Buffers.Binary;
 using System.Security.Cryptography;
-using System.Text;
 using CSConfig.Codegen;
 using CSConfig.Hardware;
 using CSConfig.NuttX.Families;
@@ -126,28 +124,10 @@ public static class FirmwareFingerprintEmitter
     {
         using var sha = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
 
-        void AppendStr(string value)
-        {
-            byte[] utf8 = Encoding.UTF8.GetBytes(value);
-            AppendU32(checked((uint)utf8.Length));
-            sha.AppendData(utf8);
-        }
-
-        void AppendU32(uint value)
-        {
-            Span<byte> buf = stackalloc byte[4];
-            BinaryPrimitives.WriteUInt32LittleEndian(buf, value);
-            sha.AppendData(buf);
-        }
-
-        void AppendU64(ulong value)
-        {
-            Span<byte> buf = stackalloc byte[8];
-            BinaryPrimitives.WriteUInt64LittleEndian(buf, value);
-            sha.AppendData(buf);
-        }
-
-        void AppendBool(bool value) => sha.AppendData([value ? (byte)1 : (byte)0]);
+        void AppendStr(string value) => CValueHasher.AppendStr(sha, value);
+        void AppendU32(uint value) => CValueHasher.AppendU32(sha, value);
+        void AppendU64(ulong value) => CValueHasher.AppendU64(sha, value);
+        void AppendBool(bool value) => CValueHasher.AppendBool(sha, value);
 
         void AppendSchema(StructSchema? schema)
         {
@@ -174,74 +154,7 @@ public static class FirmwareFingerprintEmitter
             }
         }
 
-        void AppendCValue(CValue? val)
-        {
-            if (val is null)
-            {
-                AppendU32(0u);
-                return;
-            }
-            switch (val)
-            {
-                case CInt i:
-                    AppendU32(1u);
-                    AppendU32((uint)i.Kind);
-                    AppendU64(i.Value);
-                    break;
-                case CBool b:
-                    AppendU32(2u);
-                    AppendBool(b.Value);
-                    break;
-                case CStr s:
-                    AppendU32(3u);
-                    AppendStr(s.Value);
-                    break;
-                case CIdent id:
-                    AppendU32(4u);
-                    AppendStr(id.Name);
-                    AppendStr(id.Header ?? string.Empty);
-                    AppendBool(id.NumericValue.HasValue);
-                    if (id.NumericValue is ulong nv)
-                    {
-                        AppendU32((uint)id.NumericKind);
-                        AppendU64(nv);
-                    }
-                    break;
-                case CNull:
-                    AppendU32(5u);
-                    break;
-                case CStruct st:
-                    AppendU32(6u);
-                    AppendStr(st.Type.Name);
-                    AppendStr(st.Type.Header);
-                    AppendU32(checked((uint)st.Fields.Count));
-                    foreach (var f in st.Fields)
-                    {
-                        AppendStr(f.Name);
-                        AppendCValue(f.Value);
-                    }
-                    break;
-                case CArray arr:
-                    AppendU32(7u);
-                    AppendStr(arr.Element.Name);
-                    AppendStr(arr.Element.Header);
-                    AppendStr(arr.CountField ?? string.Empty);
-                    AppendU32(checked((uint)arr.Items.Count));
-                    foreach (var item in arr.Items)
-                        AppendCValue(item);
-                    break;
-                case CBytes bytes:
-                    AppendU32(8u);
-                    AppendU32(bytes.ResolvedMaxBytes);
-                    AppendU32(checked((uint)bytes.Data.Length));
-                    sha.AppendData(bytes.Data);
-                    break;
-                default:
-                    AppendU32(99u);
-                    AppendStr(val.GetType().Name);
-                    break;
-            }
-        }
+        void AppendCValue(CValue? val) => CValueHasher.AppendCValue(sha, val);
 
         // 1. Domain & DTB format version (zero board-name / derived-board coupling per I39).
         AppendStr(DomainTag);

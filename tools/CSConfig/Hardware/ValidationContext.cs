@@ -121,6 +121,22 @@ public sealed class ValidationContext
         return false;
     }
 
+    public bool TrySeedClaim(ResourceKey key, SourceRef source, string? ownerLabel = null)
+    {
+        ArgumentNullException.ThrowIfNull(key);
+        ArgumentNullException.ThrowIfNull(source);
+        return claims.TryAdd(key, (source, ownerLabel));
+    }
+
+    public void ImportClaimsFrom(ValidationContext source)
+    {
+        ArgumentNullException.ThrowIfNull(source);
+        foreach (var (key, entry) in source.claims)
+            claims.TryAdd(key, entry);
+        foreach (var (key, entry) in source.consistentValues)
+            consistentValues.TryAdd(key, entry);
+    }
+
     public void ThrowIfErrors()
     {
         var errors = Errors;
