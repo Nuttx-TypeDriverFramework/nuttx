@@ -127,8 +127,6 @@ public sealed class IncludeCollector
         ArgumentNullException.ThrowIfNull(driver);
         Add(driver.Header);
         Add(driver.ConfigType);
-        if (includeStorageHeader && driver.PrivStateType is { } privType)
-            Add(privType);
         Add(driver.Family, includeStorageHeader);
     }
 

@@ -178,23 +178,9 @@ static const os_dtb_field_desc g_fz_bfam_f[] =
     g_fz_dma_caps_f, 8u, sizeof(os_family_dma_caps), 0u, 0u }
 };
 
-static _Alignas(32) uint8_t g_fz_pool[1024];
-static _Alignas(64) uint8_t g_fz_bpool[4096];
-static os_uart_dev g_fz_udevs[4];
-static os_block_dev g_fz_bdevs[2];
-static os_device_desc g_fz_devs[8];
-static os_resource g_fz_res[32];
-static _Alignas(8) uint8_t g_fz_arena[8192];
-
 static const os_memory_window g_fz_wins[] =
 {
   { "D2_SRAM1", 0x30000000u, 0x30000000u, 16384u, 0x0Cu, OS_MEMORY_ACCESS_RW, OS_CACHE_POLICY_NONE, 32u }
-};
-
-static const os_storage_pool_desc g_fz_spools[] =
-{
-  { "g_fz_pool", "D2_SRAM1", g_fz_pool, sizeof(g_fz_pool), 32u, 0x0Cu, OS_FAMILY_NONE },
-  { "g_fz_bpool", "D2_SRAM1", g_fz_bpool, sizeof(g_fz_bpool), 64u, 0x0Cu, OS_FAMILY_BLOCK }
 };
 
 static const os_family_entry g_fz_fams[] =
@@ -208,9 +194,7 @@ static const os_family_entry g_fz_fams[] =
     .family_field_count = 7u,
     .flags = OS_FAMILY_FLAG_SESSION_PARKED | OS_FAMILY_FLAG_CONSOLE_CAPABLE,
     .dev_align = _Alignof(os_uart_dev),
-    .dev_pool = (uint8_t *)g_fz_udevs,
     .dev_stride = sizeof(os_uart_dev),
-    .dev_capacity = 4u,
     .reset = os_uart_family_reset,
     .console_ops = &g_os_uart_console_ops
   },
@@ -223,9 +207,7 @@ static const os_family_entry g_fz_fams[] =
     .family_field_count = 5u,
     .flags = OS_FAMILY_FLAG_SESSION_PARKED,
     .dev_align = _Alignof(os_block_dev),
-    .dev_pool = (uint8_t *)g_fz_bdevs,
     .dev_stride = sizeof(os_block_dev),
-    .dev_capacity = 2u,
     .reset = os_block_family_reset
   },
   {
@@ -237,9 +219,7 @@ static const os_family_entry g_fz_fams[] =
     .family_field_count = 0u,
     .flags = OS_FAMILY_FLAG_SESSION_PARKED,
     .dev_align = 0u,
-    .dev_pool = NULL,
     .dev_stride = 0u,
-    .dev_capacity = 0u,
     .reset = NULL
   }
 };
@@ -283,16 +263,8 @@ static const os_platform_boot_desc g_fz_boot_desc =
   .provider_count = 3u,
   .families = g_fz_fams,
   .family_count = 3u,
-  .storage_pools = g_fz_spools,
-  .storage_pool_count = 2u,
   .memory_windows = g_fz_wins,
   .memory_window_count = 1u,
-  .devices = g_fz_devs,
-  .device_capacity = 8u,
-  .resource_pool = g_fz_res,
-  .resource_capacity = 32u,
-  .config_arena = g_fz_arena,
-  .config_arena_bytes = sizeof(g_fz_arena),
   .aliases = g_fz_aliases,
   .alias_count = 3u,
   .system_clock_hz = UINT64_C(550000000),

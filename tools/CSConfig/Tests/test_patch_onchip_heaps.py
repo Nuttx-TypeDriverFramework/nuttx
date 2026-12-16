@@ -865,6 +865,1219 @@ class TestPatchOnChipHeaps(unittest.TestCase):
                 self.assertEqual(tbl["entries"][259]["cpu_base"], 0x40000000 + 259 * 0x1000)
                 self.assertEqual(tbl["entries"][299]["raw"], b"\x00" * 40)
 
+    def test_window_pinned_strict_source_window_no_spill_d2_sram3_into_d2_sram12(self) -> None:
+        """Window-pinned D2_SRAM3 slices must NEVER spill into D2_SRAM12 even with identical master_mask."""
+        def make_h743_like_spec(sram3_slices: list[int]) -> dict:
+            return {
+                "version": 1,
+                "krn_heap_range": {"cpu_base": 0x24000000, "size": 512 * 1024},
+                "onchip_windows": [
+                    {
+                        "name": "AXI_SRAM",
+                        "cpu_base": 0x24000000,
+                        "dma_base": 0x24000000,
+                        "size": 512 * 1024,
+                        "master_mask": 0x000003EC,
+                        "access": 3,
+                        "cache_line_bytes": 32,
+                    },
+                    {
+                        "name": "D2_SRAM12",
+                        "cpu_base": 0x30000000,
+                        "dma_base": 0x30000000,
+                        "size": 256 * 1024,
+                        "master_mask": 0x000003AC,
+                        "access": 3,
+                        "cache_line_bytes": 32,
+                    },
+                    {
+                        "name": "D2_SRAM3",
+                        "cpu_base": 0x30040000,
+                        "dma_base": 0x30040000,
+                        "size": 32 * 1024,
+                        "master_mask": 0x000003AC,
+                        "access": 3,
+                        "cache_line_bytes": 32,
+                    },
+                ],
+                "manual_heap_windows": [],
+                "board_budgets": [
+                    {
+                        "board": "h743-window-pin-test",
+                        "budgets": [
+                            {
+                                "owner": f"dev{i}",
+                                "window": "D2_SRAM3",
+                                "bytes": sz,
+                                "align_bytes": 32,
+                                "purpose": f"slice_{i}",
+                            }
+                            for i, sz in enumerate(sram3_slices)
+                        ],
+                    }
+                ],
+            }
+
+        elf_ok, _ = build_synthetic_elf(patcher.ELFCLASS32, extra_sections=[])
+        derived, _crc, _ = patcher.patch_elf_bytes(elf_ok, make_h743_like_spec([20 * 1024]))
+        self.assertEqual([(h.name, h.source_window) for h in derived], [("D2_SRAM12", "D2_SRAM12"), ("D2_SRAM3", "D2_SRAM3")])
+
+        # Two 20 KB slices = 40 KB > 32 KB D2_SRAM3 -> must FAIL even though D2_SRAM12 has 256 KB free
+        elf_fail, _ = build_synthetic_elf(patcher.ELFCLASS32, extra_sections=[])
+        with self.assertRaises(patcher.PatchError) as ctx:
+            patcher.patch_elf_bytes(elf_fail, make_h743_like_spec([20 * 1024, 20 * 1024]))
+        self.assertIn("OSCFG_MEMORY_BUDGET", str(ctx.exception))
+        self.assertIn("D2_SRAM3", str(ctx.exception))
+        self.assertNotIn("D2_SRAM12", str(ctx.exception))
+
+    def test_window_pinned_split_segments_share_source_window(self) -> None:
+        """Split fragments D2_SRAM (8KB) and D2_SRAM_1 (16KB) both satisfy window='D2_SRAM'."""
+        def make_split_window_spec(slices: list[int]) -> dict:
+            spec = make_h723_spec()
+            spec["board_budgets"] = [
+                {
+                    "board": "ics-stm32h723zg",
+                    "budgets": [
+                        {
+                            "owner": f"dma_dev{i}",
+                            "window": "D2_SRAM",
+                            "bytes": sz,
+                            "align_bytes": 32,
+                            "purpose": f"ring_{i}",
+                        }
+                        for i, sz in enumerate(slices)
+                    ],
+                }
+            ]
+            return spec
+
+        # Middle 8 KB occupied in 32 KB D2_SRAM -> D2_SRAM (8KB) + D2_SRAM_1 (16KB)
+        mid_hole = [(".mid_d2_hole", SHT_NOBITS, SHF_ALLOC | SHF_WRITE, 0x30002000, 8192)]
+
+        elf_ok, _ = build_synthetic_elf(patcher.ELFCLASS32, extra_sections=mid_hole)
+        derived, _crc, _ = patcher.patch_elf_bytes(elf_ok, make_split_window_spec([12288, 6144]))
+        self.assertEqual([(h.name, h.source_window) for h in derived[:2]], [("D2_SRAM", "D2_SRAM"), ("D2_SRAM_1", "D2_SRAM")])
+
+        # Adding a third 4096 B slice cannot fit in either fragment (16384-12320=4064 < 4128; 8192-6176=2016 < 4128)
+        elf_fail, _ = build_synthetic_elf(patcher.ELFCLASS32, extra_sections=mid_hole)
+        with self.assertRaises(patcher.PatchError) as ctx:
+            patcher.patch_elf_bytes(elf_fail, make_split_window_spec([12288, 6144, 4096]))
+        self.assertIn("OSCFG_MEMORY_BUDGET", str(ctx.exception))
+        self.assertIn("D2_SRAM_1", str(ctx.exception))
+
+    def test_window_pinned_krn_heap_range_uses_net_shf_alloc_free_span(self) -> None:
+        """Window='AXI_SRAM' checks net post-link krn_heap_range free span against SHF_ALLOC only."""
+        def make_axi_spec(slices: list[int]) -> dict:
+            spec = make_h723_spec()
+            spec["board_budgets"] = [
+                {
+                    "board": "ics-stm32h723zg",
+                    "budgets": [
+                        {
+                            "owner": f"uart{i}",
+                            "window": "AXI_SRAM",
+                            "bytes": sz,
+                            "align_bytes": 32,
+                            "purpose": "rx_ring",
+                        }
+                        for i, sz in enumerate(slices)
+                    ],
+                }
+            ]
+            return spec
+
+        # Occupy 304 KB of 320 KB AXI_SRAM -> exactly 16 KB (16384 B) free in krn_heap_range
+        axi_sections = [
+            (".data", SHT_PROGBITS, SHF_ALLOC | SHF_WRITE, 0x24000000, 16 * 1024),
+            (".bss", SHT_NOBITS, SHF_ALLOC | SHF_WRITE, 0x24004000, 288 * 1024),
+        ]
+
+        # 8 KB + 4 KB = 12288 + 64 = 12352 B <= 16384 B -> PASS
+        elf_ok, _ = build_synthetic_elf(patcher.ELFCLASS32, extra_sections=axi_sections)
+        patcher.patch_elf_bytes(elf_ok, make_axi_spec([8192, 4096]))
+
+        # 8 KB + 4 KB + 6 KB = 18432 + 96 > 16384 B -> FAIL
+        elf_fail, _ = build_synthetic_elf(patcher.ELFCLASS32, extra_sections=axi_sections)
+        with self.assertRaises(patcher.PatchError) as ctx:
+            patcher.patch_elf_bytes(elf_fail, make_axi_spec([8192, 4096, 6144]))
+        self.assertIn("OSCFG_MEMORY_BUDGET", str(ctx.exception))
+        self.assertIn("kernel heap window 'AXI_SRAM'", str(ctx.exception))
+        self.assertIn("uart2", str(ctx.exception))
+
+    def test_window_pinned_packed_before_master_id_regardless_of_json_order(self) -> None:
+        """Window-pinned slices must always be packed BEFORE master_id entries."""
+        spec_ok = make_h723_spec()
+        # D3_SRAM4 is 16 KB: put master_id entries FIRST in JSON, window entry LAST.
+        # 4 KB (window) + 2 KB (platform) + 8 KB (adc3) = 14 KB + 96 B <= 16 KB -> PASS
+        spec_ok["board_budgets"] = [
+            {
+                "board": "ics-stm32h723zg",
+                "budgets": [
+                    {"owner": "platform", "master_id": 4, "bytes": 2048, "align_bytes": 32, "purpose": "bounce"},
+                    {"owner": "adc3_stream", "master_id": 4, "bytes": 8192, "align_bytes": 32, "purpose": "ring"},
+                    {"owner": "lpuart1", "window": "D3_SRAM4", "bytes": 4096, "align_bytes": 32, "purpose": "rx_ring"},
+                ],
+            }
+        ]
+        elf_ok, _ = build_synthetic_elf(patcher.ELFCLASS32, extra_sections=[])
+        patcher.patch_elf_bytes(elf_ok, spec_ok)
+
+        # Oversubscribe D3_SRAM4: master_id=4 (10 KB) is listed BEFORE window='D3_SRAM4' (10 KB).
+        # Because window packs FIRST, window succeeds and master_id ('adc3_stream') must be the failing entry!
+        spec_fail = make_h723_spec()
+        spec_fail["board_budgets"] = [
+            {
+                "board": "ics-stm32h723zg",
+                "budgets": [
+                    {"owner": "adc3_stream", "master_id": 4, "bytes": 10240, "align_bytes": 32, "purpose": "ring"},
+                    {"owner": "lpuart1", "window": "D3_SRAM4", "bytes": 10240, "align_bytes": 32, "purpose": "rx_ring"},
+                ],
+            }
+        ]
+        elf_fail, _ = build_synthetic_elf(patcher.ELFCLASS32, extra_sections=[])
+        with self.assertRaises(patcher.PatchError) as ctx:
+            patcher.patch_elf_bytes(elf_fail, spec_fail)
+        self.assertIn("OSCFG_MEMORY_BUDGET", str(ctx.exception))
+        self.assertIn("adc3_stream", str(ctx.exception))
+        self.assertIn("master_id=4", str(ctx.exception))
+
+    def test_window_pinned_manual_heap_fails_closed_and_malformed_entries_rejected(self) -> None:
+        """Window-pinned entry targeting manual_heap_windows fails closed; malformed entries rejected."""
+        spec_manual = make_h723_spec(manual_heap_windows=["D3_SRAM4"])
+        spec_manual["board_budgets"] = [
+            {
+                "board": "ics-stm32h723zg",
+                "budgets": [
+                    {"owner": "lpuart1", "window": "D3_SRAM4", "bytes": 1024, "align_bytes": 32, "purpose": "rx_ring"},
+                ],
+            }
+        ]
+        elf_manual, _ = build_synthetic_elf(patcher.ELFCLASS32, extra_sections=[])
+        with self.assertRaises(patcher.PatchError) as ctx:
+            patcher.patch_elf_bytes(elf_manual, spec_manual)
+        self.assertIn("OSCFG_MEMORY_BUDGET", str(ctx.exception))
+        self.assertIn("D3_SRAM4", str(ctx.exception))
+
+        # Dual key (both window and master_id) rejected
+        spec_both = make_h723_spec()
+        spec_both["board_budgets"] = [
+            {
+                "board": "ics-stm32h723zg",
+                "budgets": [
+                    {"owner": "bad", "window": "D2_SRAM", "master_id": 8, "bytes": 1024, "align_bytes": 32},
+                ],
+            }
+        ]
+        elf_both, _ = build_synthetic_elf(patcher.ELFCLASS32, extra_sections=[])
+        with self.assertRaises(patcher.PatchError) as ctx2:
+            patcher.patch_elf_bytes(elf_both, spec_both)
+        self.assertIn("exactly one of 'window', 'tier', or 'master_id'", str(ctx2.exception))
+
+        # Missing both keys rejected
+        spec_neither = make_h723_spec()
+        spec_neither["board_budgets"] = [
+            {
+                "board": "ics-stm32h723zg",
+                "budgets": [
+                    {"owner": "bad", "bytes": 1024, "align_bytes": 32},
+                ],
+            }
+        ]
+        elf_neither, _ = build_synthetic_elf(patcher.ELFCLASS32, extra_sections=[])
+        with self.assertRaises(patcher.PatchError) as ctx3:
+            patcher.patch_elf_bytes(elf_neither, spec_neither)
+        self.assertIn("exactly one of 'window', 'tier', or 'master_id'", str(ctx3.exception))
+
+        # Non-power-of-two align_bytes rejected
+        spec_align = make_h723_spec()
+        spec_align["board_budgets"] = [
+            {
+                "board": "ics-stm32h723zg",
+                "budgets": [
+                    {"owner": "bad", "window": "D2_SRAM", "bytes": 1024, "align_bytes": 48},
+                ],
+            }
+        ]
+        elf_align, _ = build_synthetic_elf(patcher.ELFCLASS32, extra_sections=[])
+        with self.assertRaises(patcher.PatchError) as ctx4:
+            patcher.patch_elf_bytes(elf_align, spec_align)
+        self.assertIn("invalid align_bytes 48", str(ctx4.exception))
+
+        # Negative bytes rejected for both window-pinned and master-routed entries
+        spec_neg_win = make_h723_spec()
+        spec_neg_win["board_budgets"] = [
+            {
+                "board": "ics-stm32h723zg",
+                "budgets": [
+                    {"owner": "bad_win", "window": "D2_SRAM", "bytes": -64, "align_bytes": 32},
+                ],
+            }
+        ]
+        elf_neg_win, _ = build_synthetic_elf(patcher.ELFCLASS32, extra_sections=[])
+        with self.assertRaises(patcher.PatchError) as ctx5:
+            patcher.patch_elf_bytes(elf_neg_win, spec_neg_win)
+        self.assertIn("negative bytes -64", str(ctx5.exception))
+
+        spec_neg_master = make_h723_spec()
+        spec_neg_master["board_budgets"] = [
+            {
+                "board": "ics-stm32h723zg",
+                "budgets": [
+                    {"owner": "bad_master", "master_id": 8, "bytes": -1024, "align_bytes": 32},
+                ],
+            }
+        ]
+        elf_neg_master, _ = build_synthetic_elf(patcher.ELFCLASS32, extra_sections=[])
+        with self.assertRaises(patcher.PatchError) as ctx6:
+            patcher.patch_elf_bytes(elf_neg_master, spec_neg_master)
+        self.assertIn("negative bytes -1024", str(ctx6.exception))
+
+    def test_manual_heap_windows_on_krn_heap_range_cannot_bypass_d2_budget(self) -> None:
+        """Listing AXI_SRAM (krn_heap_range) in manual_heap_windows must NOT mask D2_SRAM budget failures."""
+        spec = make_h723_spec(manual_heap_windows=["AXI_SRAM"])
+        # Occupy 16 KB of 32 KB D2_SRAM -> only 16 KB left, eth0 (master_id=8) needs 18816 + 32 B
+        elf, _ = build_synthetic_elf(
+            patcher.ELFCLASS32,
+            extra_sections=[
+                (".d2_static", SHT_NOBITS, SHF_ALLOC | SHF_WRITE, 0x30000000, 16384),
+            ],
+        )
+        with self.assertRaises(patcher.PatchError) as ctx:
+            patcher.patch_elf_bytes(elf, spec)
+        self.assertIn("OSCFG_MEMORY_BUDGET", str(ctx.exception))
+        self.assertIn("eth0", str(ctx.exception))
+
+    def test_zero_bytes_rejected_and_fields_validated_unconditionally(self) -> None:
+        """bytes == 0 must fail closed in both Phase 1 (window) and Phase 2 (master_id),
+        and window/master_id/align_bytes must be validated unconditionally."""
+        # Phase 1: bytes == 0 rejected
+        spec_zero_win = make_h723_spec()
+        spec_zero_win["board_budgets"] = [
+            {
+                "board": "ics-stm32h723zg",
+                "budgets": [
+                    {"owner": "z_win", "window": "D2_SRAM", "bytes": 0, "align_bytes": 32},
+                ],
+            }
+        ]
+        elf, _ = build_synthetic_elf(patcher.ELFCLASS32, extra_sections=[])
+        with self.assertRaises(patcher.PatchError) as ctx1:
+            patcher.patch_elf_bytes(elf, spec_zero_win)
+        self.assertIn("OSCFG_MEMORY_BUDGET", str(ctx1.exception))
+        self.assertIn("zero bytes", str(ctx1.exception))
+
+        # Phase 2: bytes == 0 rejected
+        spec_zero_master = make_h723_spec()
+        spec_zero_master["board_budgets"] = [
+            {
+                "board": "ics-stm32h723zg",
+                "budgets": [
+                    {"owner": "z_master", "master_id": 8, "bytes": 0, "align_bytes": 32},
+                ],
+            }
+        ]
+        elf2, _ = build_synthetic_elf(patcher.ELFCLASS32, extra_sections=[])
+        with self.assertRaises(patcher.PatchError) as ctx2:
+            patcher.patch_elf_bytes(elf2, spec_zero_master)
+        self.assertIn("OSCFG_MEMORY_BUDGET", str(ctx2.exception))
+        self.assertIn("zero bytes", str(ctx2.exception))
+
+        # Invalid master_id (64 / -1) rejected even when bytes == 0
+        for bad_mid in (-1, 64):
+            spec_bad_mid = make_h723_spec()
+            spec_bad_mid["board_budgets"] = [
+                {
+                    "board": "ics-stm32h723zg",
+                    "budgets": [
+                        {"owner": "bad_mid", "master_id": bad_mid, "bytes": 0, "align_bytes": 32},
+                    ],
+                }
+            ]
+            elf_mid, _ = build_synthetic_elf(patcher.ELFCLASS32, extra_sections=[])
+            with self.assertRaises(patcher.PatchError) as ctx_mid:
+                patcher.patch_elf_bytes(elf_mid, spec_bad_mid)
+            self.assertIn(f"invalid master_id {bad_mid}", str(ctx_mid.exception))
+
+        # Empty window name rejected even when bytes == 0
+        spec_empty_win = make_h723_spec()
+        spec_empty_win["board_budgets"] = [
+            {
+                "board": "ics-stm32h723zg",
+                "budgets": [
+                    {"owner": "bad_w", "window": "   ", "bytes": 0, "align_bytes": 32},
+                ],
+            }
+        ]
+        elf_w, _ = build_synthetic_elf(patcher.ELFCLASS32, extra_sections=[])
+        with self.assertRaises(patcher.PatchError) as ctx_w:
+            patcher.patch_elf_bytes(elf_w, spec_empty_win)
+        self.assertIn("non-empty string", str(ctx_w.exception))
+
+        # Invalid align_bytes rejected even when bytes == 0
+        spec_bad_align = make_h723_spec()
+        spec_bad_align["board_budgets"] = [
+            {
+                "board": "ics-stm32h723zg",
+                "budgets": [
+                    {"owner": "bad_a", "master_id": 8, "bytes": 0, "align_bytes": 24},
+                ],
+            }
+        ]
+        elf_a, _ = build_synthetic_elf(patcher.ELFCLASS32, extra_sections=[])
+        with self.assertRaises(patcher.PatchError) as ctx_a:
+            patcher.patch_elf_bytes(elf_a, spec_bad_align)
+        self.assertIn("invalid align_bytes 24", str(ctx_a.exception))
+
+    def test_strict_json_type_validation_and_cli_unlink_on_malformed_json(self) -> None:
+        """Strict typed parsing rejects null/bool/float/non-string scalars and CLI --unlink-on-error deletes ELF."""
+        bad_specs: list[tuple[str, object]] = [
+            ("root_null", None),
+            ("root_list", [123]),
+            ("root_empty_list", []),
+            ("version_bool", {**make_h723_spec(), "version": True}),
+            ("version_float", {**make_h723_spec(), "version": 1.0}),
+            ("krn_null", {**make_h723_spec(), "krn_heap_range": None}),
+            ("krn_size_bool", {**make_h723_spec(), "krn_heap_range": {"cpu_base": 0x24000000, "size": True}}),
+            ("windows_null", {**make_h723_spec(), "onchip_windows": None}),
+            ("budgets_bytes_bool", {
+                **make_h723_spec(),
+                "board_budgets": [{"board": "b", "budgets": [{"owner": "o", "window": "D2_SRAM", "bytes": True, "align_bytes": 32}]}],
+            }),
+            ("budgets_bytes_float", {
+                **make_h723_spec(),
+                "board_budgets": [{"board": "b", "budgets": [{"owner": "o", "window": "D2_SRAM", "bytes": 128.5, "align_bytes": 32}]}],
+            }),
+            ("budgets_bytes_null", {
+                **make_h723_spec(),
+                "board_budgets": [{"board": "b", "budgets": [{"owner": "o", "master_id": 8, "bytes": None, "align_bytes": 32}]}],
+            }),
+            ("budgets_master_bool", {
+                **make_h723_spec(),
+                "board_budgets": [{"board": "b", "budgets": [{"owner": "o", "master_id": True, "bytes": 64, "align_bytes": 32}]}],
+            }),
+            ("budgets_window_int", {
+                **make_h723_spec(),
+                "board_budgets": [{"board": "b", "budgets": [{"owner": "o", "window": 123, "bytes": 64, "align_bytes": 32}]}],
+            }),
+            ("budgets_window_null_with_master", {
+                **make_h723_spec(),
+                "board_budgets": [{"board": "b", "budgets": [{"owner": "o", "window": None, "master_id": 8, "bytes": 64, "align_bytes": 32}]}],
+            }),
+            ("budgets_align_bool", {
+                **make_h723_spec(),
+                "board_budgets": [{"board": "b", "budgets": [{"owner": "o", "window": "D2_SRAM", "bytes": 64, "align_bytes": False}]}],
+            }),
+            ("budgets_purpose_int", {
+                **make_h723_spec(),
+                "board_budgets": [{"board": "b", "budgets": [{"owner": "o", "window": "D2_SRAM", "bytes": 64, "align_bytes": 32, "purpose": 99}]}],
+            }),
+        ]
+        for label, bad_spec in bad_specs:
+            with self.subTest(case=label):
+                elf, _ = build_synthetic_elf(patcher.ELFCLASS32, extra_sections=[])
+                with self.assertRaises(patcher.PatchError):
+                    patcher.patch_elf_bytes(elf, bad_spec)  # type: ignore[arg-type]
+
+        # CLI --unlink-on-error must ALWAYS delete the unpatched ELF even on null / [123] / [] / syntax error JSON
+        for label, raw_json in [
+            ("json_null", "null"),
+            ("json_int_array", "[123]"),
+            ("json_empty_array", "[]"),
+            ("json_bool", "true"),
+            ("json_syntax_err", "{bad json"),
+        ]:
+            with self.subTest(cli_case=label), tempfile.TemporaryDirectory() as td:
+                elf_path = Path(td) / "nuttx"
+                spec_path = Path(td) / "onchip_heap_spec.json"
+                elf, _ = build_synthetic_elf(patcher.ELFCLASS32, extra_sections=[])
+                elf_path.write_bytes(elf)
+                spec_path.write_text(raw_json, encoding="utf-8")
+
+                stdout = io.StringIO()
+                stderr = io.StringIO()
+                with redirect_stdout(stdout), redirect_stderr(stderr):
+                    rc = patcher.main(
+                        ["--elf", str(elf_path), "--spec", str(spec_path), "--unlink-on-error"]
+                    )
+                self.assertNotEqual(rc, 0)
+                self.assertFalse(
+                    elf_path.exists(),
+                    f"--unlink-on-error failed to delete unpatched ELF for {label}: {stderr.getvalue()}",
+                )
+
+    def test_manual_heap_windows_whitespace_normalization_and_fail_closed(self) -> None:
+        """Whitespace-padded manual_heap_windows matches cleanly; unknown/malformed entries fail closed."""
+        # Whitespace-padded " D3_SRAM4 " skips D3_SRAM4 in derive_onchip_heaps and satisfies BDMA manual mask
+        spec_ws = make_h723_spec(manual_heap_windows=[" D3_SRAM4 "])
+        elf, _ = build_synthetic_elf(patcher.ELFCLASS32, extra_sections=[])
+        derived, _crc, _ = patcher.patch_elf_bytes(elf, spec_ws)
+        self.assertEqual([h.name for h in derived], ["D2_SRAM"])
+
+        # Unknown window name fails closed
+        for label, bad_manual in [
+            ("unknown_window", ["NO_SUCH_WINDOW"]),
+            ("null_list", None),
+            ("string_not_list", "D3_SRAM4"),
+            ("null_element", [None]),
+            ("int_element", [123]),
+            ("bool_element", [True]),
+            ("whitespace_element", ["   "]),
+        ]:
+            with self.subTest(case=label):
+                spec_bad = make_h723_spec()
+                spec_bad["manual_heap_windows"] = bad_manual  # type: ignore[assignment]
+                elf_bad, _ = build_synthetic_elf(patcher.ELFCLASS32, extra_sections=[])
+                with self.assertRaises(patcher.PatchError):
+                    patcher.patch_elf_bytes(elf_bad, spec_bad)
+
+    def test_partial_krn_heap_overlap_adjacent_windows_and_derived_tail_fallback(self) -> None:
+        """Adjacent windows in shared krn_heap_range cannot over-credit or double-spend,
+        and partially overlapping windows try derived tail first before falling back to krn_heap_range."""
+        # Case A: Adjacent SRAM_A (128 KB) + SRAM_B (128 KB) inside single 256 KB krn_heap_range
+        def make_adjacent_spec(budgets: list[dict]) -> dict:
+            return {
+                "version": 1,
+                "krn_heap_range": {"cpu_base": 0x24000000, "size": 256 * 1024},
+                "onchip_windows": [
+                    {
+                        "name": "SRAM_A",
+                        "cpu_base": 0x24000000,
+                        "dma_base": 0x24000000,
+                        "size": 128 * 1024,
+                        "master_mask": 0x01,
+                        "access": 3,
+                        "cache_line_bytes": 32,
+                    },
+                    {
+                        "name": "SRAM_B",
+                        "cpu_base": 0x24020000,
+                        "dma_base": 0x24020000,
+                        "size": 128 * 1024,
+                        "master_mask": 0x01,
+                        "access": 3,
+                        "cache_line_bytes": 32,
+                    },
+                ],
+                "manual_heap_windows": [],
+                "board_budgets": [{"board": "adjacent-krn-board", "budgets": budgets}],
+            }
+
+        # 100 KB in SRAM_A + 120 KB in SRAM_B fits their respective 128 KB windows cleanly
+        elf_ok, _ = build_synthetic_elf(patcher.ELFCLASS32, extra_sections=[])
+        patcher.patch_elf_bytes(
+            elf_ok,
+            make_adjacent_spec([
+                {"owner": "dev_a", "window": "SRAM_A", "bytes": 100 * 1024, "align_bytes": 32},
+                {"owner": "dev_b", "window": "SRAM_B", "bytes": 120 * 1024, "align_bytes": 32},
+            ]),
+        )
+
+        # 100 KB + 32 KB in SRAM_A exceeds 128 KB SRAM_A -> MUST FAIL (cannot spill into SRAM_B!)
+        elf_spill, _ = build_synthetic_elf(patcher.ELFCLASS32, extra_sections=[])
+        with self.assertRaises(patcher.PatchError) as ctx_spill:
+            patcher.patch_elf_bytes(
+                elf_spill,
+                make_adjacent_spec([
+                    {"owner": "dev_a1", "window": "SRAM_A", "bytes": 100 * 1024, "align_bytes": 32},
+                    {"owner": "dev_a2", "window": "SRAM_A", "bytes": 32 * 1024, "align_bytes": 32},
+                ]),
+            )
+        self.assertIn("OSCFG_MEMORY_BUDGET", str(ctx_spill.exception))
+        self.assertIn("SRAM_A", str(ctx_spill.exception))
+        self.assertIn("dev_a2", str(ctx_spill.exception))
+
+        # Case B: Single MIXED_SRAM (256 KB @ 0x24000000) partially covered by 128 KB krn_heap_range [0x24000000..0x24020000).
+        # .bss occupies first 64 KB of krn_heap_range -> 64 KB free in krn_heap_range + 128 KB derived tail [0x24020000..0x24040000).
+        # Runtime parity (dma_heap.c:1644-1657): Stage 1 probes derived fixed-range heaps in MIXED_SRAM and is
+        # terminal when count > 0 (never falls through to KRN_HEAP when a derived tail covers the window).
+        def make_partial_spec(budgets: list[dict]) -> dict:
+            return {
+                "version": 1,
+                "krn_heap_range": {"cpu_base": 0x24000000, "size": 128 * 1024},
+                "onchip_windows": [
+                    {
+                        "name": "MIXED_SRAM",
+                        "cpu_base": 0x24000000,
+                        "dma_base": 0x24000000,
+                        "size": 256 * 1024,
+                        "master_mask": 0x01,
+                        "access": 3,
+                        "cache_line_bytes": 32,
+                    },
+                ],
+                "manual_heap_windows": [],
+                "board_budgets": [{"board": "partial-krn-board", "budgets": budgets}],
+            }
+
+        bss_64k = [(".bss", SHT_NOBITS, SHF_ALLOC | SHF_WRITE, 0x24000000, 64 * 1024)]
+
+        # 100 KB + 24 KB fits inside the 128 KB derived tail [0x24020000..0x24040000) -> PASS
+        elf_p_ok, _ = build_synthetic_elf(patcher.ELFCLASS32, extra_sections=bss_64k)
+        derived_p, _crc, _ = patcher.patch_elf_bytes(
+            elf_p_ok,
+            make_partial_spec([
+                {"owner": "w1", "window": "MIXED_SRAM", "bytes": 100 * 1024, "align_bytes": 32},
+                {"owner": "w3", "window": "MIXED_SRAM", "bytes": 24 * 1024, "align_bytes": 32},
+            ]),
+        )
+        self.assertEqual(len(derived_p), 1)
+        self.assertEqual((derived_p[0].cpu_base, derived_p[0].size), (0x24020000, 128 * 1024))
+
+        # 100 KB + 48 KB exhausts the 128 KB derived tail -> MUST FAIL CLOSED (cannot spill into krn_heap_range,
+        # matching dma_heap.c Stage 1 terminal OS_NO_MEMORY when fixed-range derived heap exists).
+        elf_p_fail, _ = build_synthetic_elf(patcher.ELFCLASS32, extra_sections=bss_64k)
+        with self.assertRaises(patcher.PatchError) as ctx_pf:
+            patcher.patch_elf_bytes(
+                elf_p_fail,
+                make_partial_spec([
+                    {"owner": "w1", "window": "MIXED_SRAM", "bytes": 100 * 1024, "align_bytes": 32},
+                    {"owner": "w2", "window": "MIXED_SRAM", "bytes": 48 * 1024, "align_bytes": 32},
+                ]),
+            )
+        self.assertIn("OSCFG_MEMORY_BUDGET", str(ctx_pf.exception))
+        self.assertIn("w2", str(ctx_pf.exception))
+
+        # Verify derived tail consumption in Phase 1 reduces remaining space for Phase 2 master_id!
+        # w1 takes 100 KB from 128 KB derived tail (~28 KB left); m1 (master_id=0) needs 40 KB -> MUST FAIL!
+        elf_p_mfail, _ = build_synthetic_elf(patcher.ELFCLASS32, extra_sections=bss_64k)
+        with self.assertRaises(patcher.PatchError) as ctx_pm:
+            patcher.patch_elf_bytes(
+                elf_p_mfail,
+                make_partial_spec([
+                    {"owner": "w1", "window": "MIXED_SRAM", "bytes": 100 * 1024, "align_bytes": 32},
+                    {"owner": "m1", "master_id": 0, "bytes": 40 * 1024, "align_bytes": 32},
+                ]),
+            )
+        self.assertIn("OSCFG_MEMORY_BUDGET", str(ctx_pm.exception))
+        self.assertIn("m1", str(ctx_pm.exception))
+
+        # Case C: Unbounded u64 (>= 2**64), ELF32 address overflow (2**32), and access > 7 fail closed
+        # AND delete --elf under --unlink-on-error (no uncaught struct.error bypass).
+        with tempfile.TemporaryDirectory() as td:
+            for label, bad_spec in [
+                ("u64_cpu_base", {
+                    "version": 1,
+                    "onchip_windows": [{
+                        "name": "OVER_U64", "cpu_base": 1 << 64, "dma_base": 0x30000000,
+                        "size": 4096, "master_mask": 0x01, "access": 3, "cache_line_bytes": 32,
+                    }],
+                    "board_budgets": [],
+                }),
+                ("u64_master_mask", {
+                    "version": 1,
+                    "onchip_windows": [{
+                        "name": "OVER_MASK", "cpu_base": 0x30000000, "dma_base": 0x30000000,
+                        "size": 4096, "master_mask": 1 << 64, "access": 3, "cache_line_bytes": 32,
+                    }],
+                    "board_budgets": [],
+                }),
+                ("elf32_addr_overflow", {
+                    "version": 1,
+                    "onchip_windows": [{
+                        "name": "OVER_ELF32", "cpu_base": 0xFFFFF000, "dma_base": 0xFFFFF000,
+                        "size": 0x2000, "master_mask": 0x01, "access": 3, "cache_line_bytes": 32,
+                    }],
+                    "board_budgets": [],
+                }),
+                ("access_gt_7", {
+                    "version": 1,
+                    "onchip_windows": [{
+                        "name": "BAD_ACC", "cpu_base": 0x30000000, "dma_base": 0x30000000,
+                        "size": 4096, "master_mask": 0x01, "access": 8, "cache_line_bytes": 32,
+                    }],
+                    "board_budgets": [],
+                }),
+            ]:
+                elf_p = Path(td) / f"{label}.elf"
+                spec_p = Path(td) / f"{label}.json"
+                elf_raw, _ = build_synthetic_elf(patcher.ELFCLASS32, extra_sections=[])
+                elf_p.write_bytes(elf_raw)
+                spec_p.write_text(json.dumps(bad_spec), encoding="utf-8")
+                rc = patcher.main(["--elf", str(elf_p), "--spec", str(spec_p), "--unlink-on-error"])
+                self.assertEqual(rc, 1, f"{label} must fail with rc=1")
+                self.assertFalse(elf_p.exists(), f"{label} must unlink --elf under --unlink-on-error")
+
+    def test_cacheless_pointer_width_alignment_floor_elf32_vs_elf64(self) -> None:
+        """Cacheless chips use ptr_align (4 B on ELF32, 8 B on ELF64) matching NuttXPlatform.cs and dma_heap.c."""
+        # Segment inward trimming on cacheless window (cache_line_bytes=0) with 1 B static section at start:
+        # ELF32 aligns base to 0x30000004 (4 B); ELF64 aligns base to 0x30000008 (8 B).
+        spec_trim = {
+            "version": 1,
+            "krn_heap_range": {"cpu_base": 0x20000000, "size": 4096},
+            "onchip_windows": [
+                {
+                    "name": "NOCACHE_RAM",
+                    "cpu_base": 0x30000000,
+                    "dma_base": 0x30000000,
+                    "size": 1024,
+                    "master_mask": 0x01,
+                    "access": 3,
+                    "cache_line_bytes": 0,
+                }
+            ],
+            "manual_heap_windows": [],
+            "board_budgets": [],
+        }
+        one_byte_sec = [(".tiny", SHT_PROGBITS, SHF_ALLOC | SHF_WRITE, 0x30000000, 1)]
+        elf32_t, _ = build_synthetic_elf(patcher.ELFCLASS32, extra_sections=one_byte_sec)
+        d32, _c32, _ = patcher.patch_elf_bytes(elf32_t, spec_trim)
+        self.assertEqual((d32[0].cpu_base, d32[0].size), (0x30000004, 1020))
+
+        elf64_t, _ = build_synthetic_elf(patcher.ELFCLASS64, extra_sections=one_byte_sec)
+        d64, _c64, _ = patcher.patch_elf_bytes(elf64_t, spec_trim)
+        self.assertEqual((d64[0].cpu_base, d64[0].size), (0x30000008, 1016))
+
+        # Budget packing on 528 B cacheless window with 12 x (bytes=12, align_bytes=4):
+        # - ELF32 (ptr_align=4): cost = 12 + 32 = 44 B -> 12 * 44 = 528 B <= 528 B -> PASS
+        # - ELF64 (ptr_align=8): cost = 16 + 32 = 48 B -> 12 * 48 = 576 B >  528 B -> FAIL with eff_align=8 B
+        spec_pack = {
+            "version": 1,
+            "krn_heap_range": {"cpu_base": 0x20000000, "size": 4096},
+            "onchip_windows": [
+                {
+                    "name": "NOCACHE_PACK",
+                    "cpu_base": 0x30000000,
+                    "dma_base": 0x30000000,
+                    "size": 528,
+                    "master_mask": 0x01,
+                    "access": 3,
+                    "cache_line_bytes": 0,
+                }
+            ],
+            "manual_heap_windows": [],
+            "board_budgets": [
+                {
+                    "board": "cacheless-board",
+                    "budgets": [
+                        {
+                            "owner": f"dev{i}",
+                            "window": "NOCACHE_PACK",
+                            "bytes": 12,
+                            "align_bytes": 4,
+                            "purpose": "small_buf",
+                        }
+                        for i in range(12)
+                    ],
+                }
+            ],
+        }
+        elf32_p, _ = build_synthetic_elf(patcher.ELFCLASS32, extra_sections=[])
+        patcher.patch_elf_bytes(elf32_p, spec_pack)
+
+        elf64_p, _ = build_synthetic_elf(patcher.ELFCLASS64, extra_sections=[])
+        with self.assertRaises(patcher.PatchError) as ctx64:
+            patcher.patch_elf_bytes(elf64_p, spec_pack)
+        self.assertIn("OSCFG_MEMORY_BUDGET", str(ctx64.exception))
+        self.assertIn("eff_align=8 B", str(ctx64.exception))
+
+    def test_tier_onchip_fast_routing_exclusivity_and_shared_krn_accounting(self) -> None:
+        """D5: 'tier': 'onchip_fast' allocates strictly from krn_free_intervals, never touches derived tails,
+        shares krn_free_intervals with Stage 2 'window', and enforces strict 3-way routing exclusivity."""
+        # Case A: Partial krn_heap_range (128 KB) on 256 KB MIXED_SRAM -> 128 KB derived tail.
+        # .bss occupies 112 KB of krn_heap_range -> 16 KB free in krn_heap_range, 128 KB in derived tail.
+        def make_mixed_spec(total_win: int, krn_size: int, budgets: list[dict]) -> dict:
+            return {
+                "version": 1,
+                "krn_heap_range": {"cpu_base": 0x24000000, "size": krn_size},
+                "onchip_windows": [
+                    {
+                        "name": "MIXED_SRAM",
+                        "cpu_base": 0x24000000,
+                        "dma_base": 0x24000000,
+                        "size": total_win,
+                        "master_mask": 0x01,
+                        "access": 3,
+                        "cache_line_bytes": 32,
+                    },
+                ],
+                "manual_heap_windows": [],
+                "board_budgets": [{"board": "tier-board", "budgets": budgets}],
+            }
+
+        # False-green prevention: 64 KB tier='onchip_fast' MUST FAIL (only 16 KB free in krn_heap_range)
+        elf_fg, _ = build_synthetic_elf(
+            patcher.ELFCLASS32,
+            extra_sections=[(".bss", SHT_NOBITS, SHF_ALLOC | SHF_WRITE, 0x24000000, 112 * 1024)],
+        )
+        with self.assertRaises(patcher.PatchError) as ctx_fg:
+            patcher.patch_elf_bytes(
+                elf_fg,
+                make_mixed_spec(
+                    256 * 1024,
+                    128 * 1024,
+                    [{"owner": "u0", "tier": "onchip_fast", "bytes": 64 * 1024, "align_bytes": 32}],
+                ),
+            )
+        self.assertIn("OSCFG_MEMORY_BUDGET", str(ctx_fg.exception))
+        self.assertIn("onchip_fast", str(ctx_fg.exception))
+
+        # False-red prevention: 100 KB free in krn_heap_range + 4 KB derived tail -> 32 KB tier='onchip_fast' PASSES
+        elf_fr, _ = build_synthetic_elf(
+            patcher.ELFCLASS32,
+            extra_sections=[(".bss", SHT_NOBITS, SHF_ALLOC | SHF_WRITE, 0x24000000, 28 * 1024)],
+        )
+        derived_fr, _crc, _ = patcher.patch_elf_bytes(
+            elf_fr,
+            make_mixed_spec(
+                132 * 1024,
+                128 * 1024,
+                [{"owner": "u0", "tier": "onchip_fast", "bytes": 32 * 1024, "align_bytes": 32}],
+            ),
+        )
+        self.assertEqual(len(derived_fr), 1)
+        self.assertEqual(derived_fr[0].size, 4 * 1024)
+
+        # Shared krn_free_intervals: Stage 2 'window' + 'tier': 'onchip_fast' cannot double-spend AXI_SRAM!
+        # Occupy 288 KB of 320 KB AXI_SRAM -> 32 KB free. 20 KB window='AXI_SRAM' + 20 KB tier='onchip_fast' -> FAIL.
+        spec_shared = make_h723_spec()
+        spec_shared["board_budgets"] = [
+            {
+                "board": "shared-krn",
+                "budgets": [
+                    {"owner": "t0", "tier": "onchip_fast", "bytes": 20 * 1024, "align_bytes": 32},
+                    {"owner": "w0", "window": "AXI_SRAM", "bytes": 20 * 1024, "align_bytes": 32},
+                ],
+            }
+        ]
+        elf_sh, _ = build_synthetic_elf(
+            patcher.ELFCLASS32,
+            extra_sections=[(".bss", SHT_NOBITS, SHF_ALLOC | SHF_WRITE, 0x24000000, 288 * 1024)],
+        )
+        with self.assertRaises(patcher.PatchError) as ctx_sh:
+            patcher.patch_elf_bytes(elf_sh, spec_shared)
+        self.assertIn("OSCFG_MEMORY_BUDGET", str(ctx_sh.exception))
+        self.assertIn("t0", str(ctx_sh.exception))
+
+        # Most-constrained-first: 2 adjacent 128 KB windows in 256 KB krn_heap_range.
+        # Even if 'tier' (120 KB) appears BEFORE 'window': 'SRAM_A' (100 KB) in JSON,
+        # packing 'window' first avoids false-red fragmentation and succeeds!
+        spec_order = {
+            "version": 1,
+            "krn_heap_range": {"cpu_base": 0x24000000, "size": 256 * 1024},
+            "onchip_windows": [
+                {
+                    "name": "SRAM_A", "cpu_base": 0x24000000, "dma_base": 0x24000000,
+                    "size": 128 * 1024, "master_mask": 0x01, "access": 3, "cache_line_bytes": 32,
+                },
+                {
+                    "name": "SRAM_B", "cpu_base": 0x24020000, "dma_base": 0x24020000,
+                    "size": 128 * 1024, "master_mask": 0x01, "access": 3, "cache_line_bytes": 32,
+                },
+            ],
+            "manual_heap_windows": [],
+            "board_budgets": [
+                {
+                    "board": "order-board",
+                    "budgets": [
+                        {"owner": "t_first", "tier": "onchip_fast", "bytes": 120 * 1024, "align_bytes": 32},
+                        {"owner": "w_second", "window": "SRAM_A", "bytes": 100 * 1024, "align_bytes": 32},
+                    ],
+                }
+            ],
+        }
+        elf_ord, _ = build_synthetic_elf(patcher.ELFCLASS32, extra_sections=[])
+        patcher.patch_elf_bytes(elf_ord, spec_order)
+
+        # Empty krn_heap_range (size=0) with tier='onchip_fast' fails closed with OSCFG_MEMORY_BUDGET
+        spec_no_krn = make_mixed_spec(
+            64 * 1024,
+            0,
+            [{"owner": "u0", "tier": "onchip_fast", "bytes": 512, "align_bytes": 32}],
+        )
+        elf_nkrn, _ = build_synthetic_elf(patcher.ELFCLASS32, extra_sections=[])
+        with self.assertRaises(patcher.PatchError) as ctx_nkrn:
+            patcher.patch_elf_bytes(elf_nkrn, spec_no_krn)
+        self.assertIn("OSCFG_MEMORY_BUDGET", str(ctx_nkrn.exception))
+        self.assertIn("onchip_fast", str(ctx_nkrn.exception))
+
+        # 3-way mutual exclusivity, unknown tier, and invalid tier bytes/align
+        for label, bad_budget, expected_substr in [
+            ("window_and_tier", {"owner": "b", "window": "AXI_SRAM", "tier": "onchip_fast", "bytes": 64, "align_bytes": 32}, "exactly one"),
+            ("tier_and_master", {"owner": "b", "tier": "onchip_fast", "master_id": 8, "bytes": 64, "align_bytes": 32}, "exactly one"),
+            ("all_three", {"owner": "b", "window": "AXI_SRAM", "tier": "onchip_fast", "master_id": 8, "bytes": 64, "align_bytes": 32}, "exactly one"),
+            ("unknown_tier", {"owner": "b", "tier": "onchip_slow", "bytes": 64, "align_bytes": 32}, "unsupported tier"),
+            ("uppercase_tier", {"owner": "b", "tier": "ONCHIP_FAST", "bytes": 64, "align_bytes": 32}, "unsupported tier"),
+            ("tier_non_str", {"owner": "b", "tier": 123, "bytes": 64, "align_bytes": 32}, "must be a string"),
+            ("tier_zero_bytes", {"owner": "b", "tier": "onchip_fast", "bytes": 0, "align_bytes": 32}, "zero bytes"),
+            ("tier_bad_align", {"owner": "b", "tier": "onchip_fast", "bytes": 64, "align_bytes": 48}, "invalid align_bytes 48"),
+        ]:
+            with self.subTest(case=label):
+                spec_b = make_h723_spec()
+                spec_b["board_budgets"] = [{"board": "b", "budgets": [bad_budget]}]
+                elf_b, _ = build_synthetic_elf(patcher.ELFCLASS32, extra_sections=[])
+                with self.assertRaises(patcher.PatchError) as ctx_b:
+                    patcher.patch_elf_bytes(elf_b, spec_b)
+                self.assertIn(expected_substr, str(ctx_b.exception))
+
+    def test_c0_del_control_chars_and_u16_cache_line_fail_closed_with_unlink(self) -> None:
+        """D6: _require_str rejects C0 (<0x20 incl. \\v/\\f/\\t/\\n/\\0) and DEL (0x7F) before .strip(),
+        and cache_line_bytes > 65535 fails closed (deleting --elf under --unlink-on-error)."""
+        bad_cases: list[tuple[str, dict]] = []
+
+        # manual_heap_windows C0/DEL
+        for tag, bad_val in [("vtab_ff", "\vD3_SRAM4\f"), ("vtab_lead", "\vD2_SRAM"), ("del", "D2_SRAM\x7f")]:
+            s = make_h723_spec(manual_heap_windows=[bad_val])
+            bad_cases.append((f"manual_{tag}", s))
+
+        # window name in onchip_windows
+        for tag, bad_val in [("vtab_ff", "\vD2_SRAM\f"), ("del", "D2\x7fSRAM"), ("nul", "D2\x00SRAM")]:
+            s = make_h723_spec()
+            s["onchip_windows"][4]["name"] = bad_val
+            bad_cases.append((f"onchip_name_{tag}", s))
+
+        # budget window, owner, tier, purpose, board
+        for field, val in [
+            ("window", "\vD2_SRAM\f"),
+            ("window", "D2_SRAM\x7f"),
+            ("owner", "\veth0"),
+            ("owner", "eth0\x7f"),
+            ("tier", "\vonchip_fast\f"),
+            ("tier", "onchip_fast\x7f"),
+            ("purpose", "ring\x7f"),
+            ("purpose", "\v"),
+        ]:
+            s = make_h723_spec()
+            entry: dict[str, object] = {"owner": "dev0", "bytes": 64, "align_bytes": 32}
+            if field == "tier":
+                entry["tier"] = val
+            elif field == "window":
+                entry["window"] = val
+            else:
+                entry["window"] = "D2_SRAM"
+                entry[field] = val
+            s["board_budgets"] = [{"board": "test-board", "budgets": [entry]}]
+            bad_cases.append((f"budget_{field}_{repr(val)}", s))
+
+        # cache_line_bytes > 65535 (uint16_t max)
+        s_cl = make_h723_spec()
+        s_cl["onchip_windows"][4]["cache_line_bytes"] = 131072
+        bad_cases.append(("cache_line_131072", s_cl))
+
+        with tempfile.TemporaryDirectory() as td:
+            for idx, (label, bad_spec) in enumerate(bad_cases):
+                with self.subTest(case=label):
+                    elf_p = Path(td) / f"bad_{idx}.elf"
+                    spec_p = Path(td) / f"bad_{idx}.json"
+                    elf_raw, _ = build_synthetic_elf(patcher.ELFCLASS32, extra_sections=[])
+                    elf_p.write_bytes(elf_raw)
+                    spec_p.write_text(json.dumps(bad_spec), encoding="utf-8")
+
+                    stdout = io.StringIO()
+                    stderr = io.StringIO()
+                    with redirect_stdout(stdout), redirect_stderr(stderr):
+                        rc = patcher.main(
+                            ["--elf", str(elf_p), "--spec", str(spec_p), "--unlink-on-error"]
+                        )
+                    self.assertEqual(rc, 1, f"{label} must fail with rc=1")
+                    self.assertFalse(
+                        elf_p.exists(),
+                        f"{label} must delete --elf under --unlink-on-error (stderr={stderr.getvalue()})",
+                    )
+
+    def test_heterogeneous_mixed_cache_line_windows_krn_uses_max_rw_cache_line(self) -> None:
+        """D7: Cacheless KRN_RAM (cache_line_bytes=0) + cached RW D2_SRAM (cache_line_bytes=32)
+        must charge krn_free_intervals using max_rw_cache_line=32 (64 B per 12 B slice, NOT 44 B)."""
+        def make_hetero_spec(routing_key: str, routing_val: str, count: int) -> dict:
+            return {
+                "version": 1,
+                "krn_heap_range": {"cpu_base": 0x24000000, "size": 512},
+                "onchip_windows": [
+                    {
+                        "name": "KRN_RAM",
+                        "cpu_base": 0x24000000,
+                        "dma_base": 0x24000000,
+                        "size": 512,
+                        "master_mask": 0x01,
+                        "access": 3,
+                        "cache_line_bytes": 0,  # cacheless KRN_RAM
+                    },
+                    {
+                        "name": "D2_SRAM",
+                        "cpu_base": 0x30000000,
+                        "dma_base": 0x30000000,
+                        "size": 4096,
+                        "master_mask": 0x01,
+                        "access": 3,
+                        "cache_line_bytes": 32,  # cached RW window -> max_rw_cache_line = 32
+                    },
+                ],
+                "manual_heap_windows": [],
+                "board_budgets": [
+                    {
+                        "board": "hetero-cache-board",
+                        "budgets": [
+                            {
+                                "owner": f"dev{i}",
+                                routing_key: routing_val,
+                                "bytes": 12,
+                                "align_bytes": 4,
+                                "purpose": "tiny_slice",
+                            }
+                            for i in range(count)
+                        ],
+                    }
+                ],
+            }
+
+        # With max_rw_cache_line=32: each 12 B slice costs align_up(12, 32) + 32 = 64 B.
+        # 512 B KRN_RAM fits 8 slices (8 * 64 = 512 B -> PASS), NOT 9 slices (9 * 64 = 576 B -> FAIL;
+        # whereas broken cache_line=0 would charge 44 B -> 9 * 44 = 396 B <= 512 B false-green!).
+        for routing_key, routing_val in [("tier", "onchip_fast"), ("window", "KRN_RAM")]:
+            with self.subTest(routing=(routing_key, routing_val)):
+                elf_ok, _ = build_synthetic_elf(patcher.ELFCLASS32, extra_sections=[])
+                patcher.patch_elf_bytes(elf_ok, make_hetero_spec(routing_key, routing_val, 8))
+
+                elf_fail, _ = build_synthetic_elf(patcher.ELFCLASS32, extra_sections=[])
+                with self.assertRaises(patcher.PatchError) as ctx:
+                    patcher.patch_elf_bytes(elf_fail, make_hetero_spec(routing_key, routing_val, 9))
+                self.assertIn("OSCFG_MEMORY_BUDGET", str(ctx.exception))
+                self.assertIn("eff_align=32 B", str(ctx.exception))
+                self.assertIn("need 64 B", str(ctx.exception))
+
+        # Also verify krn_initial_free_intervals inward alignment uses max_rw_cache_line=32:
+        # 1 B static section at 0x24000000 aligns start up to 0x24000020 -> 480 B left -> 7*64=448 PASS, 8*64=512 FAIL.
+        one_byte_krn = [(".tiny_krn", SHT_PROGBITS, SHF_ALLOC | SHF_WRITE, 0x24000000, 1)]
+        elf_inw_ok, _ = build_synthetic_elf(patcher.ELFCLASS32, extra_sections=one_byte_krn)
+        patcher.patch_elf_bytes(elf_inw_ok, make_hetero_spec("tier", "onchip_fast", 7))
+        elf_inw_fail, _ = build_synthetic_elf(patcher.ELFCLASS32, extra_sections=one_byte_krn)
+        with self.assertRaises(patcher.PatchError) as ctx_inw:
+            patcher.patch_elf_bytes(elf_inw_fail, make_hetero_spec("tier", "onchip_fast", 8))
+        self.assertIn("OSCFG_MEMORY_BUDGET", str(ctx_inw.exception))
+
+    def test_real_emitted_onchip_heap_spec_integration(self) -> None:
+        """If build/csconfig/generated/typed/onchip_heap_spec.json exists, verify patch_onchip_heaps.py end-to-end."""
+        repo_root = Path(__file__).resolve().parents[4]
+        spec_path = repo_root / "build" / "csconfig" / "generated" / "typed" / "onchip_heap_spec.json"
+        if not spec_path.is_file():
+            self.skipTest(f"Real emitted spec not present at {spec_path}")
+        spec = json.loads(spec_path.read_text(encoding="utf-8"))
+        elf_ok, tbl_off = build_synthetic_elf(
+            patcher.ELFCLASS32,
+            extra_sections=[
+                (".text", SHT_PROGBITS, SHF_ALLOC | SHF_EXECINSTR, 0x08000000, 0x30000),
+                (".data", SHT_PROGBITS, SHF_ALLOC | SHF_WRITE, 0x24000000, 0x2000),
+                (".bss", SHT_NOBITS, SHF_ALLOC | SHF_WRITE, 0x24002000, 0x10000),
+            ],
+        )
+        derived, crc32, _ = patcher.patch_elf_bytes(elf_ok, spec)
+        self.assertGreaterEqual(len(derived), 1)
+        tbl = unpack_table(elf_ok, tbl_off)
+        self.assertEqual(tbl["crc32"], crc32)
+        self.assertEqual(tbl["crc32"], tbl["calc_crc"])
+
+    def test_overlapping_onchip_windows_rejected_direct_and_cli_unlink(self) -> None:
+        """Defect 4: _parse_onchip_windows rejects overlapping CPU spans (matching BoardPlatform & dma_topology.c)."""
+        overlapping_specs = [
+            (
+                "partial_overlap",
+                {
+                    "version": 1,
+                    "krn_heap_range": {"cpu_base": 0x24000000, "size": 65536},
+                    "onchip_windows": [
+                        {
+                            "name": "SRAM_A",
+                            "cpu_base": 0x30000000,
+                            "dma_base": 0x30000000,
+                            "size": 32768,
+                            "master_mask": 0x01,
+                            "access": 3,
+                            "cache_line_bytes": 32,
+                        },
+                        {
+                            "name": "SRAM_B",
+                            "cpu_base": 0x30004000,
+                            "dma_base": 0x30004000,
+                            "size": 32768,
+                            "master_mask": 0x02,
+                            "access": 3,
+                            "cache_line_bytes": 32,
+                        },
+                    ],
+                    "manual_heap_windows": [],
+                    "board_budgets": [],
+                },
+            ),
+            (
+                "identical_base_overlap",
+                {
+                    "version": 1,
+                    "krn_heap_range": {"cpu_base": 0x24000000, "size": 65536},
+                    "onchip_windows": [
+                        {
+                            "name": "WIN_1",
+                            "cpu_base": 0x38000000,
+                            "dma_base": 0x38000000,
+                            "size": 8192,
+                            "master_mask": 0x01,
+                            "access": 3,
+                            "cache_line_bytes": 32,
+                        },
+                        {
+                            "name": "WIN_2",
+                            "cpu_base": 0x38000000,
+                            "dma_base": 0x38000000,
+                            "size": 4096,
+                            "master_mask": 0x02,
+                            "access": 3,
+                            "cache_line_bytes": 32,
+                        },
+                    ],
+                    "manual_heap_windows": [],
+                    "board_budgets": [],
+                },
+            ),
+        ]
+
+        with tempfile.TemporaryDirectory() as td:
+            for label, bad_spec in overlapping_specs:
+                with self.subTest(case=label):
+                    with self.assertRaises(patcher.PatchError) as ctx_d:
+                        patcher.derive_onchip_heaps([], bad_spec)
+                    self.assertIn("overlaps", str(ctx_d.exception))
+
+                    with self.assertRaises(patcher.PatchError) as ctx_v:
+                        patcher.verify_post_link_budgets([], bad_spec)
+                    self.assertIn("overlaps", str(ctx_v.exception))
+
+                    elf_p = Path(td) / f"{label}.elf"
+                    spec_p = Path(td) / f"{label}.json"
+                    elf_raw, _ = build_synthetic_elf(patcher.ELFCLASS32, extra_sections=[])
+                    elf_p.write_bytes(elf_raw)
+                    spec_p.write_text(json.dumps(bad_spec), encoding="utf-8")
+
+                    stdout = io.StringIO()
+                    stderr = io.StringIO()
+                    with redirect_stdout(stdout), redirect_stderr(stderr):
+                        rc = patcher.main(
+                            ["--elf", str(elf_p), "--spec", str(spec_p), "--unlink-on-error"]
+                        )
+                    self.assertEqual(rc, 1, f"{label} must fail with rc=1")
+                    self.assertIn("overlaps", stderr.getvalue())
+                    self.assertFalse(elf_p.exists(), f"{label} must unlink --elf on error")
+
+        # Adjacent non-overlapping windows must remain valid
+        adj_spec = {
+            "version": 1,
+            "krn_heap_range": {"cpu_base": 0x24000000, "size": 65536},
+            "onchip_windows": [
+                {
+                    "name": "ADJ_0",
+                    "cpu_base": 0x30000000,
+                    "dma_base": 0x30000000,
+                    "size": 16384,
+                    "master_mask": 0x01,
+                    "access": 3,
+                    "cache_line_bytes": 32,
+                },
+                {
+                    "name": "ADJ_1",
+                    "cpu_base": 0x30004000,
+                    "dma_base": 0x30004000,
+                    "size": 16384,
+                    "master_mask": 0x02,
+                    "access": 3,
+                    "cache_line_bytes": 32,
+                },
+            ],
+            "manual_heap_windows": [],
+            "board_budgets": [],
+        }
+        derived_adj = patcher.derive_onchip_heaps([], adj_spec)
+        self.assertEqual([h.name for h in derived_adj], ["ADJ_0", "ADJ_1"])
+
+    def test_cpu_base_zero_window_advances_past_null_and_pack_defensive_parity(self) -> None:
+        """Defect 4: derive_onchip_heaps never emits cpu_base == 0, and pack_onchip_heap_table
+        enforces dma_topology.c:1371-1390 parity (cpu_base != 0, size >= 512, master_mask != 0, no overlap)."""
+        zero_base_spec = {
+            "version": 1,
+            "krn_heap_range": {"cpu_base": 0x24000000, "size": 65536},
+            "onchip_windows": [
+                {
+                    "name": "ZERO_RAM",
+                    "cpu_base": 0,
+                    "dma_base": 0x10000000,
+                    "size": 4096,
+                    "master_mask": 0x01,
+                    "access": 3,
+                    "cache_line_bytes": 32,
+                }
+            ],
+            "manual_heap_windows": [],
+            "board_budgets": [],
+        }
+        derived = patcher.derive_onchip_heaps([], zero_base_spec, ptr_align=4)
+        self.assertEqual(len(derived), 1)
+        self.assertEqual(derived[0].cpu_base, 32)
+        self.assertEqual(derived[0].dma_base, 0x10000020)
+        self.assertEqual(derived[0].size, 4096 - 32)
+        payload, _crc = patcher.pack_onchip_heap_table(derived, capacity=4)
+        self.assertEqual(len(payload), patcher.table_size_for_capacity(4))
+
+        # Tiny window [0..512) with 32B align -> [32..512) = 480 B < 512 B -> skipped cleanly
+        tiny_zero_spec = {
+            "version": 1,
+            "krn_heap_range": {"cpu_base": 0x24000000, "size": 65536},
+            "onchip_windows": [
+                {
+                    "name": "TINY_ZERO",
+                    "cpu_base": 0,
+                    "dma_base": 0,
+                    "size": 512,
+                    "master_mask": 0x01,
+                    "access": 3,
+                    "cache_line_bytes": 32,
+                }
+            ],
+            "manual_heap_windows": [],
+            "board_budgets": [],
+        }
+        self.assertEqual(patcher.derive_onchip_heaps([], tiny_zero_spec, ptr_align=4), [])
+
+        # pack_onchip_heap_table defensive rejection of cpu_base == 0, size < MIN, master_mask == 0, overlap
+        for label, bad_heaps, expected_substr in [
+            (
+                "cpu_base_zero",
+                [patcher.DerivedOnChipHeap("Z", 0, 0x10000000, 4096, 0x01)],
+                "cpu_base",
+            ),
+            (
+                "size_below_min",
+                [patcher.DerivedOnChipHeap("TINY", 0x30000000, 0x30000000, 256, 0x01)],
+                "invalid size",
+            ),
+            (
+                "zero_master_mask",
+                [patcher.DerivedOnChipHeap("NOMASK", 0x30000000, 0x30000000, 4096, 0)],
+                "master_mask",
+            ),
+            (
+                "overlapping_heaps",
+                [
+                    patcher.DerivedOnChipHeap("H0", 0x30000000, 0x30000000, 8192, 0x01),
+                    patcher.DerivedOnChipHeap("H1", 0x30001000, 0x30001000, 8192, 0x02),
+                ],
+                "overlaps",
+            ),
+        ]:
+            with self.subTest(case=label):
+                with self.assertRaises(patcher.PatchError) as ctx_p:
+                    patcher.pack_onchip_heap_table(bad_heaps, capacity=4)
+                self.assertIn(expected_substr, str(ctx_p.exception))
+
+    def test_standalone_verify_post_link_budgets_rejects_missing_or_invalid_spec_version(self) -> None:
+        """Defect 4: standalone verify_post_link_budgets must enforce _require_spec_version."""
+        base_windows = make_h723_spec()["onchip_windows"]
+        for label, bad_spec, expected_substr in [
+            ("missing_version", {"onchip_windows": base_windows, "board_budgets": []}, "spec.version is required"),
+            ("wrong_version_2", {"version": 2, "onchip_windows": base_windows, "board_budgets": []}, "Unsupported onchip_heap_spec.json version 2"),
+            ("wrong_version_0", {"version": 0, "onchip_windows": base_windows, "board_budgets": []}, "Unsupported onchip_heap_spec.json version 0"),
+            ("non_int_version", {"version": "1", "onchip_windows": base_windows, "board_budgets": []}, "spec.version must be an integer"),
+        ]:
+            with self.subTest(case=label):
+                with self.assertRaises(patcher.PatchError) as ctx_v:
+                    patcher.verify_post_link_budgets([], bad_spec)
+                self.assertIn(expected_substr, str(ctx_v.exception))
+
 
 if __name__ == "__main__":
     unittest.main()

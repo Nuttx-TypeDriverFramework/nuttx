@@ -945,12 +945,14 @@ static const os_usb_function_ops g_mock_fn_ops =
 #define HS_CFG_BIG_LEN    640u   /* Exact multiple of 64 AND > 512B! */
 
 static os_usb_dev_family_config_t g_fcfg;
-static os_usb_dev_instance g_usb_instances[1];
-static os_device_desc g_devs[1];
-static os_resource g_res_pool[4];
+static os_usb_dev_instance g_fake_usb_inst;
 static os_alias_entry g_aliases[2];
 static uint8_t g_fdt_blob[2048];
-static _Alignas(8) uint8_t g_cfg_arena[1024];
+
+static const os_device_desc *test_usb_dev(void)
+{
+  return os_platform_device_at(0u);
+}
 
 static void build_valid_descriptors(bool hs_capable, bool use_dma)
 {
@@ -1148,10 +1150,8 @@ static const os_family_entry g_fam_entries[1] =
     .family_fields = NULL,
     .family_field_count = 0u,
     .flags = OS_FAMILY_FLAG_SESSION_PARKED,
-    .dev_pool = (uint8_t *)g_usb_instances,
     .dev_stride = (uint32_t)sizeof(os_usb_dev_instance),
     .dev_align = (uint32_t)_Alignof(os_usb_dev_instance),
-    .dev_capacity = 1u,
     .reset = os_usb_dev_family_reset
   }
 };
@@ -1205,8 +1205,6 @@ static os_result boot_mock_usb_platform(bool hs_capable, bool use_dma)
   g_fn.base.ops = &g_mock_fn_ops;
   g_fn.base.first_interface = 0u;
   g_fn.base.interface_count = 1u;
-
-  memset(g_res_pool, 0, sizeof(g_res_pool));
 
   #define W32(v) do { sblk[slen]=(uint8_t)((v)>>24); sblk[slen+1]=(uint8_t)((v)>>16); sblk[slen+2]=(uint8_t)((v)>>8); sblk[slen+3]=(uint8_t)(v); slen+=4u; } while(0)
   #define NODE(nm) do { size_t l=strlen(nm)+1u; W32(1u); memcpy(sblk+slen,nm,l); slen=(slen+l+3u)&~3u; } while(0)
@@ -1286,12 +1284,6 @@ static os_result boot_mock_usb_platform(bool hs_capable, bool use_dma)
   bd.provider_count = 2u;
   bd.families = g_fam_entries;
   bd.family_count = 1u;
-  bd.devices = g_devs;
-  bd.device_capacity = 1u;
-  bd.resource_pool = g_res_pool;
-  bd.resource_capacity = 4u;
-  bd.config_arena = g_cfg_arena;
-  bd.config_arena_bytes = (uint32_t)sizeof(g_cfg_arena);
   bd.aliases = g_aliases;
   bd.alias_count = 2u;
   bd.system_clock_hz = UINT64_C(550000000);
@@ -1329,7 +1321,7 @@ static int test_gate6_validation(void)
   fake_dev.name = "bad_usb";
   fake_dev.family = OS_FAMILY_USB_DEV;
   fake_dev.family_config = (uint8_t *)&bad;
-  fake_dev.runtime = (uint8_t *)&g_usb_instances[0];
+  fake_dev.runtime = (uint8_t *)&g_fake_usb_inst;
 
   /* 1a. Device descriptor wrong length (17 != 18) */
   bad = g_fcfg;
@@ -2395,7 +2387,7 @@ static int test_open_device_and_close_deadline(void)
 
   /* Negative contract checks for os_usb_dev_open_device */
   TEST_CHECK(os_usb_dev_open_device(NULL, &dev).code == OS_INVALID_ARGUMENT);
-  TEST_CHECK(os_usb_dev_open_device(&g_devs[0], NULL).code ==
+  TEST_CHECK(os_usb_dev_open_device(test_usb_dev(), NULL).code ==
              OS_INVALID_ARGUMENT);
 
   memset(&bad_dev, 0, sizeof(bad_dev));
@@ -2408,15 +2400,15 @@ static int test_open_device_and_close_deadline(void)
   TEST_CHECK(os_usb_dev_open_device(&bad_dev, &dev).code == OS_UNAVAILABLE);
 
   g_host_in_isr = true;
-  TEST_CHECK(os_usb_dev_open_device(&g_devs[0], &dev).code ==
+  TEST_CHECK(os_usb_dev_open_device(test_usb_dev(), &dev).code ==
              OS_INVALID_CONTEXT);
   g_host_in_isr = false;
 
   /* Valid open_device, double-open OS_BUSY, close & generation bump */
-  TEST_CHECK(os_usb_dev_open_device(&g_devs[0], &dev).code == OS_OK);
-  TEST_CHECK(os_usb_dev_open_device(&g_devs[0], &dev2).code == OS_BUSY);
+  TEST_CHECK(os_usb_dev_open_device(test_usb_dev(), &dev).code == OS_OK);
+  TEST_CHECK(os_usb_dev_open_device(test_usb_dev(), &dev2).code == OS_BUSY);
   TEST_CHECK(os_usb_dev_close(dev, OS_DEADLINE_MS(500u)).code == OS_OK);
-  TEST_CHECK(os_usb_dev_open_device(&g_devs[0], &dev2).code == OS_OK);
+  TEST_CHECK(os_usb_dev_open_device(test_usb_dev(), &dev2).code == OS_OK);
   TEST_CHECK(dev2.v != dev.v);
 
   /* Timed close quiesce: block connect() inside EV_CONNECTED watcher callback */
@@ -2457,7 +2449,7 @@ static int test_open_device_and_close_deadline(void)
   CloseHandle(w.entered_ev);
   CloseHandle(w.release_ev);
 
-  TEST_CHECK(os_usb_dev_open_device(&g_devs[0], &dev3).code == OS_OK);
+  TEST_CHECK(os_usb_dev_open_device(test_usb_dev(), &dev3).code == OS_OK);
   TEST_CHECK(dev3.v != dev2.v);
   TEST_CHECK(os_usb_dev_disconnect(dev3).code == OS_OK);
   TEST_CHECK(os_usb_dev_close(dev3, OS_DEADLINE_MS(500u)).code == OS_OK);
@@ -2502,7 +2494,7 @@ static DWORD WINAPI fire_resume_thread_fn(LPVOID param)
 static DWORD WINAPI unwatch_device_thread_fn(LPVOID param)
 {
   os_usb_dev_listener *listener = (os_usb_dev_listener *)param;
-  os_result r = os_usb_dev_unwatch_device(&g_devs[0], listener);
+  os_result r = os_usb_dev_unwatch_device(test_usb_dev(), listener);
   return (DWORD)r.code;
 }
 
@@ -2517,7 +2509,7 @@ static int test_get_info_device_obs_and_detach_drain(void)
 
   /* Part A: os_usb_dev_get_info on FS/IRQ vs HS/DMA + negative & ISR checks */
   TEST_CHECK(boot_mock_usb_platform(false, false).code == OS_OK);
-  TEST_CHECK(os_usb_dev_open_device(&g_devs[0], &dev).code == OS_OK);
+  TEST_CHECK(os_usb_dev_open_device(test_usb_dev(), &dev).code == OS_OK);
 
   TEST_CHECK(os_usb_dev_get_info(dev, NULL).code == OS_INVALID_ARGUMENT);
   TEST_CHECK(os_usb_dev_get_info(OS_USB_DEV_INVALID, &info).code ==
@@ -2534,7 +2526,7 @@ static int test_get_info_device_obs_and_detach_drain(void)
   /* ISR-safe get_info & get_state_device */
   g_host_in_isr = true;
   TEST_CHECK(os_usb_dev_get_info(dev, &info).code == OS_OK);
-  TEST_CHECK(os_usb_dev_get_state_device(&g_devs[0], &st).code == OS_OK);
+  TEST_CHECK(os_usb_dev_get_state_device(test_usb_dev(), &st).code == OS_OK);
   g_host_in_isr = false;
 
   TEST_CHECK(os_usb_dev_close(dev, OS_DEADLINE_MS(500u)).code == OS_OK);
@@ -2545,7 +2537,7 @@ static int test_get_info_device_obs_and_detach_drain(void)
   TEST_CHECK(boot_mock_usb_platform(true, true).code == OS_OK);
   TEST_CHECK(os_usb_dev_register_function(g_udc.port, &g_fn.base).code ==
              OS_OK);
-  TEST_CHECK(os_usb_dev_open_device(&g_devs[0], &dev).code == OS_OK);
+  TEST_CHECK(os_usb_dev_open_device(test_usb_dev(), &dev).code == OS_OK);
   memset(&info, 0, sizeof(info));
   TEST_CHECK(os_usb_dev_get_info(dev, &info).code == OS_OK);
   TEST_CHECK(info.max_speed == OS_USB_SPEED_HIGH &&
@@ -2558,7 +2550,7 @@ static int test_get_info_device_obs_and_detach_drain(void)
 
   TEST_CHECK(os_usb_dev_get_state_device(NULL, &st).code ==
              OS_INVALID_ARGUMENT);
-  TEST_CHECK(os_usb_dev_get_state_device(&g_devs[0], NULL).code ==
+  TEST_CHECK(os_usb_dev_get_state_device(test_usb_dev(), NULL).code ==
              OS_INVALID_ARGUMENT);
   TEST_CHECK(os_usb_dev_get_state_device(&bad_dev, &st).code ==
              OS_TYPE_MISMATCH);
@@ -2573,13 +2565,13 @@ static int test_get_info_device_obs_and_detach_drain(void)
     TEST_CHECK(os_usb_dev_watch_device(&bad_dev, &w.base, OS_USB_DEV_EV_ALL,
                                        NULL).code == OS_TYPE_MISMATCH);
     /* [C-Q13] Unknown bits outside OS_USB_DEV_EV_ALL rejected */
-    TEST_CHECK(os_usb_dev_watch_device(&g_devs[0], &w.base,
+    TEST_CHECK(os_usb_dev_watch_device(test_usb_dev(), &w.base,
                                        ~(uint32_t)OS_USB_DEV_EV_ALL,
                                        NULL).code == OS_INVALID_ARGUMENT);
-    TEST_CHECK(os_usb_dev_watch_device(&g_devs[0], &w.base,
+    TEST_CHECK(os_usb_dev_watch_device(test_usb_dev(), &w.base,
                                        OS_USB_DEV_EV_ALL | 0x80000000u,
                                        NULL).code == OS_INVALID_ARGUMENT);
-    TEST_CHECK(os_usb_dev_wait_event_device(&g_devs[0],
+    TEST_CHECK(os_usb_dev_wait_event_device(test_usb_dev(),
                                             OS_USB_DEV_EV_ALL | 0x80000000u,
                                             &seq, OS_DEADLINE_IMMEDIATE,
                                             &ev).code ==
@@ -2596,34 +2588,34 @@ static int test_get_info_device_obs_and_detach_drain(void)
                                             &ev).code == OS_TYPE_MISMATCH);
 
     g_host_in_isr = true;
-    TEST_CHECK(os_usb_dev_watch_device(&g_devs[0], &w.base, OS_USB_DEV_EV_ALL,
+    TEST_CHECK(os_usb_dev_watch_device(test_usb_dev(), &w.base, OS_USB_DEV_EV_ALL,
                                        NULL).code == OS_INVALID_CONTEXT);
-    TEST_CHECK(os_usb_dev_unwatch_device(&g_devs[0], &w.base).code ==
+    TEST_CHECK(os_usb_dev_unwatch_device(test_usb_dev(), &w.base).code ==
                OS_INVALID_CONTEXT);
-    TEST_CHECK(os_usb_dev_wait_event_device(&g_devs[0], OS_USB_DEV_EV_RESET,
+    TEST_CHECK(os_usb_dev_wait_event_device(test_usb_dev(), OS_USB_DEV_EV_RESET,
                                             NULL, OS_DEADLINE_IMMEDIATE,
                                             &ev).code == OS_INVALID_CONTEXT);
     g_host_in_isr = false;
 
-    TEST_CHECK(os_usb_dev_watch_device(&g_devs[0], &w.base,
+    TEST_CHECK(os_usb_dev_watch_device(test_usb_dev(), &w.base,
                                        OS_USB_DEV_EV_CONNECTED |
                                        OS_USB_DEV_EV_RESET, &st).code == OS_OK);
     TEST_CHECK(!st.soft_connected);
     seq = st.event_seq;
 
     TEST_CHECK(os_usb_dev_connect(dev).code == OS_OK);
-    TEST_CHECK(os_usb_dev_get_state_device(&g_devs[0], &st).code == OS_OK);
+    TEST_CHECK(os_usb_dev_get_state_device(test_usb_dev(), &st).code == OS_OK);
     TEST_CHECK(st.soft_connected);
     TEST_CHECK(w.calls == 1 && (w.last_ev & OS_USB_DEV_EV_CONNECTED) != 0u);
 
     /* Cursor check via wait_event_device returns immediately without race */
-    TEST_CHECK(os_usb_dev_wait_event_device(&g_devs[0],
+    TEST_CHECK(os_usb_dev_wait_event_device(test_usb_dev(),
                                             OS_USB_DEV_EV_CONNECTED,
                                             &seq, OS_DEADLINE_IMMEDIATE,
                                             &ev).code == OS_OK);
     TEST_CHECK((ev & OS_USB_DEV_EV_CONNECTED) != 0u && seq == st.event_seq);
 
-    TEST_CHECK(os_usb_dev_unwatch_device(&g_devs[0], &w.base).code == OS_OK);
+    TEST_CHECK(os_usb_dev_unwatch_device(test_usb_dev(), &w.base).code == OS_OK);
   }
 
   /* Part C: Strict Detach->Drain (non-starvation while another watcher is
@@ -2653,13 +2645,13 @@ static int test_get_info_device_obs_and_detach_drain(void)
     memset(&w_idle, 0, sizeof(w_idle));
     w_idle.base.on_event = simple_counter_cb;
 
-    TEST_CHECK(os_usb_dev_watch_device(&g_devs[0], &w_storm.base,
+    TEST_CHECK(os_usb_dev_watch_device(test_usb_dev(), &w_storm.base,
                                        OS_USB_DEV_EV_SUSPENDED, NULL).code ==
                OS_OK);
-    TEST_CHECK(os_usb_dev_watch_device(&g_devs[0], &w_self.base,
+    TEST_CHECK(os_usb_dev_watch_device(test_usb_dev(), &w_self.base,
                                        OS_USB_DEV_EV_RESUMED, NULL).code ==
                OS_OK);
-    TEST_CHECK(os_usb_dev_watch_device(&g_devs[0], &w_idle.base,
+    TEST_CHECK(os_usb_dev_watch_device(test_usb_dev(), &w_idle.base,
                                        OS_USB_DEV_EV_RESET, NULL).code ==
                OS_OK);
 
@@ -2671,7 +2663,7 @@ static int test_get_info_device_obs_and_detach_drain(void)
                WAIT_OBJECT_0);
 
     /* Unwatching unrelated w_idle MUST succeed immediately (zero starvation!) */
-    TEST_CHECK(os_usb_dev_unwatch_device(&g_devs[0], &w_idle.base).code ==
+    TEST_CHECK(os_usb_dev_unwatch_device(test_usb_dev(), &w_idle.base).code ==
                OS_OK);
 
     /* Now block w_self inside its own callback and start unwatch(w_self) */
@@ -2698,7 +2690,7 @@ static int test_get_info_device_obs_and_detach_drain(void)
     /* Finally release w_storm and clean up */
     SetEvent(w_storm.release_ev);
     TEST_CHECK(WaitForSingleObject(storm_th, 2000u) == WAIT_OBJECT_0);
-    TEST_CHECK(os_usb_dev_unwatch_device(&g_devs[0], &w_storm.base).code ==
+    TEST_CHECK(os_usb_dev_unwatch_device(test_usb_dev(), &w_storm.base).code ==
                OS_OK);
 
     CloseHandle(storm_th);
@@ -2726,7 +2718,7 @@ static int test_get_info_device_obs_and_detach_drain(void)
       {
         memset(&many[i], 0, sizeof(many[i]));
         many[i].base.on_event = simple_counter_cb;
-        TEST_CHECK(os_usb_dev_watch_device(&g_devs[0], &many[i].base,
+        TEST_CHECK(os_usb_dev_watch_device(test_usb_dev(), &many[i].base,
                                            OS_USB_DEV_EV_RESET, NULL).code ==
                    OS_OK);
       }
@@ -2735,7 +2727,7 @@ static int test_get_info_device_obs_and_detach_drain(void)
     gate.base.on_event = blocking_watcher_cb;
     gate.entered_ev = CreateEventW(NULL, TRUE, FALSE, NULL);
     gate.release_ev = CreateEventW(NULL, TRUE, FALSE, NULL);
-    TEST_CHECK(os_usb_dev_watch_device(&g_devs[0], &gate.base,
+    TEST_CHECK(os_usb_dev_watch_device(test_usb_dev(), &gate.base,
                                        OS_USB_DEV_EV_RESET, NULL).code ==
                OS_OK);
 
@@ -2744,9 +2736,9 @@ static int test_get_info_device_obs_and_detach_drain(void)
     TEST_CHECK(WaitForSingleObject(gate.entered_ev, 2000u) == WAIT_OBJECT_0);
 
     /* Unwatch & poison many[3] and many[2] right at cursor.next! */
-    TEST_CHECK(os_usb_dev_unwatch_device(&g_devs[0], &many[3].base).code ==
+    TEST_CHECK(os_usb_dev_unwatch_device(test_usb_dev(), &many[3].base).code ==
                OS_OK);
-    TEST_CHECK(os_usb_dev_unwatch_device(&g_devs[0], &many[2].base).code ==
+    TEST_CHECK(os_usb_dev_unwatch_device(test_usb_dev(), &many[2].base).code ==
                OS_OK);
     memset(&many[3], 0xDD, sizeof(many[3]));
     memset(&many[2], 0xDD, sizeof(many[2]));
@@ -2764,10 +2756,10 @@ static int test_get_info_device_obs_and_detach_drain(void)
             continue;
           }
         TEST_CHECK(many[i].calls == 1);
-        TEST_CHECK(os_usb_dev_unwatch_device(&g_devs[0], &many[i].base).code ==
+        TEST_CHECK(os_usb_dev_unwatch_device(test_usb_dev(), &many[i].base).code ==
                    OS_OK);
       }
-    TEST_CHECK(os_usb_dev_unwatch_device(&g_devs[0], &gate.base).code == OS_OK);
+    TEST_CHECK(os_usb_dev_unwatch_device(test_usb_dev(), &gate.base).code == OS_OK);
     CloseHandle(gate.entered_ev);
     CloseHandle(gate.release_ev);
   }
@@ -2802,7 +2794,7 @@ static int test_v3_dma_probe_validation_and_odd_tx(void)
   fake_dev.name = "bad_v3";
   fake_dev.family = OS_FAMILY_USB_DEV;
   fake_dev.family_config = (uint8_t *)&bad;
-  fake_dev.runtime = (uint8_t *)&g_usb_instances[0];
+  fake_dev.runtime = (uint8_t *)&g_fake_usb_inst;
 
   /* Non-power-of-2 tx_align / rx_align rejected */
   bad = g_fcfg;
@@ -3619,8 +3611,9 @@ static int test_gate_b_usb_lifecycle_and_ep0_aba(void)
   os_usb_dev_family_reset();
   TEST_CHECK(usb_dev_phase_load_acq(orig_port) == OS_USB_DEV_PHASE_STOPPED);
   g_host_in_isr = false;
-  os_platform_reset();
+  os_usb_dev_family_reset();
   TEST_CHECK(usb_dev_phase_load_acq(orig_port) == OS_USB_DEV_PHASE_UNINIT);
+  os_platform_reset();
 
   /* 5) register vs family_reset concurrency + dual concurrent family_reset */
   entered = CreateEventW(NULL, TRUE, FALSE, NULL);

@@ -25,11 +25,9 @@ public interface IInputNode : IDeviceNode
     InputTransform Transform { get; }
 }
 
-public sealed class InputFamily : StoragePoolFamilyPackageBase
+public sealed class InputFamily : FamilyPackageBase
 {
     public const string FamilyKind = "input";
-    public const string DevicesBudgetKey = "devices";
-    public const string EventBytesBudgetKey = "eventBytes";
 
     public const uint EventSizeBytes = 24u;
     public const uint EventAlignBytes = 8u;
@@ -79,71 +77,11 @@ public sealed class InputFamily : StoragePoolFamilyPackageBase
 
     public override string CFamilyEnumMacro => "OS_FAMILY_INPUT";
 
-    protected override string DisplayName => "Input";
-
-    protected override string StorageBudgetKey => EventBytesBudgetKey;
-
-    protected override string StoragePoolSymbol => "g_os_input_event_pool";
-
-    protected override bool UsesCacheLineAlignment => false;
-
-    protected override uint FixedStorageAlignBytes => EventAlignBytes;
-
-    protected override bool AlignStorageItemsInUsage => false;
-
-    protected override string SubsetStorageNoun => "Input event ring byte(s)";
-
-    protected override string ZeroDeviceNoun => "input devices";
-
     public override bool IsSessionParked => true;
 
     public override string? ResetFunction => "os_input_family_reset";
 
     public override int TeardownOrder => 47;
-
-    protected override uint GetDefaultStorageBytesPerDevice(uint effectiveAlign) =>
-        DefaultEventBytes;
-
-    protected override void ValidateAlsoSupportStorageBytes(
-        DriverSupport support,
-        ulong supDevices64,
-        ulong supStorage64,
-        uint effectiveAlign,
-        SourceRef supSrc,
-        ValidationContext ctx)
-    {
-        if (supStorage64 > uint.MaxValue)
-        {
-            ctx.Error(supSrc, "OSCFG_CONFIG_MISSING",
-                $"Input Firmware.AlsoSupport eventBytes ({supStorage64}) exceeds 32-bit firmware pool limit ({uint.MaxValue} bytes).");
-        }
-        else if ((supStorage64 % EventSizeBytes) != 0UL)
-        {
-            ctx.Error(supSrc, "OSCFG_CONFIG_MISSING",
-                $"Input Firmware.AlsoSupport eventBytes ({supStorage64}) must be an integer multiple of {EventSizeBytes} bytes (sizeof(os_input_event)).");
-        }
-        else if (supDevices64 > 0UL && supStorage64 < (ulong)MinEventQueueDepth * EventSizeBytes)
-        {
-            ctx.Error(supSrc, "OSCFG_CONFIG_MISSING",
-                $"Input Firmware.AlsoSupport eventBytes ({supStorage64}) must be at least {MinEventQueueDepth * EventSizeBytes} bytes ({MinEventQueueDepth} events).");
-        }
-    }
-
-    protected override bool ValidateExplicitCapacityStorageBytes(
-        uint value,
-        uint effectiveAlign,
-        SourceRef src,
-        ValidationContext ctx)
-    {
-        if ((value % EventSizeBytes) != 0u)
-        {
-            ctx.Error(src, "OSCFG_CONFIG_MISSING",
-                $"Input Firmware.Capacity eventBytes ({value}) must be an integer multiple of {EventSizeBytes} bytes (sizeof(os_input_event)).");
-            return false;
-        }
-
-        return true;
-    }
 
     public override string? DescribeDevice(IDeviceNode node)
     {
@@ -167,8 +105,6 @@ public sealed class InputFamily : StoragePoolFamilyPackageBase
 
     public static DriverSupport Support(
         DriverRef driver,
-        uint maxDevices = 1,
-        uint? eventBytes = null,
         IReadOnlyList<string>? extraConfigSymbols = null,
         [CallerFilePath] string file = "",
         [CallerMemberName] string member = "")
@@ -181,50 +117,10 @@ public sealed class InputFamily : StoragePoolFamilyPackageBase
                 nameof(driver));
         }
 
-        if (maxDevices == 0u)
-        {
-            throw new ArgumentOutOfRangeException(
-                nameof(maxDevices),
-                maxDevices,
-                "OSCFG_CONFIG_MISSING: Input DriverSupport maxDevices must be greater than 0.");
-        }
-
-        ulong effectiveEventBytes64 = eventBytes is uint eb
-            ? eb
-            : (ulong)maxDevices * DefaultEventBytes;
-        if (effectiveEventBytes64 > uint.MaxValue)
-        {
-            throw new ArgumentOutOfRangeException(
-                eventBytes.HasValue ? nameof(eventBytes) : nameof(maxDevices),
-                $"OSCFG_CONFIG_MISSING: Computed input event ring size ({effectiveEventBytes64} bytes) exceeds 32-bit pool limit ({uint.MaxValue} bytes).");
-        }
-
-        var budgets = new Dictionary<string, uint>(StringComparer.Ordinal)
-        {
-            [DevicesBudgetKey] = maxDevices,
-            [EventBytesBudgetKey] = (uint)effectiveEventBytes64
-        };
-
         return new DriverSupport(
             driver,
-            maxDevices,
-            budgets,
             extraConfigSymbols,
             new SourceRef(file, member));
-    }
-
-    public static FamilyCapacity Max(
-        uint? devices = null,
-        uint? eventBytes = null,
-        [CallerFilePath] string file = "",
-        [CallerMemberName] string member = "")
-    {
-        var limits = new Dictionary<string, uint>(StringComparer.Ordinal);
-        if (devices is uint d)
-            limits[DevicesBudgetKey] = d;
-        if (eventBytes is uint eb)
-            limits[EventBytesBudgetKey] = eb;
-        return new FamilyCapacity(Ref, limits, new SourceRef(file, member));
     }
 
     public static bool IsInputFamily(FamilyRef? f) =>

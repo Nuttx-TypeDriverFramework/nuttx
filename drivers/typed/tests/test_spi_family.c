@@ -929,11 +929,6 @@ static uint32_t build_board_dtb(bool with_spi_flash, uint8_t *out, size_t cap)
 static int test_w25qxx_mtd_and_two_board_storage_alias(void)
 {
   static const os_mtd_alias k_storage_alias = { "storage", true };
-  os_spi_dev spi_devs[1];
-  os_mtd_dev mtd_devs[1];
-  os_device_desc dev_descs[2];
-  os_resource res_pool[8];
-  _Alignas(8) uint8_t cfg_arena[2048];
   os_alias_entry aliases[1] =
   {
     { .alias = "storage", .family = OS_FAMILY_MTD, .optional = true, .target = NULL, .compatible = NULL }
@@ -948,10 +943,8 @@ static int test_w25qxx_mtd_and_two_board_storage_alias(void)
       .family_fields = g_spi_fam_fields,
       .family_field_count = 3u,
       .flags = OS_FAMILY_FLAG_SESSION_PARKED,
-      .dev_pool = (uint8_t *)spi_devs,
       .dev_align = _Alignof(os_spi_dev),
       .dev_stride = sizeof(os_spi_dev),
-      .dev_capacity = 1u,
       .reset = os_spi_family_reset
     },
     {
@@ -962,14 +955,11 @@ static int test_w25qxx_mtd_and_two_board_storage_alias(void)
       .family_fields = g_mtd_fam_fields,
       .family_field_count = 1u,
       .flags = 0u,
-      .dev_pool = (uint8_t *)mtd_devs,
       .dev_align = _Alignof(os_mtd_dev),
       .dev_stride = sizeof(os_mtd_dev),
-      .dev_capacity = 1u,
       .reset = os_mtd_family_reset
     }
   };
-  static w25qxx_priv_storage w25qxx_priv_pool[1];
   const os_driver_entry drivers[2] =
   {
     {
@@ -984,9 +974,6 @@ static int test_w25qxx_mtd_and_two_board_storage_alias(void)
       .driver = &w25qxx_driver,
       .hw_fields = g_w25qxx_hw_fields,
       .hw_field_count = 5u,
-      .priv_pool = (uint8_t *)w25qxx_priv_pool,
-      .priv_pool_cap = 1u,
-      .priv_stride = (uint32_t)sizeof(w25qxx_priv_storage),
       .family = OS_FAMILY_MTD
     }
   };
@@ -1026,12 +1013,6 @@ static int test_w25qxx_mtd_and_two_board_storage_alias(void)
   boot_desc.family_count = 2u;
   boot_desc.aliases = aliases;
   boot_desc.alias_count = 1u;
-  boot_desc.devices = dev_descs;
-  boot_desc.device_capacity = 2u;
-  boot_desc.resource_pool = res_pool;
-  boot_desc.resource_capacity = 8u;
-  boot_desc.config_arena = cfg_arena;
-  boot_desc.config_arena_bytes = sizeof(cfg_arena);
   boot_desc.system_clock_hz = UINT64_C(550000000);
   boot_desc.default_dtb = dtb_a;
   boot_desc.default_dtb_size = dtb_a_len;

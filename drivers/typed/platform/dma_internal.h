@@ -183,9 +183,9 @@ os_result os_dma_priv_alloc(uint8_t master_id, os_dma_alloc_policy policy,
                             size_t bytes, size_t align, bool zero_and_clean,
                             uint8_t **out_cpu_addr, uintptr_t *out_dma_addr,
                             size_t *out_alloc_bytes);
-os_result os_dma_priv_alloc_in_window(const os_memory_window *win,
-                                      size_t bytes, size_t align,
-                                      uint8_t **out_cpu_addr);
+os_result os_dma_priv_alloc_in_named_window(const char *domain_name,
+                                            size_t bytes, size_t align,
+                                            uint8_t **out_cpu_addr);
 os_result os_dma_priv_alloc_tier(os_dma_heap_tier tier,
                                  size_t bytes, size_t align,
                                  uint8_t **out_cpu_addr);

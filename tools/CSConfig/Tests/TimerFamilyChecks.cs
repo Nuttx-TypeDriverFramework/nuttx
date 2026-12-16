@@ -92,7 +92,8 @@ using Timer = ST.STM32.STM32H7.Host.Timer;
                fwC.Contains("OS_FAMILY_TIMER", StringComparison.Ordinal) &&
                fwC.Contains("OS_FAMILY_FLAG_SESSION_PARKED", StringComparison.Ordinal) &&
                fwC.Contains("os_timer_family_reset", StringComparison.Ordinal) &&
-               fwC.Contains("g_os_timer_devs[3u]", StringComparison.Ordinal) &&
+               !fwC.Contains("g_os_timer_devs", StringComparison.Ordinal) &&
+               fwC.Contains(".dev_stride = (uint32_t)sizeof(os_timer_dev)", StringComparison.Ordinal) &&
                fwC.Contains("<nuttx/typed/backend/timer_storage.h>", StringComparison.Ordinal) &&
                fwC.Contains("OS_FIELD(os_timer_family_config_t, initial_period_ns, U64)", StringComparison.Ordinal) &&
                fwC.Contains("OS_FIELD(os_timer_family_config_t, capture_tick_hz, U32)", StringComparison.Ordinal) &&
@@ -140,20 +141,22 @@ using Timer = ST.STM32.STM32H7.Host.Timer;
     }
 }
 
-// 4. Positive AlsoSupport pre-reservation (Gate 1)
+// 4. Positive AlsoSupport driver inclusion & dynamic derived scaling without static pools
 {
     var profile = HardwareProfile.From(
         new AlsoSupportTimerMainBoard(),
-        [(new AlsoSupportTimerDerivedBoard(), "devicetree/derived/with_timer.cs")]);
+        [(new AlsoSupportTimerDerivedBoard(), "devicetree/derived/with_timer.cs"),
+         (new ThreeTimersDerivedBoard(), "devicetree/derived/three_timers.cs")]);
 
     var temp = Directory.CreateTempSubdirectory("csconfig-timer-alsosupport-");
     try
     {
         PlatformArtifacts.Write(temp.FullName, profile);
         string fwC = File.ReadAllText(Path.Combine(temp.FullName, "generated", "typed", "typed_firmware.c"));
-        Assert(fwC.Contains("g_os_timer_devs[2u]", StringComparison.Ordinal) &&
+        Assert(!fwC.Contains("g_os_timer_devs", StringComparison.Ordinal) &&
+               fwC.Contains("fake_timer_driver", StringComparison.Ordinal) &&
                profile.ConfigRequirements.Any(r => r.Symbol == "OS_TIMER" && r.Required),
-            "AlsoSupport must reserve g_os_timer_devs[2u] and require OS_TIMER.");
+            "AlsoSupport must register fake_timer_driver dynamically without static pools and require OS_TIMER.");
     }
     finally
     {
@@ -168,48 +171,26 @@ using Timer = ST.STM32.STM32H7.Host.Timer;
         () => TimerFamily.Support(FakeNonTimerNode.PwmDriver),
         "SupportWrongFamily");
 
-    // 5b. Zero maxDevices / zero FreqHz
-    AssertThrows<ArgumentOutOfRangeException>(
-        () => TimerFamily.Support(FakeTimerNode.TimerDriver, maxDevices: 0),
-        "SupportZeroDevices");
+    // 5b. Zero FreqHz
     AssertThrows<ArgumentOutOfRangeException>(
         () => TimerFamily.FreqHz(0u),
         "FreqZero");
 
-    // 5c. MergeCapacity uint32 overflow & zero maxDevices
-    {
-        var ctx = new ValidationContext();
-        TimerFamily.Package.MergeCapacity([], [new DriverSupport(FakeTimerNode.TimerDriver, 0u)], [], ctx);
-        Assert(ctx.Errors.Any(e => e.Category == "OSCFG_CONFIG_MISSING"),
-            "MergeCapacity must reject MaxDevices == 0.");
-    }
-    {
-        var ctx = new ValidationContext();
-        TimerFamily.Package.MergeCapacity(
-            [],
-            [new DriverSupport(FakeTimerNode.TimerDriver, uint.MaxValue),
-             new DriverSupport(FakeTimerNode.TimerDriver, 1u)],
-            [],
-            ctx);
-        Assert(ctx.Errors.Any(e => e.Category == "OSCFG_VALUE_RANGE"),
-            "MergeCapacity must guard uint32 overflow.");
-    }
-
-    // 5d. Counter zero period
+    // 5c. Counter zero period
     ExpectOscfgError(
         () => HardwareProfile.From(new CustomTimerBoard([new FakeTimerNode("t0", periodNs: 0UL)])),
         "OSCFG_VALUE_RANGE",
         "initialPeriodNs",
         "ZeroPeriod");
 
-    // 5e. Filter > 15
+    // 5d. Filter > 15
     ExpectOscfgError(
         () => HardwareProfile.From(new CustomTimerBoard([new FakeTimerNode("e0", mode: TimerModeKind.Encoder, encScale: TimerEncoderScale.X4, filter: 16)])),
         "OSCFG_VALUE_RANGE",
         "inputFilter",
         "FilterTooLarge");
 
-    // 5f. Capture PWM_INPUT with Both edge
+    // 5e. Capture PWM_INPUT with Both edge
     ExpectOscfgError(
         () => HardwareProfile.From(new CustomTimerBoard([
             new FakeTimerNode("c0", mode: TimerModeKind.Capture, capMode: TimerCaptureMode.PwmInput, capEdge: TimerCaptureEdge.Both, capTickHz: 1_000_000u, capCh: 1, prescaler: 1)])),
@@ -217,7 +198,7 @@ using Timer = ST.STM32.STM32H7.Host.Timer;
         "CaptureMode.Edge",
         "PwmInputBothEdge");
 
-    // 5g. Capture EDGE with invalid prescaler 3
+    // 5f. Capture EDGE with invalid prescaler 3
     ExpectOscfgError(
         () => HardwareProfile.From(new CustomTimerBoard([
             new FakeTimerNode("c0", mode: TimerModeKind.Capture, capMode: TimerCaptureMode.Edge, capEdge: TimerCaptureEdge.Rising, capTickHz: 1_000_000u, capCh: 1, prescaler: 3)])),
@@ -225,33 +206,7 @@ using Timer = ST.STM32.STM32H7.Host.Timer;
         "inputPrescaler",
         "BadEdgePrescaler");
 
-    // 5h. Capacity smaller than main usage / unknown budget key
-    ExpectOscfgError(
-        () => HardwareProfile.From(new CustomTimerBoard(
-            [new FakeTimerNode("t0", instanceId: 5u), new FakeTimerNode("t1", instanceId: 7u)],
-            capacities: [TimerFamily.Max(devices: 1)])),
-        "OSCFG_CONFIG_MISSING",
-        "cannot be less than",
-        "CapacityTooSmall");
-
-    ExpectOscfgError(
-        () => HardwareProfile.From(new CustomTimerBoard(
-            [new FakeTimerNode("t0")],
-            capacities: [new FamilyCapacity(TimerFamily.Ref, new Dictionary<string, uint> { ["bogus"] = 2u })])),
-        "OSCFG_CONFIG_MISSING",
-        "Unknown Timer capacity budget key",
-        "UnknownBudgetKey");
-
-    // 5i. Derived board exceeding firmware capacity
-    ExpectOscfgError(
-        () => HardwareProfile.From(
-            new AlsoSupportTimerMainBoard(),
-            [(new ThreeTimersDerivedBoard(), "devicetree/derived/three_timers.cs")]),
-        "OSCFG_CONFIG_MISSING",
-        "exceeding firmware capacity",
-        "DerivedExceedsCapacity");
-
-    // 5j. Shared TIM & shared IRQ resource conflict
+    // 5g. Shared TIM & shared IRQ resource conflict
     ExpectOscfgError(
         () => HardwareProfile.From(new CustomTimerBoard(
             [new FakeTimerNode("t0", instanceId: 3u, irqNum: 29),
@@ -268,7 +223,7 @@ using Timer = ST.STM32.STM32H7.Host.Timer;
         "IRQ:44",
         "SharedIrqConflict");
 
-    // 5k. Invalid C device name
+    // 5h. Invalid C device name
     ExpectOscfgError(
         () => HardwareProfile.From(new CustomTimerBoard([new FakeTimerNode("0bad-tim")])),
         "OSCFG_TOPOLOGY",
@@ -699,7 +654,7 @@ sealed class AlsoSupportTimerMainBoard : BoardDefinition
     public override FirmwareDecl Firmware => new()
     {
         Dtb = DtbPartition.Flash(0x080E0000UL, 0x20000UL),
-        AlsoSupport = [TimerFamily.Support(FakeTimerNode.TimerDriver, maxDevices: 2)],
+        AlsoSupport = [TimerFamily.Support(FakeTimerNode.TimerDriver)],
         OptionalAliases = [("timer", TimerFamily.Ref)]
     };
 }
@@ -725,17 +680,14 @@ sealed class ThreeTimersDerivedBoard : DerivedBoard<AlsoSupportTimerMainBoard>
     public override Aliases Aliases => [Alias.Bind("timer", "timer0")];
 }
 
-sealed class CustomTimerBoard(
-    IReadOnlyList<IDeviceNode> devices,
-    IReadOnlyList<FamilyCapacity>? capacities = null) : BoardDefinition
+sealed class CustomTimerBoard(IReadOnlyList<IDeviceNode> devices) : BoardDefinition
 {
     public override IChip Chip => FakeTimerChip.Instance;
     public override IClockPlan Clock => new FakeTimerClockPlan();
     public override IEnumerable<IDeviceNode> Devices => devices;
     public override FirmwareDecl Firmware => new()
     {
-        Dtb = DtbPartition.Flash(0x080E0000UL, 0x20000UL),
-        Capacity = capacities ?? []
+        Dtb = DtbPartition.Flash(0x080E0000UL, 0x20000UL)
     };
 }
 

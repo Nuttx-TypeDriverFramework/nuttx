@@ -81,8 +81,7 @@ static inline os_result mock_typed_res(uint16_t code,
 #define DISK_HIGH_LBA_BASE   UINT64_C(100000000)
 
 #define AXI_ARENA_BYTES      32768u
-#define AXI_SHARED_POOL_OFF  (AXI_ARENA_BYTES - 2048u)
-#define AXI_DEDIC_POOL_OFF   (AXI_ARENA_BYTES - 4096u)
+#define AXI_SHARED_POOL_OFF  (AXI_ARENA_BYTES - 4096u)
 
 #define DTCM_ARENA_BYTES     8192u
 #define FLASH_RO_BYTES       4096u
@@ -140,10 +139,6 @@ static _Alignas(64) uint8_t g_adj_sram[4u * OS_SDMMC_SECTOR_BYTES];
 static _Alignas(64) uint8_t g_expected_pat[16u * OS_SDMMC_SECTOR_BYTES];
 
 static _Alignas(64) os_sdmmc_slot g_sdmmc_slot;
-static os_block_dev               g_block_devs[2];
-static os_device_desc             g_dev_descs[2];
-static os_resource                g_res_pool[8];
-static _Alignas(8) uint8_t        g_cfg_arena[4096];
 static uint8_t                    g_dtb_blob[8192];
 static os_platform_boot_desc      g_boot_desc;
 
@@ -220,16 +215,33 @@ static bool is_in_shared_bounce_pool(uintptr_t bus_addr)
 {
   uintptr_t axi_dma = (uintptr_t)g_axi_cpu_cache + (uintptr_t)0x10000000u;
   uintptr_t pool_start = axi_dma + AXI_SHARED_POOL_OFF;
-  uintptr_t pool_end = pool_start + 2048u;
+  uintptr_t pool_end = pool_start + 4096u;
   return bus_addr >= pool_start && bus_addr < pool_end;
 }
 
 static bool is_in_dedic_bounce_pool(uintptr_t bus_addr)
 {
-  uintptr_t axi_dma = (uintptr_t)g_axi_cpu_cache + (uintptr_t)0x10000000u;
-  uintptr_t pool_start = axi_dma + AXI_DEDIC_POOL_OFF;
-  uintptr_t pool_end = pool_start + 2048u;
-  return bus_addr >= pool_start && bus_addr < pool_end;
+  const os_block_family_config_t *fcfg;
+  uintptr_t axi_cpu = (uintptr_t)g_axi_cpu_cache;
+  uintptr_t buf_cpu;
+  uintptr_t buf_dma;
+
+  if (g_sdmmc_slot.dev == NULL || g_sdmmc_slot.dev->family_config == NULL)
+    {
+      return false;
+    }
+  fcfg = (const os_block_family_config_t *)(uintptr_t)g_sdmmc_slot.dev->family_config;
+  if (fcfg->bounce_buf == NULL || fcfg->bounce_bytes == 0u)
+    {
+      return false;
+    }
+  buf_cpu = (uintptr_t)fcfg->bounce_buf;
+  if (buf_cpu < axi_cpu || buf_cpu >= axi_cpu + AXI_ARENA_BYTES)
+    {
+      return false;
+    }
+  buf_dma = buf_cpu + (uintptr_t)0x10000000u;
+  return bus_addr >= buf_dma && bus_addr < buf_dma + fcfg->bounce_bytes;
 }
 
 static os_result mock_clk_enable(const struct mock_clk_cfg *cfg)
@@ -1376,13 +1388,13 @@ static os_result mock_process_data_cmd(mock_sdmmc_hc *hc,
 
   if (via_dma)
     {
-      if (is_in_shared_bounce_pool(raw_dma_addr))
-        {
-          hc->tier2b_shared_hits++;
-        }
-      else if (is_in_dedic_bounce_pool(raw_dma_addr))
+      if (is_in_dedic_bounce_pool(raw_dma_addr))
         {
           hc->tier2a_dedic_hits++;
+        }
+      else if (is_in_shared_bounce_pool(raw_dma_addr))
+        {
+          hc->tier2b_shared_hits++;
         }
       else
         {
@@ -2019,19 +2031,6 @@ static const os_driver_entry g_drivers[] =
   }
 };
 
-static const os_storage_pool_desc g_spools[] =
-{
-  {
-    "g_os_block_bounce_pool",
-    "AXI_SRAM",
-    g_axi_cpu_cache + AXI_DEDIC_POOL_OFF,
-    2048u,
-    64u,
-    UINT64_C(1) << MASTER_SDMMC2,
-    OS_FAMILY_BLOCK
-  }
-};
-
 static const os_family_entry g_families[] =
 {
   {
@@ -2042,10 +2041,8 @@ static const os_family_entry g_families[] =
     .family_fields       = g_block_fam_fields,
     .family_field_count  = 5u,
     .flags               = OS_FAMILY_FLAG_SESSION_PARKED,
-    .dev_pool            = (uint8_t *)g_block_devs,
     .dev_stride          = sizeof(os_block_dev),
     .dev_align           = _Alignof(os_block_dev),
-    .dev_capacity        = 2u,
     .reset               = os_block_family_reset
   }
 };
@@ -2098,11 +2095,11 @@ static void setup_memory_topology(void)
   g_mem_windows[2].cache_policy = OS_CACHE_POLICY_NONE;
   g_mem_windows[2].cache_line_bytes = 0u;
 
-  /* Chip-shared 2048B WB Cacheable dynamic DMA heap for Tier-2B */
+  /* Chip-shared 4096B WB Cacheable dynamic DMA heap for Tier-2A/2B */
   memset(&g_shared_heaps[0], 0, sizeof(g_shared_heaps[0]));
   g_shared_heaps[0].name = "axi_sdmmc_heap";
   g_shared_heaps[0].cpu_base = (uintptr_t)(g_axi_cpu_cache + AXI_SHARED_POOL_OFF);
-  g_shared_heaps[0].size = 2048u;
+  g_shared_heaps[0].size = 4096u;
   g_shared_heaps[0].master_mask = UINT64_C(1) << MASTER_SDMMC2;
   g_shared_heaps[0].preference = 0u;
   g_shared_heaps[0].use_krn_heap = false;
@@ -2162,8 +2159,15 @@ static os_result install_full_memory_topology(void)
   g_mem_topo.windows = g_mem_windows_with_slot;
   g_mem_topo.window_count = 6u;
 
-  os_dma_reset();
   return os_dma_set_memory_topology(&g_mem_topo);
+}
+
+static os_result sdmmc_mem_sync_hook(const os_memory_window *windows,
+                                     uint32_t count)
+{
+  (void)windows;
+  (void)count;
+  return install_full_memory_topology();
 }
 
 static uint32_t build_sdmmc_dtb(const char *vfs_path,
@@ -2331,16 +2335,13 @@ static os_result boot_sdmmc_env_ex(const char *vfs_path,
                                    const os_sdmmc_hc_backend_ops *ops_override)
 {
   uint32_t dtb_len;
-  os_result res;
 
   /* [ARCH-B2-1] Zero manual reset calls here: os_platform_boot() below must
-   * automatically invoke os_sdmmc_reset_all() -> os_block_family_reset()!
+   * automatically invoke os_sdmmc_reset_all() -> os_block_family_reset(),
+   * free prior bundle DMA slices, and invoke sdmmc_mem_sync_hook() before
+   * /devices Pass 2 allocates CRefStorage!
    */
-  res = install_full_memory_topology();
-  if (res.code != OS_OK)
-    {
-      return res;
-    }
+  os_platform_set_memory_sync_hook(sdmmc_mem_sync_hook);
 
   memset(&g_pending_probe, 0, sizeof(g_pending_probe));
   g_pending_probe.profile = profile;
@@ -2375,14 +2376,6 @@ static os_result boot_sdmmc_env_ex(const char *vfs_path,
   g_boot_desc.provider_count = 2u;
   g_boot_desc.families = g_families;
   g_boot_desc.family_count = 1u;
-  g_boot_desc.storage_pools = g_spools;
-  g_boot_desc.storage_pool_count = 1u;
-  g_boot_desc.devices = g_dev_descs;
-  g_boot_desc.device_capacity = 2u;
-  g_boot_desc.resource_pool = g_res_pool;
-  g_boot_desc.resource_capacity = 8u;
-  g_boot_desc.config_arena = g_cfg_arena;
-  g_boot_desc.config_arena_bytes = sizeof(g_cfg_arena);
   g_boot_desc.aliases = g_aliases;
   g_boot_desc.alias_count = 1u;
   g_boot_desc.system_clock_hz = UINT64_C(550000000);
@@ -2760,7 +2753,7 @@ static int test_transport_modes_and_ctrl_fastpath(void)
                             OS_SDMMC_MEDIA_SD_ONLY,
                             OS_TRANSPORT_DMA,
                             50000000u,
-                            2048u,
+                            0u,
                             &k_hc_ops_pure_dma).code == OS_OK);
   g_mem_topo.heaps = NULL;
   g_mem_topo.heap_count = 0u;
@@ -2890,7 +2883,7 @@ static int test_fault_recovery_d12_abort_and_hotplug(void)
       TEST_CHECK(os_block_read(blk, 4u, rx, 2u, OS_DEADLINE_MS(500)).code == OS_OK);
       TEST_CHECK(memcmp(tx, rx, 2u * 512u) == 0);
     }
-  g_shared_heaps[0].size = 2048u;
+  g_shared_heaps[0].size = 4096u;
   os_dma_reset();
   TEST_CHECK(os_dma_set_memory_topology(&g_mem_topo).code == OS_OK);
   TEST_CHECK((sink.events & OS_BLOCK_EV_IO_ERROR) != 0);
@@ -3280,7 +3273,7 @@ static int test_arch_b2_reboot_and_cd_less_slot(void)
    * Boot #1 (/dev/sd0, SDHC) -> open session (clock+IRQ active) -> directly
    * boot DTB #2 (/dev/mmc0, eMMC) without closing or calling any reset helper!
    * boot_from_blob() must run os_sdmmc_reset_all() BEFORE os_block_family_reset()
-   * and BEFORE os_dtb_decode_into_pools(), halting/releasing the active SDMMC bus,
+   * and BEFORE os_dtb_decode_boot(), halting/releasing the active SDMMC bus,
    * invoking deinit_hw() once on the old backend, unregistering /dev/sd0, and
    * probing /dev/mmc0 cleanly.
    */
@@ -6535,6 +6528,8 @@ int main(void)
   printf("typed_sdmmc_family: PASS\n");
 
 cleanup:
+  os_platform_set_memory_sync_hook(NULL);
+  os_platform_reset();
   os_sdmmc_reset_all();
   os_block_family_reset();
   host_fs_reset_blockdrivers();

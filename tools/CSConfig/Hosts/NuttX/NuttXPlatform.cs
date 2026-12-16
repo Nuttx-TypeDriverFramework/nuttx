@@ -139,12 +139,19 @@ internal sealed class NuttXPlatform : IPlatform
     internal SourceRef NormalizeDeviceSource(IDeviceNode device) => inner.NormalizeDeviceSource(device);
 
     public void Validate(ValidationContext ctx) =>
-        ValidateCore(ctx, preserveClaims: false);
+        ValidateCore(ctx, preserveClaims: false, firmwareRequiresDmaOverride: null, manualHeapWindowsOverride: null);
+
+    internal void Validate(ValidationContext ctx, bool firmwareRequiresDma, IReadOnlyList<string>? manualHeapWindows = null) =>
+        ValidateCore(ctx, preserveClaims: false, firmwareRequiresDmaOverride: firmwareRequiresDma, manualHeapWindowsOverride: manualHeapWindows);
 
     internal void ValidateInto(ValidationContext ctx) =>
-        ValidateCore(ctx, preserveClaims: true);
+        ValidateCore(ctx, preserveClaims: true, firmwareRequiresDmaOverride: null, manualHeapWindowsOverride: null);
 
-    private void ValidateCore(ValidationContext ctx, bool preserveClaims)
+    private void ValidateCore(
+        ValidationContext ctx,
+        bool preserveClaims,
+        bool? firmwareRequiresDmaOverride,
+        IReadOnlyList<string>? manualHeapWindowsOverride)
     {
         ArgumentNullException.ThrowIfNull(ctx);
         HasAliasErrors = false;
@@ -155,8 +162,10 @@ internal sealed class NuttXPlatform : IPlatform
 
         var boardSource = new SourceRef(SourceFile, nameof(BoardDefinition));
         var chipSource = new SourceRef(SourceFile, nameof(BoardDefinition.Chip));
+        bool effectiveFirmwareRequiresDma = firmwareRequiresDmaOverride ?? HardwareProfile.PlatformRequiresDma(this);
+        IReadOnlyList<string> effectiveManualHeapWindows = manualHeapWindowsOverride ?? Firmware.ManualHeapWindows;
 
-        using (FamilyDmaValidation.UsePlatformValidationScope(Chip, MemoryWindows, allowDynamicStorageDomains: false))
+        using (FamilyDmaValidation.UsePlatformValidationScope(Chip, MemoryWindows))
         {
             inner.ValidateInto(boardCtx, checkAliasTargetSupport: false);
             HasAliasErrors = inner.HasAliasErrors;
@@ -181,9 +190,19 @@ internal sealed class NuttXPlatform : IPlatform
             {
                 HardwareDiagnostics.NormalizeDiagnosticException(ex, boardSource, inner.SourceRootDirectory, boardCtx);
             }
-        }
 
-        ValidateDmaRegionBudgets(this, boardCtx, chipSource, inner.SourceRootDirectory);
+            ValidateStorageDomainHeapBacking(
+                this,
+                inner.GetDevicesInValidationOrder(),
+                effectiveFirmwareRequiresDma,
+                isOverlay: false,
+                effectiveManualHeapWindows,
+                boardCtx,
+                SourceFile,
+                inner.SourceRootDirectory);
+
+            ValidateDmaRegionBudgets(this, boardCtx, chipSource, inner.SourceRootDirectory, effectiveManualHeapWindows);
+        }
 
         var byName = new Dictionary<string, IDeviceNode>(StringComparer.Ordinal);
         foreach (var d in inner.GetDevicesInValidationOrder())
@@ -271,11 +290,6 @@ internal sealed class NuttXPlatform : IPlatform
         foreach (var sup in Firmware.AlsoSupport)
         {
             var supSrc = NormalizeSource(sup.Source ?? new SourceRef(SourceFile, nameof(FirmwareDecl.AlsoSupport)));
-            if (sup.MaxDevices == 0u)
-            {
-                ctx.Error(supSrc, "OSCFG_CONFIG_MISSING",
-                    $"Firmware.AlsoSupport MaxDevices for driver '{sup.Driver.Symbol}' must be greater than 0.");
-            }
             bool supRequestsDma = sup.ExtraConfigSymbols?.Contains("OS_DMA", StringComparer.Ordinal) == true;
             if (sup.RequestedTransports is { Count: > 0 } reqModes)
             {
@@ -372,17 +386,20 @@ internal sealed class NuttXPlatform : IPlatform
             HasAliasErrors = true;
 
         var manualHeapSrc = new SourceRef(SourceFile, nameof(FirmwareDecl.ManualHeapWindows));
+        MemoryWindow? defaultRamWin = StorageLayoutBuilder.ResolveDefaultRamWindow(Chip, Chip.MemoryWindows);
         var seenManualHeaps = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var rawName in Firmware.ManualHeapWindows)
         {
-            if (string.IsNullOrWhiteSpace(rawName))
+            if (!CValueValidation.TryNormalizeOptionalSingleLineStrictUtf8(rawName, out string? trimmed, out string? utf8Err) ||
+                trimmed is null)
             {
                 ctx.Error(manualHeapSrc, "OSCFG_DMA_DOMAIN",
-                    "Firmware.ManualHeapWindows entries must not be null or empty.");
+                    utf8Err is not null
+                        ? $"Firmware.ManualHeapWindows entry {utf8Err}"
+                        : "Firmware.ManualHeapWindows entries must not be null or empty.");
                 continue;
             }
 
-            string trimmed = rawName.Trim();
             if (!seenManualHeaps.Add(trimmed))
             {
                 ctx.Error(manualHeapSrc, "OSCFG_DMA_DOMAIN",
@@ -404,6 +421,265 @@ internal sealed class NuttXPlatform : IPlatform
                 ctx.Error(manualHeapSrc, "OSCFG_DMA_DOMAIN",
                     $"Firmware.ManualHeapWindows entry '{trimmed}' must reference a DMA-reachable ReadWrite on-chip window (Access={match.Access}, MasterMask=0x{match.MasterMask:X}).");
             }
+            else if (StorageLayoutBuilder.OverlapsDefaultRamRange(Chip, match, defaultRamWin))
+            {
+                ctx.Error(manualHeapSrc, "OSCFG_DMA_DOMAIN",
+                    $"Firmware.ManualHeapWindows entry '{trimmed}' cannot reference default kernel RAM window '{match.Name}' (always managed by KRN_HEAP).");
+            }
+        }
+    }
+
+    internal static string[] ResolveCanonicalManualHeapWindows(IPlatform platform)
+    {
+        ArgumentNullException.ThrowIfNull(platform);
+        var rawEntries = platform.Firmware?.ManualHeapWindows;
+        if (rawEntries is null || rawEntries.Count == 0)
+            return [];
+
+        var windowsByName = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        if (platform.MemoryWindows is not null)
+        {
+            foreach (var w in platform.MemoryWindows)
+            {
+                if (w is not null &&
+                    CValueValidation.TryNormalizeOptionalSingleLineStrictUtf8(w.Name, out string? winName, out _) &&
+                    winName is not null)
+                {
+                    windowsByName.TryAdd(winName, winName);
+                }
+            }
+        }
+        if (platform.Chip?.MemoryWindows is not null)
+        {
+            foreach (var w in platform.Chip.MemoryWindows)
+            {
+                if (w is not null &&
+                    CValueValidation.TryNormalizeOptionalSingleLineStrictUtf8(w.Name, out string? winName, out _) &&
+                    winName is not null)
+                {
+                    windowsByName.TryAdd(winName, winName);
+                }
+            }
+        }
+
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var resolved = new List<string>(rawEntries.Count);
+        foreach (var raw in rawEntries)
+        {
+            if (!CValueValidation.TryNormalizeOptionalSingleLineStrictUtf8(raw, out string? trimmed, out string? utf8Err))
+                throw new InvalidDataException($"OSCFG_DMA_DOMAIN: Firmware.ManualHeapWindows entry {utf8Err}");
+            if (trimmed is null)
+                throw new InvalidDataException("OSCFG_DMA_DOMAIN: Firmware.ManualHeapWindows entries must not be null or empty.");
+            string canonical = windowsByName.TryGetValue(trimmed, out string? knownName)
+                ? knownName
+                : trimmed;
+            if (seen.Add(canonical))
+                resolved.Add(canonical);
+        }
+
+        resolved.Sort(StringComparer.Ordinal);
+        return [.. resolved];
+    }
+
+    internal static ulong ComputeBudgetCostBytes(
+        ulong reqBytes,
+        ulong reqAlign,
+        uint cacheLineBytes,
+        int addressBits)
+    {
+        const ulong HeapChunkHeaderOverhead = 32UL;
+        ulong ptrAlign = (ulong)Math.Max(4, addressBits / 8);
+        ulong effAlign = Math.Max(ptrAlign, Math.Max(cacheLineBytes, reqAlign));
+        if (!BitOperations.IsPow2(effAlign))
+            effAlign = BitOperations.RoundUpToPowerOf2(effAlign);
+        ulong alignedBytes = checked(((reqBytes + effAlign - 1UL) / effAlign) * effAlign);
+        return checked(alignedBytes + HeapChunkHeaderOverhead);
+    }
+
+    internal static HashSet<string> BuildValidManualHeapWindowSet(IEnumerable<string>? manualHeapWindows)
+    {
+        var set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        if (manualHeapWindows is null)
+            return set;
+
+        foreach (var raw in manualHeapWindows)
+        {
+            if (CValueValidation.TryNormalizeOptionalSingleLineStrictUtf8(raw, out string? trimmed, out _) &&
+                trimmed is not null)
+            {
+                set.Add(trimmed);
+            }
+        }
+
+        return set;
+    }
+
+    internal static (
+        List<(int OriginalIndex, MemoryWindow Window)> AutoWindows,
+        Dictionary<string, int> AutoIndexByName,
+        List<MemoryWindow> ManualWindows) ClassifyOnChipDmaWindows(
+        IChip? chip,
+        IReadOnlyList<string>? manualHeapWindows)
+    {
+        var autoWindows = new List<(int OriginalIndex, MemoryWindow Window)>();
+        var autoIndexByName = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        var manualWindows = new List<MemoryWindow>();
+        if (chip?.MemoryWindows is not { Count: > 0 } chipWindows)
+            return (autoWindows, autoIndexByName, manualWindows);
+
+        MemoryWindow? defaultRamWindow = StorageLayoutBuilder.ResolveDefaultRamWindow(chip, chipWindows);
+        var manualWindowNames = BuildValidManualHeapWindowSet(manualHeapWindows);
+
+        for (int i = 0; i < chipWindows.Count; i++)
+        {
+            var w = chipWindows[i];
+            if (w is null ||
+                w.Size == 0UL ||
+                (w.Access & MemoryAccess.ReadWrite) != MemoryAccess.ReadWrite ||
+                w.MasterMask == 0UL)
+            {
+                continue;
+            }
+
+            if (StorageLayoutBuilder.OverlapsDefaultRamRange(chip, w, defaultRamWindow))
+                continue;
+
+            if (manualWindowNames.Contains(w.Name.Trim()))
+            {
+                manualWindows.Add(w);
+            }
+            else
+            {
+                autoIndexByName.TryAdd(w.Name.Trim(), autoWindows.Count);
+                autoWindows.Add((i, w));
+            }
+        }
+
+        return (autoWindows, autoIndexByName, manualWindows);
+    }
+
+    internal static void ValidateStorageDomainHeapBacking(
+        IPlatform contextPlatform,
+        IEnumerable<IDeviceNode> devices,
+        bool firmwareRequiresDma,
+        bool isOverlay,
+        IReadOnlyList<string> manualHeapWindows,
+        ValidationContext ctx,
+        string fallbackSourceFile,
+        string? sourceRootDirectory)
+    {
+        ArgumentNullException.ThrowIfNull(contextPlatform);
+        ArgumentNullException.ThrowIfNull(devices);
+        ArgumentNullException.ThrowIfNull(ctx);
+
+        if (contextPlatform.MemoryWindows.Count == 0)
+            return;
+
+        MemoryWindow? defaultRamWin = StorageLayoutBuilder.ResolveDefaultRamWindow(
+            contextPlatform.Chip,
+            contextPlatform.MemoryWindows);
+
+        var allByName = new Dictionary<string, MemoryWindow>(StringComparer.OrdinalIgnoreCase);
+        foreach (var w in contextPlatform.MemoryWindows)
+            allByName.TryAdd(w.Name.Trim(), w);
+
+        var onChipNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var w in contextPlatform.Chip.MemoryWindows)
+            onChipNames.Add(w.Name.Trim());
+
+        var manualNames = BuildValidManualHeapWindowSet(manualHeapWindows);
+
+        foreach (var dev in devices)
+        {
+            if (dev is null)
+                continue;
+
+            SourceRef devSrc = (dev.Source ?? new SourceRef(fallbackSourceFile, dev.Name)).Normalize(sourceRootDirectory);
+            bool reportedDefaultRamRo = false;
+            var reportedDomains = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var storages = StorageLayoutBuilder.CollectUniqueDeviceCRefStorages(dev);
+            foreach (var st in storages)
+            {
+                if (st is null ||
+                    string.IsNullOrWhiteSpace(st.Name) ||
+                    !CValueValidation.TryValidateSingleLineStrictUtf8(st.Name, out _) ||
+                    st.Bytes == 0u)
+                {
+                    continue;
+                }
+
+                uint align = st.Align == 0u ? 1u : st.Align;
+                if (!BitOperations.IsPow2(align))
+                    continue;
+
+                if (!CValueValidation.TryNormalizeOptionalSingleLineStrictUtf8(st.MemoryDomain, out string? reqDomain, out _))
+                    continue; // Already reported as OSCFG_CONFIG_MISSING by BoardPlatform.ValidateDeviceValues.
+
+                if (reqDomain is null)
+                {
+                    if (defaultRamWin is not null &&
+                        (defaultRamWin.Access & MemoryAccess.ReadWrite) != MemoryAccess.ReadWrite &&
+                        !reportedDefaultRamRo)
+                    {
+                        reportedDefaultRamRo = true;
+                        bool alreadyReportedDefault = ctx.Errors.Any(e =>
+                            e.Category == "OSCFG_DMA_DOMAIN" &&
+                            e.Description.Contains($"'{dev.Name}'", StringComparison.Ordinal) &&
+                            e.Description.Contains($"'{defaultRamWin.Name}'", StringComparison.Ordinal));
+                        if (!alreadyReportedDefault)
+                        {
+                            ctx.Error(devSrc, "OSCFG_DMA_DOMAIN",
+                                $"Device '{dev.Name}' storage '{st.Name}' default RAM window '{defaultRamWin.Name}' (0x{defaultRamWin.CpuBase:x8}) is not read-write ({defaultRamWin.Access}).");
+                        }
+                    }
+                    continue;
+                }
+
+                if (!allByName.TryGetValue(reqDomain, out var win))
+                    continue; // Already reported by BoardPlatform.ValidateDeviceValues.
+
+                string winName = win.Name.Trim();
+                if (!isOverlay && !onChipNames.Contains(winName))
+                    continue; // External-window rejection already reported by BoardPlatform.ValidateDeviceValues.
+
+                if ((win.Access & MemoryAccess.ReadWrite) != MemoryAccess.ReadWrite)
+                    continue; // Non-RW rejection already reported by BoardPlatform.ValidateDeviceValues.
+
+                bool isDefaultRam = StorageLayoutBuilder.OverlapsDefaultRamRange(
+                    contextPlatform.Chip, win, defaultRamWin);
+                if (isDefaultRam)
+                    continue;
+
+                if (!reportedDomains.Add(winName))
+                    continue;
+
+                bool alreadyReportedForDev = ctx.Errors.Any(e =>
+                    e.Category == "OSCFG_DMA_DOMAIN" &&
+                    e.Description.Contains($"'{dev.Name}'", StringComparison.Ordinal) &&
+                    e.Description.Contains($"'{winName}'", StringComparison.Ordinal));
+                if (alreadyReportedForDev)
+                    continue;
+
+                if (win.MasterMask == 0UL)
+                {
+                    ctx.Error(devSrc, "OSCFG_DMA_DOMAIN",
+                        $"Device '{dev.Name}' storage '{st.Name}' memory domain '{win.Name}' is CPU-only (MasterMask=0x0) and has no dynamic heap backing.");
+                    continue;
+                }
+
+                if (!firmwareRequiresDma)
+                {
+                    ctx.Error(devSrc, "OSCFG_DMA_DOMAIN",
+                        $"Device '{dev.Name}' storage '{st.Name}' memory domain '{win.Name}' requires OS_DMA (non-default memory domains are only heap-backed when OS_DMA is enabled).");
+                    continue;
+                }
+
+                if (!isOverlay && manualNames.Contains(winName))
+                {
+                    ctx.Error(devSrc, "OSCFG_DMA_DOMAIN",
+                        $"Device '{dev.Name}' storage '{st.Name}' memory domain '{win.Name}' is listed in Firmware.ManualHeapWindows and is not heap-backed during base/derived DTB decode.");
+                }
+            }
         }
     }
 
@@ -411,10 +687,9 @@ internal sealed class NuttXPlatform : IPlatform
         IPlatform platform,
         ValidationContext ctx,
         SourceRef chipSource,
-        string? sourceRootDirectory)
+        string? sourceRootDirectory,
+        IReadOnlyList<string>? manualHeapWindowsOverride = null)
     {
-        const ulong HeapChunkHeaderOverhead = 32UL;
-
         var budgets = new List<(SourceRef Source, string Owner, DmaRegionBudget Budget)>();
         if (platform.Chip.PlatformDmaBudgets is { Count: > 0 } platformBudgets)
         {
@@ -444,45 +719,73 @@ internal sealed class NuttXPlatform : IPlatform
             }
         }
 
+        IReadOnlyList<string> effectiveManualWindows = manualHeapWindowsOverride ?? platform.Firmware.ManualHeapWindows;
+        var (autoWindows, autoIndexByName, manualWindows) = ClassifyOnChipDmaWindows(platform.Chip, effectiveManualWindows);
+        int addressBits = platform.Chip.AddressBits;
+        var usedBytes = new ulong[autoWindows.Count];
+
+        // Pre-charge explicit non-default on-chip CRefStorage slices BEFORE DmaRegionBudgets
+        // (matches runtime causality: DTB decode allocates CRefStorage before Stage 10..60 probe).
+        foreach (var d in platform.Devices)
+        {
+            SourceRef devSrc = d.Source is null
+                ? new SourceRef(chipSource.File, nameof(BoardDefinition.Devices)).Normalize(sourceRootDirectory)
+                : d.Source.Normalize(sourceRootDirectory);
+            var storages = StorageLayoutBuilder.CollectUniqueDeviceCRefStorages(d);
+            foreach (var st in storages)
+            {
+                if (st is null ||
+                    string.IsNullOrWhiteSpace(st.Name) ||
+                    !CValueValidation.TryValidateSingleLineStrictUtf8(st.Name, out _) ||
+                    st.Bytes == 0u)
+                {
+                    continue;
+                }
+                if (!CValueValidation.TryNormalizeOptionalSingleLineStrictUtf8(st.MemoryDomain, out string? reqDomain, out _) ||
+                    reqDomain is null)
+                {
+                    continue;
+                }
+
+                uint align = st.Align == 0u ? 1u : st.Align;
+                if (!BitOperations.IsPow2(align))
+                    continue;
+
+                if (!autoIndexByName.TryGetValue(reqDomain, out int poolIdx))
+                    continue;
+
+                MemoryWindow win = autoWindows[poolIdx].Window;
+                if (st.Bytes > win.Size)
+                    continue; // Single-slice size overflow already reported by BoardPlatform.ValidateDeviceValues.
+
+                ulong cost = ComputeBudgetCostBytes(st.Bytes, align, win.CacheLineBytes, addressBits);
+                if (usedBytes[poolIdx] <= win.Size && cost <= win.Size - usedBytes[poolIdx])
+                {
+                    usedBytes[poolIdx] += cost;
+                }
+                else
+                {
+                    ctx.Error(devSrc, "OSCFG_MEMORY_BUDGET",
+                        $"Storage slice '{st.Name}' ({st.Bytes} B, aligned+overhead={cost} B) for '{d.Name}' exceeds on-chip window '{win.Name}' capacity ({usedBytes[poolIdx]} / {win.Size} B used).");
+                }
+            }
+        }
+
         if (budgets.Count == 0)
             return;
 
-        MemoryWindow? defaultRamWindow = StorageLayoutBuilder.ResolveDefaultRamWindow(platform.Chip, platform.Chip.MemoryWindows);
-        var manualWindowNames = new HashSet<string>(
-            platform.Firmware.ManualHeapWindows
-                .Where(static s => !string.IsNullOrWhiteSpace(s))
-                .Select(static s => s.Trim()),
-            StringComparer.OrdinalIgnoreCase);
-
-        var autoWindows = new List<(int OriginalIndex, MemoryWindow Window)>();
-        var manualWindows = new List<MemoryWindow>();
-        for (int i = 0; i < platform.Chip.MemoryWindows.Count; i++)
-        {
-            var w = platform.Chip.MemoryWindows[i];
-            if (w.Size == 0UL ||
-                (w.Access & MemoryAccess.ReadWrite) != MemoryAccess.ReadWrite ||
-                w.MasterMask == 0UL)
-            {
-                continue;
-            }
-
-            if (defaultRamWindow is not null && ReferenceEquals(w, defaultRamWindow))
-                continue;
-
-            if (manualWindowNames.Contains(w.Name.Trim()))
-                manualWindows.Add(w);
-            else
-                autoWindows.Add((i, w));
-        }
-
-        var usedBytes = new ulong[autoWindows.Count];
-
         foreach (var (src, owner, budget) in budgets)
         {
+            if (!CValueValidation.TryNormalizeOptionalSingleLineStrictUtf8(budget.Purpose, out string? normalizedPurpose, out string? purposeErr))
+            {
+                ctx.Error(src, "OSCFG_CONFIG_MISSING",
+                    $"DMA budget purpose for '{owner}' {purposeErr}");
+                continue;
+            }
             if (budget.Bytes == 0u)
                 continue;
 
-            string purpose = string.IsNullOrWhiteSpace(budget.Purpose) ? "DMA buffer" : budget.Purpose;
+            string purpose = normalizedPurpose ?? "DMA buffer";
             if (budget.MasterId >= 64u)
             {
                 ctx.Error(src, "OSCFG_DMA_DOMAIN",
@@ -530,9 +833,7 @@ internal sealed class NuttXPlatform : IPlatform
             bool placed = false;
             foreach (var cand in candidates)
             {
-                ulong effAlign = Math.Max((ulong)ChipCacheGeometry.MinDmaAlignBytes, Math.Max(cand.Window.CacheLineBytes, (ulong)budget.AlignBytes));
-                ulong alignedBytes = ((ulong)budget.Bytes + effAlign - 1UL) / effAlign * effAlign;
-                ulong cost = alignedBytes + HeapChunkHeaderOverhead;
+                ulong cost = ComputeBudgetCostBytes(budget.Bytes, budget.AlignBytes, cand.Window.CacheLineBytes, addressBits);
                 if (usedBytes[cand.PoolIndex] <= cand.Window.Size &&
                     cost <= cand.Window.Size - usedBytes[cand.PoolIndex])
                 {
@@ -545,9 +846,7 @@ internal sealed class NuttXPlatform : IPlatform
             if (!placed)
             {
                 var primary = candidates[0];
-                ulong effAlign = Math.Max((ulong)ChipCacheGeometry.MinDmaAlignBytes, Math.Max(primary.Window.CacheLineBytes, (ulong)budget.AlignBytes));
-                ulong alignedBytes = ((ulong)budget.Bytes + effAlign - 1UL) / effAlign * effAlign;
-                ulong cost = alignedBytes + HeapChunkHeaderOverhead;
+                ulong cost = ComputeBudgetCostBytes(budget.Bytes, budget.AlignBytes, primary.Window.CacheLineBytes, addressBits);
                 ctx.Error(src, "OSCFG_MEMORY_BUDGET",
                     $"DMA budget '{purpose}' ({budget.Bytes} B, aligned+overhead={cost} B) for '{owner}' (master ID {budget.MasterId}) exceeds on-chip window '{primary.Window.Name}' capacity ({usedBytes[primary.PoolIndex]} / {primary.Window.Size} B used).");
             }

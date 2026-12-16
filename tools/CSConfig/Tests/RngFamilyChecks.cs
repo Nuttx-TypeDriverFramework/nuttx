@@ -97,7 +97,8 @@ using ST.STM32.STM32H7.STM32H743;
                fwC.Contains("OS_FAMILY_RNG", StringComparison.Ordinal) &&
                fwC.Contains("OS_FAMILY_FLAG_SESSION_PARKED", StringComparison.Ordinal) &&
                fwC.Contains("os_rng_family_reset", StringComparison.Ordinal) &&
-               fwC.Contains("g_os_rng_devs[1u]", StringComparison.Ordinal) &&
+               !fwC.Contains("g_os_rng_devs", StringComparison.Ordinal) &&
+               fwC.Contains(".dev_stride = (uint32_t)sizeof(os_rng_dev)", StringComparison.Ordinal) &&
                fwC.Contains("<nuttx/typed/backend/rng_storage.h>", StringComparison.Ordinal) &&
                fwC.Contains("OS_FIELD(os_rng_family_config_t, flags, U32)", StringComparison.Ordinal),
             "typed_firmware.c missing expected OS_FAMILY_RNG emission.");
@@ -121,57 +122,23 @@ using ST.STM32.STM32H7.STM32H743;
     }
 }
 
-// 4. Generic RngFamily negative gates
+// 4. Generic RngFamily dynamic scaling & negative gates
 {
+    var scaledProfile = HardwareProfile.From(
+        new FakeRngMainBoard(),
+        [(new TwoFakeRngDerivedBoard(), "devicetree/derived/two_rng.cs")]);
+    Assert(scaledProfile.DerivedBoards.Count == 1,
+        "Derived board with more RNG instances than main board must succeed under dynamic allocation.");
+
     AssertThrows<ArgumentException>(
         () => RngFamily.Support(FakeNonRngDisplayNode.DisplayDriver),
         "SupportWrongFamily");
-
-    AssertThrows<ArgumentOutOfRangeException>(
-        () => RngFamily.Support(FakeRngNode.RngDriver, maxDevices: 0),
-        "SupportZeroDevices");
 
     ExpectOscfgError(
         () => HardwareProfile.From(new CustomFakeRngBoard([new FakeRngNode("rng0", flags: 1u)])),
         "OSCFG_VALUE_RANGE",
         "reserved flags",
         "NonZeroFlags");
-
-    {
-        var ctx = new ValidationContext();
-        var merged = RngFamily.Package.MergeCapacity(
-            mainDevices: [new FakeRngNode("rng0")],
-            alsoSupport: [RngFamily.Support(FakeRngNode.RngDriver, maxDevices: uint.MaxValue)],
-            explicitCapacities: [],
-            ctx: ctx);
-        Assert(ctx.Errors.Any(e => e.Category == "OSCFG_VALUE_RANGE") &&
-               merged[RngFamily.DevicesBudgetKey] == uint.MaxValue,
-            "MergeCapacity must report OSCFG_VALUE_RANGE on uint32 overflow rather than throwing OverflowException.");
-    }
-
-    ExpectOscfgError(
-        () => HardwareProfile.From(new CustomFakeRngBoard(
-            [new FakeRngNode("rng0"), new FakeRngNode("rng1", instanceId: 1u)],
-            capacities: [RngFamily.Max(devices: 1)])),
-        "OSCFG_CONFIG_MISSING",
-        "cannot be less than",
-        "CapacityTooSmall");
-
-    ExpectOscfgError(
-        () => HardwareProfile.From(new CustomFakeRngBoard(
-            [new FakeRngNode("rng0")],
-            capacities: [new FamilyCapacity(RngFamily.Ref, new Dictionary<string, uint> { ["bogus"] = 2u })])),
-        "OSCFG_CONFIG_MISSING",
-        "Unknown RNG capacity budget key",
-        "UnknownBudgetKey");
-
-    ExpectOscfgError(
-        () => HardwareProfile.From(
-            new FakeRngMainBoard(),
-            [(new TwoFakeRngDerivedBoard(), "devicetree/derived/two_rng.cs")]),
-        "OSCFG_CONFIG_MISSING",
-        "exceeding firmware capacity",
-        "DerivedExceedsCapacity");
 
     ExpectOscfgError(
         () => HardwareProfile.From(new CustomFakeRngBoard([new FakeRngNode("0bad-rng")])),
@@ -203,9 +170,10 @@ using ST.STM32.STM32H7.STM32H743;
             Assert(fwC.Contains(".rng_source = STM32H7_RNG_CLK_HSI48", StringComparison.Ordinal) &&
                    fwC.Contains(".usb_source = STM32H7_USB_CLK_NONE", StringComparison.Ordinal) &&
                    fwC.Contains(".usb_crs_sync = false", StringComparison.Ordinal) &&
-                   fwC.Contains("g_os_rng_devs[1u]", StringComparison.Ordinal) &&
-                   fwC.Contains("g_os_drv_priv_stm32h7_rng_driver[1u]", StringComparison.Ordinal),
-                "Auto-promoted H723 RNG board must emit STM32H7_RNG_CLK_HSI48, keep USB disabled, and allocate rng pools.");
+                   !fwC.Contains("g_os_rng_devs", StringComparison.Ordinal) &&
+                   !fwC.Contains("g_os_drv_priv_", StringComparison.Ordinal) &&
+                   fwC.Contains("stm32h7_rng_driver", StringComparison.Ordinal),
+                "Auto-promoted H723 RNG board must emit STM32H7_RNG_CLK_HSI48, keep USB disabled, and register rng dynamically without static pools.");
 
             Assert(ReadFingerprintHex(mainDtb) == ReadFingerprintHex(derivedDtb),
                 "Derived H723 board omitting rng0 must preserve exact firmware-fingerprint.");
@@ -615,17 +583,14 @@ sealed class TwoFakeRngDerivedBoard : DerivedBoard<FakeRngMainBoard>
     ];
 }
 
-sealed class CustomFakeRngBoard(
-    IReadOnlyList<IDeviceNode> devices,
-    IReadOnlyList<FamilyCapacity>? capacities = null) : BoardDefinition
+sealed class CustomFakeRngBoard(IReadOnlyList<IDeviceNode> devices) : BoardDefinition
 {
     public override IChip Chip => FakeRngChip.Instance;
     public override IClockPlan Clock => new FakeRngClockPlan();
     public override IEnumerable<IDeviceNode> Devices => devices;
     public override FirmwareDecl Firmware => new()
     {
-        Dtb = DtbPartition.Flash(0x080E0000UL, 0x20000UL),
-        Capacity = capacities ?? []
+        Dtb = DtbPartition.Flash(0x080E0000UL, 0x20000UL)
     };
 }
 

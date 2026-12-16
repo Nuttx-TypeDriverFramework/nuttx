@@ -27,10 +27,9 @@ public interface IRtcNode : IDeviceNode
     string? ClockSummary { get; }
 }
 
-public sealed class RtcFamily : DeviceCountFamilyPackageBase
+public sealed class RtcFamily : FamilyPackageBase
 {
     public const string FamilyKind = "rtc";
-    public const string DevicesBudgetKey = "devices";
 
     private const string RtcPublicHeader = "<nuttx/typed/rtc.h>";
     private const string RtcBackendHeader = "<nuttx/typed/backend/rtc.h>";
@@ -62,8 +61,6 @@ public sealed class RtcFamily : DeviceCountFamilyPackageBase
 
     public override string CFamilyEnumMacro => "OS_FAMILY_RTC";
 
-    protected override string DisplayName => "RTC";
-
     public override bool IsSessionParked => false;
 
     public override string? ResetFunction => "os_rtc_family_reset";
@@ -86,7 +83,6 @@ public sealed class RtcFamily : DeviceCountFamilyPackageBase
 
     public static DriverSupport Support(
         DriverRef driver,
-        uint maxDevices = 1,
         IReadOnlyList<string>? extraConfigSymbols = null,
         [CallerFilePath] string file = "",
         [CallerMemberName] string member = "")
@@ -99,36 +95,10 @@ public sealed class RtcFamily : DeviceCountFamilyPackageBase
                 nameof(driver));
         }
 
-        if (maxDevices == 0u)
-        {
-            throw new ArgumentOutOfRangeException(
-                nameof(maxDevices),
-                maxDevices,
-                "OSCFG_CONFIG_MISSING: RTC DriverSupport maxDevices must be greater than 0.");
-        }
-
-        var budgets = new Dictionary<string, uint>(StringComparer.Ordinal)
-        {
-            [DevicesBudgetKey] = maxDevices
-        };
-
         return new DriverSupport(
             driver,
-            maxDevices,
-            budgets,
             extraConfigSymbols,
             new SourceRef(file, member));
-    }
-
-    public static FamilyCapacity Max(
-        uint? devices = null,
-        [CallerFilePath] string file = "",
-        [CallerMemberName] string member = "")
-    {
-        var limits = new Dictionary<string, uint>(StringComparer.Ordinal);
-        if (devices is uint d)
-            limits[DevicesBudgetKey] = d;
-        return new FamilyCapacity(Ref, limits, new SourceRef(file, member));
     }
 
     public override IReadOnlyList<IDeviceNode> CompilePlatformDevices(

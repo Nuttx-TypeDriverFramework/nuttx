@@ -28,8 +28,7 @@ public sealed record DriverRef(
     ulong SupportedMasterMask = 0UL,
     bool SupportsPoll = true,
     bool SupportsIrq = true,
-    bool SupportsDma = true,
-    CType? PrivStateType = null)
+    bool SupportsDma = true)
 {
     public CType ConfigType => new($"{Symbol}_config_t", Header);
 
@@ -151,11 +150,6 @@ public interface IDeviceNode
     bool SupportsAlias => Family is not null &&
         !string.Equals(Family.Name, "none", StringComparison.OrdinalIgnoreCase);
     void Validate(ValidationContext ctx);
-}
-
-public interface IValidatedStorageNode
-{
-    bool IsStorageValidated(StorageRequest request);
 }
 
 public interface IHasChildDevices

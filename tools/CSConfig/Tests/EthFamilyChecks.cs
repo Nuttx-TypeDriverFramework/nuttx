@@ -174,8 +174,8 @@ HardwareProfile LoadYtTestBoard(string boardCs, string? derivedCs = null)
               phyHwProps.GetProperty("auto_negotiate").GetProperty("value").GetUInt32() == 1u,
             "V1.3 phy0 DTB encoding mismatch.");
 
-        // Verify typed_firmware.c static ETH device pool & zero custom sections
-        Check(fwC.Contains("g_os_eth_devs[1u]", StringComparison.Ordinal) &&
+        // Verify typed_firmware.c ETH driver/family registration & zero static pools/custom sections
+        Check(!fwC.Contains("g_os_eth_devs", StringComparison.Ordinal) &&
               fwC.Contains("OS_FAMILY_ETH", StringComparison.Ordinal) &&
               fwC.Contains("stm32h7_eth_driver", StringComparison.Ordinal) &&
               fwC.Contains("yt8512h_driver", StringComparison.Ordinal) &&
@@ -427,9 +427,9 @@ HardwareProfile LoadYtTestBoard(string boardCs, string? derivedCs = null)
                 Dtb = DtbPartition.Flash(0x080E0000, 32 * 1024),
                 AlsoSupport =
                 [
-                    Gpio.Support(maxDevices: 1),
-                    Eth.Support(maxDevices: 1),
-                    Yt8512h.Support(maxDevices: 1)
+                    Gpio.Support(),
+                    Eth.Support(),
+                    Yt8512h.Support()
                 ],
                 OptionalAliases =
                 [
@@ -494,7 +494,6 @@ HardwareProfile LoadYtTestBoard(string boardCs, string? derivedCs = null)
 {
     var mergedSupport = EthFamily.Support(
         Eth.DriverRef,
-        maxDevices: 1,
         extraConfigSymbols: ["NET_IGMP"]);
     Check(mergedSupport.ExtraConfigSymbols is not null &&
           mergedSupport.ExtraConfigSymbols.Contains("OS_DMA", StringComparer.Ordinal) &&
@@ -503,8 +502,6 @@ HardwareProfile LoadYtTestBoard(string boardCs, string? derivedCs = null)
 
     var dmaOnlySupport = new DriverSupport(
         Eth.DriverRef,
-        1u,
-        new Dictionary<string, uint>(StringComparer.Ordinal) { [EthFamily.DevicesBudgetKey] = 1u },
         ExtraConfigSymbols: null,
         Source: new SourceRef("EthFamilyChecks.cs", "DmaTransportSupport"),
         RequestedTransports: [TransportMode.Dma]);

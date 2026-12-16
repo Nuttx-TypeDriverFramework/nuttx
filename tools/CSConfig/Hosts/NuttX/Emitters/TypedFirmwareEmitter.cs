@@ -32,7 +32,6 @@ public static class TypedFirmwareEmitter
         ConstantAssertEmitter.EmitAbiAssertions(w);
         ConstantAssertEmitter.EmitConstantAssertions(w, ctx.MainNumericIdents);
         var tableRefs = DecodeTableEmitter.Emit(w, ctx);
-        StaticPoolEmitter.Emit(w, ctx);
         RegistryTableEmitter.EmitFamilies(w, ctx, tableRefs);
         RegistryTableEmitter.EmitMemoryWindowsAndOnChipHeaps(w, ctx);
         RegistryTableEmitter.EmitDriversAndProviders(w, ctx, tableRefs);

@@ -19,7 +19,7 @@ extern "C" {
 
 typedef enum os_usb_dev_phase
 {
-  OS_USB_DEV_PHASE_UNINIT    = 0u, /* Zero-init .bss; sync primitives uninit/destroyed */
+  OS_USB_DEV_PHASE_UNINIT    = 0u, /* Zero-initialized state; sync primitives uninit/destroyed */
   OS_USB_DEV_PHASE_STOPPED   = 1u, /* Registered and parked (clocks gated, no EP0 DMA) */
   OS_USB_DEV_PHASE_STARTING  = 2u, /* connect() in progress: clock -> EP0 DMA -> start */
   OS_USB_DEV_PHASE_CONNECTED = 3u, /* Online: ISR upcalls and non-EP0 transfers enabled */
@@ -28,7 +28,7 @@ typedef enum os_usb_dev_phase
 } os_usb_dev_phase;
 
 _Static_assert(OS_USB_DEV_PHASE_UNINIT == 0u,
-               "OS_USB_DEV_PHASE_UNINIT must match zero-initialized .bss");
+               "OS_USB_DEV_PHASE_UNINIT must match zero-initialized bundle storage");
 _Static_assert(sizeof(os_usb_dev_phase) == 1u ||
                sizeof(os_usb_dev_phase) == 2u ||
                sizeof(os_usb_dev_phase) == 4u,

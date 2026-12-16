@@ -752,59 +752,41 @@ static const os_dtb_field_desc g_block_fam_fields[] =
     g_family_dma_caps_fields, 9u, sizeof(os_family_dma_caps), 0u, 0u }
 };
 
-static _Alignas(32) uint8_t g_test_d2_pool[512];
-static _Alignas(64) uint8_t g_test_uart_only_pool[8192];
-static _Alignas(64) uint8_t g_test_block_bounce_pool[4096];
-static os_uart_dev g_test_uart_devs[2];
-static os_block_dev g_test_block_devs[2];
-static os_device_desc g_test_devices[6];
-static os_resource g_test_resources[24];
-static _Alignas(8) uint8_t g_test_arena[4096];
+static _Alignas(64) uint8_t g_test_d2_sram_arena[8192];
+static _Alignas(64) uint8_t g_test_ro_arena[4096];
 
-static const os_memory_window g_test_windows[] =
-{
-  {
-    .name = "D2_SRAM1",
-    .cpu_base = 0x30000000u,
-    .dma_base = 0x30000000u,
-    .size = 16384u,
-    .master_mask = 0x0Cu,
-    .access = OS_MEMORY_ACCESS_RW,
-    .cache_policy = OS_CACHE_POLICY_NONE,
-    .cache_line_bytes = 32u
-  }
-};
+static os_memory_window g_test_windows[1];
+static os_dma_heap_desc g_test_d2_heaps[1];
+static os_memory_topology g_test_dma_topo;
 
-static const os_storage_pool_desc g_test_storage_pools[] =
+static os_result install_test_dma_topology(void)
 {
-  {
-    .name = "g_test_d2_pool",
-    .memory_domain = "D2_SRAM1",
-    .buffer = g_test_d2_pool,
-    .bytes = sizeof(g_test_d2_pool),
-    .align = 32u,
-    .master_mask = 0x0Cu,
-    .family = OS_FAMILY_NONE
-  },
-  {
-    .name = "g_test_uart_only_pool",
-    .memory_domain = "D2_SRAM1",
-    .buffer = g_test_uart_only_pool,
-    .bytes = sizeof(g_test_uart_only_pool),
-    .align = 64u,
-    .master_mask = 0x0Cu,
-    .family = OS_FAMILY_UART
-  },
-  {
-    .name = "g_test_block_bounce_pool",
-    .memory_domain = "D2_SRAM1",
-    .buffer = g_test_block_bounce_pool,
-    .bytes = sizeof(g_test_block_bounce_pool),
-    .align = 64u,
-    .master_mask = 0x0Cu,
-    .family = OS_FAMILY_BLOCK
-  }
-};
+  memset(g_test_windows, 0, sizeof(g_test_windows));
+  g_test_windows[0].name = "D2_SRAM1";
+  g_test_windows[0].cpu_base = (uintptr_t)g_test_d2_sram_arena;
+  g_test_windows[0].dma_base = (uintptr_t)g_test_d2_sram_arena;
+  g_test_windows[0].size = sizeof(g_test_d2_sram_arena);
+  g_test_windows[0].master_mask = 0x0Cu;
+  g_test_windows[0].access = OS_MEMORY_ACCESS_RW;
+  g_test_windows[0].cache_policy = OS_CACHE_POLICY_NONE;
+  g_test_windows[0].cache_line_bytes = 32u;
+
+  memset(g_test_d2_heaps, 0, sizeof(g_test_d2_heaps));
+  g_test_d2_heaps[0].name = "test_d2_heap";
+  g_test_d2_heaps[0].cpu_base = (uintptr_t)g_test_d2_sram_arena;
+  g_test_d2_heaps[0].dma_base = (uintptr_t)g_test_d2_sram_arena;
+  g_test_d2_heaps[0].size = sizeof(g_test_d2_sram_arena);
+  g_test_d2_heaps[0].master_mask = 0x0Cu;
+  g_test_d2_heaps[0].preference = OS_DMA_HEAP_ONCHIP_FAST;
+  g_test_d2_heaps[0].use_krn_heap = false;
+
+  memset(&g_test_dma_topo, 0, sizeof(g_test_dma_topo));
+  g_test_dma_topo.windows = g_test_windows;
+  g_test_dma_topo.window_count = 1u;
+  g_test_dma_topo.heaps = g_test_d2_heaps;
+  g_test_dma_topo.heap_count = 1u;
+  return os_dma_set_memory_topology(&g_test_dma_topo);
+}
 
 static const os_family_entry g_test_families[] =
 {
@@ -817,9 +799,7 @@ static const os_family_entry g_test_families[] =
     .family_field_count = 7u,
     .flags = OS_FAMILY_FLAG_SESSION_PARKED | OS_FAMILY_FLAG_CONSOLE_CAPABLE,
     .dev_align = _Alignof(os_uart_dev),
-    .dev_pool = (uint8_t *)g_test_uart_devs,
     .dev_stride = sizeof(os_uart_dev),
-    .dev_capacity = 2u,
     .reset = os_uart_family_reset,
     .console_ops = &g_os_uart_console_ops
   },
@@ -832,9 +812,7 @@ static const os_family_entry g_test_families[] =
     .family_field_count = 5u,
     .flags = OS_FAMILY_FLAG_SESSION_PARKED,
     .dev_align = _Alignof(os_block_dev),
-    .dev_pool = (uint8_t *)g_test_block_devs,
     .dev_stride = sizeof(os_block_dev),
-    .dev_capacity = 2u,
     .reset = os_block_family_reset
   },
   {
@@ -846,9 +824,7 @@ static const os_family_entry g_test_families[] =
     .family_field_count = 0u,
     .flags = OS_FAMILY_FLAG_SESSION_PARKED,
     .dev_align = 0u,
-    .dev_pool = NULL,
     .dev_stride = 0u,
-    .dev_capacity = 0u,
     .reset = NULL
   },
   {
@@ -860,9 +836,7 @@ static const os_family_entry g_test_families[] =
     .family_field_count = 0u,
     .flags = 0u,
     .dev_align = 0u,
-    .dev_pool = NULL,
     .dev_stride = 0u,
-    .dev_capacity = 0u,
     .reset = NULL
   }
 };
@@ -1546,6 +1520,10 @@ static uint32_t build_test_dtb(const dtb_mut_opts *opt, uint8_t *out, size_t cap
 static os_platform_boot_desc make_boot_desc(const uint8_t *default_dtb, uint32_t default_sz)
 {
   os_platform_boot_desc bd;
+  if (g_test_windows[0].name == NULL)
+    {
+      (void)install_test_dma_topology();
+    }
   memset(&bd, 0, sizeof(bd));
   bd.drivers = g_test_drivers;
   bd.driver_count = 4u;
@@ -1553,16 +1531,8 @@ static os_platform_boot_desc make_boot_desc(const uint8_t *default_dtb, uint32_t
   bd.provider_count = 4u;
   bd.families = g_test_families;
   bd.family_count = 4u;
-  bd.storage_pools = g_test_storage_pools;
-  bd.storage_pool_count = 3u;
   bd.memory_windows = g_test_windows;
   bd.memory_window_count = 1u;
-  bd.devices = g_test_devices;
-  bd.device_capacity = 4u;
-  bd.resource_pool = g_test_resources;
-  bd.resource_capacity = 24u;
-  bd.config_arena = g_test_arena;
-  bd.config_arena_bytes = sizeof(g_test_arena);
   bd.aliases = g_test_aliases;
   bd.alias_count = 4u;
   bd.system_clock_hz = UINT64_C(550000000);
@@ -1577,6 +1547,8 @@ static void reset_counters(void)
   os_platform_reset();
   os_uart_family_reset();
   os_block_family_reset();
+  os_dma_reset();
+  (void)install_test_dma_topology();
   g_stage0_early_held = g_stage0_early_claim_simulated;
   g_emergency_console_alive = g_stage0_early_claim_simulated;
   g_clk_active_count = g_stage0_early_claim_simulated ? 1 : 0;
@@ -1621,6 +1593,13 @@ static os_result mock_memory_sync_hook(const os_memory_window *windows,
       g_memory_windows_active = false;
       return (os_result){ OS_CONFIG_CONFLICT, OS_DOMAIN_MEMORY, 0u, 0u };
     }
+  {
+    os_result tres = install_test_dma_topology();
+    if (tres.code != OS_OK)
+      {
+        return tres;
+      }
+  }
   g_memory_windows_active = true;
   g_synced_window_count = count;
   return OS_RESULT_OK;
@@ -1639,6 +1618,20 @@ static os_result mock_memory_init_hook(const os_platform_boot_desc *boot_desc)
     {
       return (os_result){ OS_CONFIG_CONFLICT, OS_DOMAIN_MEMORY, 0u, 0u };
     }
+  /* Prior active boot MUST already be torn down before memory_init runs so
+   * unconditional topology/heap re-init succeeds on both cold and hot reboot.
+   */
+  if (os_platform_device_count() != 0u)
+    {
+      return (os_result){ OS_INVALID_CONTEXT, OS_DOMAIN_MEMORY, 0u, 0u };
+    }
+  {
+    os_result tres = install_test_dma_topology();
+    if (tres.code != OS_OK)
+      {
+        return tres;
+      }
+  }
   os_platform_set_memory_sync_hook(mock_memory_sync_hook);
   g_memory_windows_active = true;
   g_synced_window_count = boot_desc->memory_window_count;
@@ -1783,9 +1776,6 @@ typedef struct big_fdt_buf
 
 static big_fdt_buf g_big_fb;
 static uint8_t g_big_dtb[26624];
-static _Alignas(8) uint8_t g_big_arena[24576];
-static os_device_desc g_big_devs[4];
-static os_resource g_big_res[4];
 static uint8_t g_big_payload[16385];
 
 static void bfb_w32(big_fdt_buf *fb, uint32_t v)
@@ -2020,12 +2010,6 @@ static int test_dtb_bytes_and_families_capacity(void)
   bd.driver_count = 1u;
   bd.families = fam33;
   bd.family_count = 32u; /* Exact OS_DTB_MAX_FAMILIES = 32 */
-  bd.devices = g_big_devs;
-  bd.device_capacity = 4u;
-  bd.resource_pool = g_big_res;
-  bd.resource_capacity = 4u;
-  bd.config_arena = g_big_arena;
-  bd.config_arena_bytes = sizeof(g_big_arena);
   memcpy(bd.expected_fingerprint, k_test_fp, OS_DTB_FINGERPRINT_BYTES);
 
   /* 2. Normal 18B CBytes + empty 0B CBytes + 32 families capacity + all 5 USB family names */
@@ -2319,10 +2303,6 @@ static uint32_t build_priv_and_dma_dtb(uint32_t dev_count,
 
 static int test_drv_priv_pool_and_dynamic_caps(void)
 {
-  static struct mock_priv_state priv_pool[2];
-  static os_device_desc pdevs[4];
-  static os_resource pres[80];
-  static _Alignas(8) uint8_t parena[4096];
   static const os_provider_entry pprovs[] =
   {
     { "g_dyn_dma_prov", &g_dyn_dma_prov.base, g_dma_fields, 2u }
@@ -2332,6 +2312,8 @@ static int test_drv_priv_pool_and_dynamic_caps(void)
   uint32_t dtb_len;
   const os_device_desc *d0;
   const os_device_desc *d1;
+  const os_device_desc *d2;
+  const os_device_desc *d3;
   const struct mock_priv_state *st0;
   const struct mock_priv_state *st1;
   uint32_t iter;
@@ -2346,9 +2328,6 @@ static int test_drv_priv_pool_and_dynamic_caps(void)
   drvs[0].driver = &g_mock_priv_drv;
   drvs[0].hw_fields = g_priv_hw_fields;
   drvs[0].hw_field_count = 1u;
-  drvs[0].priv_pool = (uint8_t *)priv_pool;
-  drvs[0].priv_pool_cap = 2u;
-  drvs[0].priv_stride = (uint32_t)sizeof(struct mock_priv_state);
   drvs[0].family = OS_FAMILY_NONE;
 
   memset(&bd, 0, sizeof(bd));
@@ -2356,16 +2335,9 @@ static int test_drv_priv_pool_and_dynamic_caps(void)
   bd.driver_count = 1u;
   bd.providers = pprovs;
   bd.provider_count = 1u;
-  bd.devices = pdevs;
-  bd.device_capacity = 4u;
-  bd.resource_pool = pres;
-  bd.resource_capacity = 80u;
-  bd.config_arena = parena;
-  bd.config_arena_bytes = sizeof(parena);
   memcpy(bd.expected_fingerprint, k_test_fp, OS_DTB_FINGERPRINT_BYTES);
 
-  /* 2. Exact 2-instance priv_pool allocation + zero-init verification */
-  memset(priv_pool, 0xAA, sizeof(priv_pool));
+  /* 2. Dynamic 2-instance drv_priv allocation + alignment + zero-init */
   g_priv_probe_seen = 0u;
   g_priv_was_zeroed = true;
   dtb_len = build_priv_and_dma_dtb(2u, 0u);
@@ -2377,44 +2349,33 @@ static int test_drv_priv_pool_and_dynamic_caps(void)
   d0 = os_platform_find_by_name("pdev0");
   d1 = os_platform_find_by_name("pdev1");
   TEST_CHECK(d0 != NULL && d1 != NULL);
-  TEST_CHECK(d0->drv_priv == (uintptr_t)&priv_pool[0]);
-  TEST_CHECK(d1->drv_priv == (uintptr_t)&priv_pool[1]);
+  TEST_CHECK(d0->drv_priv != 0u && d1->drv_priv != 0u);
+  TEST_CHECK(d0->drv_priv != d1->drv_priv);
+  TEST_CHECK((d0->drv_priv & (_Alignof(struct mock_priv_state) - 1u)) == 0u);
+  TEST_CHECK((d1->drv_priv & (_Alignof(struct mock_priv_state) - 1u)) == 0u);
   st0 = (const struct mock_priv_state *)d0->drv_priv;
   st1 = (const struct mock_priv_state *)d1->drv_priv;
   TEST_CHECK(st0->magic == UINT64_C(0xCAFEBABE000003E8) && st0->instance_id == 1000u && st0->probe_calls == 1u);
   TEST_CHECK(st1->magic == UINT64_C(0xCAFEBABE000003E9) && st1->instance_id == 1001u && st1->probe_calls == 1u);
 
-  /* 3. Capacity overflow: 2 devices with priv_pool_cap == 1 -> OS_NO_MEMORY */
-  drvs[0].priv_pool_cap = 1u;
-  TEST_CHECK(os_platform_boot(g_big_dtb, dtb_len, &bd).code == OS_NO_MEMORY);
-  drvs[0].priv_pool_cap = 2u;
+  /* 3. Dynamic scaling beyond prior static cap (4 instances without any priv_pool!) */
+  g_priv_probe_seen = 0u;
+  g_priv_was_zeroed = true;
+  dtb_len = build_priv_and_dma_dtb(4u, 0u);
+  TEST_CHECK(dtb_len > 0u);
+  TEST_CHECK(os_platform_boot(g_big_dtb, dtb_len, &bd).code == OS_OK);
+  TEST_CHECK(g_priv_probe_seen == 4u && g_priv_was_zeroed);
+  d2 = os_platform_find_by_name("pdev2");
+  d3 = os_platform_find_by_name("pdev3");
+  TEST_CHECK(d2 != NULL && d3 != NULL && d2->drv_priv != 0u && d3->drv_priv != 0u &&
+             d2->drv_priv != d3->drv_priv);
 
-  /* 4. Missing priv_pool (NULL) with priv_size > 0 -> OS_NO_MEMORY */
-  drvs[0].priv_pool = NULL;
-  TEST_CHECK(os_platform_boot(g_big_dtb, dtb_len, &bd).code == OS_NO_MEMORY);
-  drvs[0].priv_pool = (uint8_t *)priv_pool;
-
-  /* 5. priv_stride < priv_size -> OS_CONFIG_CONFLICT */
-  drvs[0].priv_stride = (uint32_t)(sizeof(struct mock_priv_state) - 1u);
-  TEST_CHECK(os_platform_boot(g_big_dtb, dtb_len, &bd).code == OS_CONFIG_CONFLICT);
-  drvs[0].priv_stride = (uint32_t)sizeof(struct mock_priv_state);
-
-  /* 6. Misaligned priv_pool -> OS_ALIGNMENT_ERROR */
-  drvs[0].priv_pool = (uint8_t *)priv_pool + 1u;
-  TEST_CHECK(os_platform_boot(g_big_dtb, dtb_len, &bd).code == OS_ALIGNMENT_ERROR);
-  drvs[0].priv_pool = (uint8_t *)priv_pool;
-
-  /* 7. Misaligned priv_stride -> OS_ALIGNMENT_ERROR */
-  drvs[0].priv_stride = (uint32_t)(sizeof(struct mock_priv_state) + 1u);
-  TEST_CHECK(os_platform_boot(g_big_dtb, dtb_len, &bd).code == OS_ALIGNMENT_ERROR);
-  drvs[0].priv_stride = (uint32_t)sizeof(struct mock_priv_state);
-
-  /* 8. Zero priv_align in driver -> OS_ALIGNMENT_ERROR */
+  /* 4. Zero priv_align in driver -> OS_ALIGNMENT_ERROR */
   drvs[0].driver = &g_bad_align_priv_drv;
   TEST_CHECK(os_platform_boot(g_big_dtb, dtb_len, &bd).code == OS_ALIGNMENT_ERROR);
   drvs[0].driver = &g_mock_priv_drv;
 
-  /* 9. Dynamic DMA binding table > 64 streams (70 DMA resources across 2 devices!) */
+  /* 5. Dynamic DMA binding table > 64 streams (70 DMA resources across 2 devices!) */
   g_dyn_dma_reserved_count = 0u;
   dtb_len = build_priv_and_dma_dtb(2u, 35u);
   TEST_CHECK(dtb_len > 0u);
@@ -2430,15 +2391,15 @@ static int test_drv_priv_pool_and_dynamic_caps(void)
   os_platform_reset();
   TEST_CHECK(g_dyn_dma_reserved_count == 0u);
 
-  /* 10. Repeated decode/boot cycles (both success & failure) -> 0 ASan leaks */
+  /* 6. Repeated decode/boot cycles (both success & failure) -> 0 ASan leaks */
   for (iter = 0u; iter < 12u; iter++)
     {
       TEST_CHECK(os_platform_boot(g_big_dtb, dtb_len, &bd).code == OS_OK);
       TEST_CHECK(g_dyn_dma_reserved_count == 70u);
-      drvs[0].priv_pool_cap = 1u;
-      TEST_CHECK(os_platform_boot(g_big_dtb, dtb_len, &bd).code == OS_NO_MEMORY);
+      drvs[0].driver = &g_bad_align_priv_drv;
+      TEST_CHECK(os_platform_boot(g_big_dtb, dtb_len, &bd).code == OS_ALIGNMENT_ERROR);
       TEST_CHECK(g_dyn_dma_reserved_count == 0u);
-      drvs[0].priv_pool_cap = 2u;
+      drvs[0].driver = &g_mock_priv_drv;
     }
 
   os_platform_reset();
@@ -2600,12 +2561,6 @@ static int test_scalar_cell_array_decoding(void)
   memset(&bd, 0, sizeof(bd));
   bd.drivers = sarr_drivers;
   bd.driver_count = 1u;
-  bd.devices = g_big_devs;
-  bd.device_capacity = 4u;
-  bd.resource_pool = g_big_res;
-  bd.resource_capacity = 4u;
-  bd.config_arena = g_big_arena;
-  bd.config_arena_bytes = sizeof(g_big_arena);
   bd.system_clock_hz = 100000000ULL;
   memcpy(bd.expected_fingerprint, k_test_fp, OS_DTB_FINGERPRINT_BYTES);
 
@@ -2877,12 +2832,6 @@ static int test_scalar_cell_array_extended(void)
   memset(&bd, 0, sizeof(bd));
   bd.drivers = ext_drivers;
   bd.driver_count = 1u;
-  bd.devices = g_big_devs;
-  bd.device_capacity = 4u;
-  bd.resource_pool = g_big_res;
-  bd.resource_capacity = 4u;
-  bd.config_arena = g_big_arena;
-  bd.config_arena_bytes = sizeof(g_big_arena);
   bd.system_clock_hz = 100000000ULL;
   memcpy(bd.expected_fingerprint, k_test_fp, OS_DTB_FINGERPRINT_BYTES);
 
@@ -3064,7 +3013,7 @@ static os_result w6_gate_mem_sync(const os_memory_window *wins, uint32_t count)
   (void)wins;
   (void)count;
   w6_wait_gate(2);
-  return OS_RESULT_OK;
+  return install_test_dma_topology();
 }
 
 static os_result w6_gate_console(void)
@@ -3272,6 +3221,7 @@ static int test_w6_boot_2_metadata_concurrency_and_resolve_order(void)
     {
       TEST_CHECK(os_platform_boot(dtb_buf, dtb_len, &bd).code == OS_OK);
       os_platform_reset();
+      TEST_CHECK(install_test_dma_topology().code == OS_OK);
     }
   atomic_store_explicit(&g_w6_meta_stop, 1, memory_order_release);
   w6_thread_join(r0);
@@ -3388,9 +3338,6 @@ static int test_w6_boot_3_dma_reserve_toctou_and_tls_ecanceled(void)
 {
   static fdt_buf fb;
   static uint8_t blob[4096];
-  static os_device_desc devs[2];
-  static os_resource res_pool[4];
-  static _Alignas(8) uint8_t arena[1024];
   static const os_provider_entry provs[] =
   {
     { "g_w6_idem_dma_prov", &g_w6_idem_dma_prov.base, g_w6_dma_cfg_fields, 1u }
@@ -3407,7 +3354,13 @@ static int test_w6_boot_3_dma_reserve_toctou_and_tls_ecanceled(void)
   };
   static const os_family_entry fams[] =
   {
-    { "spi", OS_FAMILY_SPI, 0u, 1u, NULL, 0u, OS_FAMILY_FLAG_SESSION_PARKED, 0u, NULL, 0u, 0u, NULL, NULL, NULL, NULL }
+    {
+      .name = "spi",
+      .family = OS_FAMILY_SPI,
+      .family_config_size = 0u,
+      .family_config_align = 1u,
+      .flags = OS_FAMILY_FLAG_SESSION_PARKED
+    }
   };
   os_platform_boot_desc bd;
   uint32_t blen;
@@ -3465,9 +3418,6 @@ static int test_w6_boot_3_dma_reserve_toctou_and_tls_ecanceled(void)
   bd.drivers = drvs; bd.driver_count = 1u;
   bd.providers = provs; bd.provider_count = 1u;
   bd.families = fams; bd.family_count = 1u;
-  bd.devices = devs; bd.device_capacity = 2u;
-  bd.resource_pool = res_pool; bd.resource_capacity = 4u;
-  bd.config_arena = arena; bd.config_arena_bytes = sizeof(arena);
   memcpy(bd.expected_fingerprint, k_test_fp, OS_DTB_FINGERPRINT_BYTES);
 
   atomic_store(&g_w6_dma_stall_armed, false);
@@ -3577,19 +3527,6 @@ static const os_dtb_field_desc g_w6_cc_fields[] =
   { "pin_flags", OS_DTB_FIELD_ARRAY_U32, offsetof(struct w6_cc_cfg, pin_flags), sizeof(const uint32_t *), NULL, 0u, 4u, 8u, 0u },
   { "pin_count", OS_DTB_FIELD_U32, offsetof(struct w6_cc_cfg, pin_count), 4u, NULL, 0u, 0u, 0u, 0u }
 };
-
-struct w6_priv_stub
-{
-  uint64_t word;
-};
-
-static os_result w6_priv_probe(const os_device_desc *dev, const struct w6_noop_hw_cfg *cfg)
-{
-  (void)dev;
-  (void)cfg;
-  return OS_RESULT_OK;
-}
-OS_DRIVER_WITH_PRIV(g_w6_priv_drv, struct w6_noop_hw_cfg, struct w6_priv_stub, w6_priv_probe);
 
 static uint32_t w6_build_strict_dtb(int inject_case, uint8_t *out, size_t cap)
 {
@@ -3710,9 +3647,6 @@ static int test_w6_boot_4_wrap_single_crc_strict_schema_and_companion_count(void
 {
   static uint8_t dtb_buf[16384];
   static uint8_t part_buf[16384];
-  static os_device_desc devs[2];
-  static os_resource rpool[4];
-  static _Alignas(8) uint8_t arena[1024];
   dtb_mut_opts opts;
   uint32_t dtb_len;
   uint32_t crc_off;
@@ -3729,97 +3663,14 @@ static int test_w6_boot_4_wrap_single_crc_strict_schema_and_companion_count(void
   TEST_CHECK(dtb_len > 40u);
   bd = make_boot_desc(dtb_buf, dtb_len);
 
-  /* 4a. High-address pointer / alignment / pool wraparound rejections (zero deref) */
+  /* 4a. High-address pointer / aliases table wraparound rejections (zero deref) */
   TEST_CHECK(!os_dtb_valid((const uint8_t *)(uintptr_t)(UINTPTR_MAX - 16u), 64u, k_test_fp));
 
   {
     os_platform_boot_desc wbd = bd;
-    wbd.config_arena = (uint8_t *)(uintptr_t)(UINTPTR_MAX - 4u);
-    wbd.config_arena_bytes = 64u;
-    TEST_CHECK(os_platform_boot(dtb_buf, dtb_len, &wbd).code == OS_NO_MEMORY);
-
-    wbd = bd;
-    wbd.devices = (os_device_desc *)(uintptr_t)(UINTPTR_MAX - 8u);
-    wbd.device_capacity = 4u;
-    TEST_CHECK(os_platform_boot(dtb_buf, dtb_len, &wbd).code == OS_NO_MEMORY);
-
-    wbd = bd;
-    wbd.resource_pool = (os_resource *)(uintptr_t)(UINTPTR_MAX - 8u);
-    wbd.resource_capacity = 4u;
-    TEST_CHECK(os_platform_boot(dtb_buf, dtb_len, &wbd).code == OS_NO_MEMORY);
-
-    wbd = bd;
     wbd.aliases = (os_alias_entry *)(uintptr_t)(UINTPTR_MAX - 8u);
     wbd.alias_count = 2u;
     TEST_CHECK(os_platform_boot(dtb_buf, dtb_len, &wbd).code == OS_NO_MEMORY);
-  }
-
-  /* allocate_storage_slice wrap: (i) range wrap, (ii) alignment wrap cur_addr + (align-1) */
-  {
-    os_storage_pool_desc wrap_pools[2];
-    os_platform_boot_desc wbd = bd;
-
-    memset(wrap_pools, 0, sizeof(wrap_pools));
-    wrap_pools[0].name = "wrap_range";
-    wrap_pools[0].memory_domain = "D2_SRAM1";
-    wrap_pools[0].buffer = (uint8_t *)(uintptr_t)(UINTPTR_MAX - 3u);
-    wrap_pools[0].bytes = 1024u;
-    wrap_pools[0].align = 32u;
-    wrap_pools[0].family = OS_FAMILY_NONE;
-
-    /* base + bytes == UINTPTR_MAX (no range wrap), but align=32 wraps cur_addr + 31! */
-    wrap_pools[1].name = "wrap_align";
-    wrap_pools[1].memory_domain = "D2_SRAM1";
-    wrap_pools[1].buffer = (uint8_t *)(uintptr_t)(UINTPTR_MAX - 15u);
-    wrap_pools[1].bytes = 15u;
-    wrap_pools[1].align = 1u;
-    wrap_pools[1].family = OS_FAMILY_NONE;
-
-    wbd.storage_pools = wrap_pools;
-    wbd.storage_pool_count = 2u;
-    reset_counters();
-    TEST_CHECK(os_platform_boot(dtb_buf, dtb_len, &wbd).code == OS_NO_MEMORY);
-  }
-
-  /* fam_entry->dev_pool & drv_entry->priv_pool high-address wraparound */
-  {
-    os_family_entry wrap_fams[4];
-    os_platform_boot_desc wbd = bd;
-    memcpy(wrap_fams, g_test_families, sizeof(g_test_families));
-    wrap_fams[0].dev_pool =
-      (uint8_t *)((uintptr_t)(UINTPTR_MAX - 7u) &
-                  ~(uintptr_t)(_Alignof(os_uart_dev) - 1u));
-    wrap_fams[0].dev_stride = 64u;
-    wrap_fams[0].dev_capacity = 2u;
-    wbd.families = wrap_fams;
-    reset_counters();
-    TEST_CHECK(os_platform_boot(dtb_buf, dtb_len, &wbd).code == OS_NO_MEMORY);
-  }
-  {
-    const os_driver_entry pdrv[] =
-    {
-      {
-        .compatible = "test,w6-noop",
-        .driver = &g_w6_priv_drv,
-        .hw_fields = g_w6_noop_hw_fields,
-        .hw_field_count = 1u,
-        .priv_pool = (uint8_t *)((uintptr_t)(UINTPTR_MAX - 7u) & ~(uintptr_t)7u),
-        .priv_pool_cap = 2u,
-        .priv_stride = 64u,
-        .family = OS_FAMILY_NONE
-      }
-    };
-    os_platform_boot_desc pbd;
-    uint32_t plen = w6_build_strict_dtb(0, part_buf, sizeof(part_buf));
-    memset(&pbd, 0, sizeof(pbd));
-    pbd.drivers = pdrv; pbd.driver_count = 1u;
-    pbd.providers = g_test_providers; pbd.provider_count = 1u;
-    pbd.devices = devs; pbd.device_capacity = 2u;
-    pbd.resource_pool = rpool; pbd.resource_capacity = 4u;
-    pbd.config_arena = arena; pbd.config_arena_bytes = sizeof(arena);
-    memcpy(pbd.expected_fingerprint, k_test_fp, OS_DTB_FINGERPRINT_BYTES);
-    reset_counters();
-    TEST_CHECK(os_platform_boot(part_buf, plen, &pbd).code == OS_NO_MEMORY);
   }
 
   /* Truncated FDT_PROP with prop_len = 0xFFFFFFFCu (would wrap 32-bit padded add!) */
@@ -3912,9 +3763,6 @@ static int test_w6_boot_4_wrap_single_crc_strict_schema_and_companion_count(void
     memset(&sbd, 0, sizeof(sbd));
     sbd.drivers = sdrvs; sbd.driver_count = 1u;
     sbd.providers = g_test_providers; sbd.provider_count = 1u;
-    sbd.devices = devs; sbd.device_capacity = 2u;
-    sbd.resource_pool = rpool; sbd.resource_capacity = 4u;
-    sbd.config_arena = arena; sbd.config_arena_bytes = sizeof(arena);
     memcpy(sbd.expected_fingerprint, k_test_fp, OS_DTB_FINGERPRINT_BYTES);
 
     for (c = 0; c <= 14; c++)
@@ -3956,9 +3804,6 @@ static int test_w6_boot_4_wrap_single_crc_strict_schema_and_companion_count(void
 
     memset(&cbd, 0, sizeof(cbd));
     cbd.drivers = cdrvs; cbd.driver_count = 1u;
-    cbd.devices = devs; cbd.device_capacity = 2u;
-    cbd.resource_pool = rpool; cbd.resource_capacity = 4u;
-    cbd.config_arena = arena; cbd.config_arena_bytes = sizeof(arena);
     memcpy(cbd.expected_fingerprint, k_test_fp, OS_DTB_FINGERPRINT_BYTES);
 
     /* Valid: retry_count=7 unrelated to channels(2); pin_count=2 matches pins(2), not pin_flags(4) */
@@ -3980,6 +3825,510 @@ static int test_w6_boot_4_wrap_single_crc_strict_schema_and_companion_count(void
   }
 
   reset_counters();
+  return 0;
+}
+
+/* =========================================================================
+ * Unified Dynamic DTB Bundle & pre_alloc_mem_sync Contract Tests
+ * ========================================================================= */
+
+struct dyn_sref_hw_cfg
+{
+  uint8_t *buf;
+};
+
+static uint8_t *g_dyn_sref_captured_buf;
+static uint32_t g_dyn_sync_calls;
+static bool g_dyn_sync_fail_next;
+static bool g_dyn_sync_saw_zero_probes;
+static bool g_dyn_sync_topo_ok;
+static os_memory_window g_dyn_wins[3];
+static os_dma_heap_desc g_dyn_heaps[1];
+static os_memory_topology g_dyn_topo;
+static _Alignas(64) uint8_t g_dyn_noheap_arena[4096];
+
+static os_result dyn_sref_probe(const os_device_desc *dev,
+                                const struct dyn_sref_hw_cfg *cfg)
+{
+  (void)dev;
+  g_dyn_sref_captured_buf = cfg->buf;
+  g_probe_count++;
+  return OS_RESULT_OK;
+}
+
+OS_DRIVER(g_dyn_sref_drv, struct dyn_sref_hw_cfg, dyn_sref_probe);
+
+static const os_dtb_field_desc g_dyn_sref_fields[] =
+{
+  { "buf", OS_DTB_FIELD_REF_STORAGE, offsetof(struct dyn_sref_hw_cfg, buf),
+    sizeof(uint8_t *), NULL, 0u, 0u, 0u, 0u }
+};
+
+static os_result dyn_install_multi_win_topo(void)
+{
+  memset(g_dyn_wins, 0, sizeof(g_dyn_wins));
+  g_dyn_wins[0].name = "D2_SRAM1";
+  g_dyn_wins[0].cpu_base = (uintptr_t)g_test_d2_sram_arena;
+  g_dyn_wins[0].dma_base = (uintptr_t)g_test_d2_sram_arena;
+  g_dyn_wins[0].size = sizeof(g_test_d2_sram_arena);
+  g_dyn_wins[0].master_mask = 0x0Cu;
+  g_dyn_wins[0].access = OS_MEMORY_ACCESS_RW;
+  g_dyn_wins[0].cache_policy = OS_CACHE_POLICY_NONE;
+  g_dyn_wins[0].cache_line_bytes = 32u;
+
+  g_dyn_wins[1].name = "NO_HEAP_WIN";
+  g_dyn_wins[1].cpu_base = (uintptr_t)g_dyn_noheap_arena;
+  g_dyn_wins[1].dma_base = (uintptr_t)g_dyn_noheap_arena;
+  g_dyn_wins[1].size = sizeof(g_dyn_noheap_arena);
+  g_dyn_wins[1].master_mask = 0x0Cu;
+  g_dyn_wins[1].access = OS_MEMORY_ACCESS_RW;
+  g_dyn_wins[1].cache_policy = OS_CACHE_POLICY_NONE;
+  g_dyn_wins[1].cache_line_bytes = 32u;
+
+  g_dyn_wins[2].name = "RO_FLASH";
+  g_dyn_wins[2].cpu_base = (uintptr_t)g_test_ro_arena;
+  g_dyn_wins[2].dma_base = (uintptr_t)g_test_ro_arena;
+  g_dyn_wins[2].size = sizeof(g_test_ro_arena);
+  g_dyn_wins[2].master_mask = 0x0Cu;
+  g_dyn_wins[2].access = OS_MEMORY_ACCESS_READ;
+  g_dyn_wins[2].cache_policy = OS_CACHE_POLICY_NONE;
+  g_dyn_wins[2].cache_line_bytes = 32u;
+
+  memset(g_dyn_heaps, 0, sizeof(g_dyn_heaps));
+  g_dyn_heaps[0].name = "dyn_d2_heap";
+  g_dyn_heaps[0].cpu_base = (uintptr_t)g_test_d2_sram_arena;
+  g_dyn_heaps[0].dma_base = (uintptr_t)g_test_d2_sram_arena;
+  g_dyn_heaps[0].size = sizeof(g_test_d2_sram_arena);
+  g_dyn_heaps[0].master_mask = 0x0Cu;
+  g_dyn_heaps[0].preference = OS_DMA_HEAP_ONCHIP_FAST;
+  g_dyn_heaps[0].use_krn_heap = false;
+
+  memset(&g_dyn_topo, 0, sizeof(g_dyn_topo));
+  g_dyn_topo.windows = g_dyn_wins;
+  g_dyn_topo.window_count = 3u;
+  g_dyn_topo.heaps = g_dyn_heaps;
+  g_dyn_topo.heap_count = 1u;
+  return os_dma_set_memory_topology(&g_dyn_topo);
+}
+
+static os_result dyn_pre_alloc_mem_sync_hook(const os_memory_window *windows,
+                                             uint32_t count)
+{
+  os_result res;
+  (void)windows;
+  (void)count;
+  g_dyn_sync_calls++;
+  g_dyn_sync_saw_zero_probes = (g_probe_count == 0u);
+  if (g_dyn_sync_fail_next)
+    {
+      g_dyn_sync_fail_next = false;
+      return (os_result){ OS_CONFIG_CONFLICT, OS_DOMAIN_MEMORY, 0u, 0u };
+    }
+  res = dyn_install_multi_win_topo();
+  g_dyn_sync_topo_ok = (res.code == OS_OK);
+  return res;
+}
+
+static uint32_t g_dyn_init_calls = 0u;
+static bool     g_dyn_init_saw_zero_devs = false;
+static bool     g_dyn_init_base_topo_ok = false;
+
+static os_result dyn_boot_late_mem_init_hook(const os_platform_boot_desc *boot_desc)
+{
+  os_memory_topology base_only;
+  os_result res;
+  (void)boot_desc;
+
+  g_dyn_init_calls++;
+  g_dyn_init_saw_zero_devs = (os_platform_device_count() == 0u);
+
+  /* Mirror stm32h7_memory_initialize(): install base topology (zero derived
+   * heaps — fails with OS_BUSY if prior D2_SRAM1 CRefStorage slices were not
+   * torn down before mem_init_fn!) then re-add the D2_SRAM1 derived heap.
+   */
+  base_only = g_dyn_topo;
+  base_only.heaps = NULL;
+  base_only.heap_count = 0u;
+  res = os_dma_set_memory_topology(&base_only);
+  g_dyn_init_base_topo_ok = (res.code == OS_OK);
+  if (res.code != OS_OK)
+    {
+      return res;
+    }
+  res = os_dma_register_heap(&g_dyn_heaps[0]);
+  if (res.code != OS_OK)
+    {
+      return res;
+    }
+  os_platform_set_memory_sync_hook(dyn_pre_alloc_mem_sync_hook);
+  return OS_RESULT_OK;
+}
+
+static uint32_t build_dyn_sref_dtb(const char *domain,
+                                   uint32_t bytes,
+                                   uint32_t align,
+                                   bool omit_req_alias,
+                                   uint8_t *out,
+                                   size_t cap)
+{
+  static fdt_buf fb;
+  memset(&fb, 0, sizeof(fb));
+  fb_begin(&fb, "");
+  fb_prop_u32(&fb, "format-version", OS_DTB_FORMAT_VERSION);
+  fb.crc_sblk_off = (uint32_t)(fb.slen + 12u);
+  fb_prop_u32(&fb, "crc32", 0u);
+  fb.fp_sblk_off = (uint32_t)(fb.slen + 12u);
+  fb_prop_bytes(&fb, "firmware-fingerprint", k_test_fp, OS_DTB_FINGERPRINT_BYTES);
+  fb_prop_str(&fb, "board", "dyn-bundle-board");
+
+  fb_begin(&fb, "memory-windows");
+  fb_prop_u32(&fb, "count", 1u);
+  fb_begin(&fb, "item-0");
+  fb_prop_str(&fb, "name", "D2_SRAM1");
+  fb_prop_u64(&fb, "cpu-base", (uint64_t)(uintptr_t)g_test_d2_sram_arena);
+  fb_prop_u64(&fb, "dma-base", (uint64_t)(uintptr_t)g_test_d2_sram_arena);
+  fb_prop_u64(&fb, "size", (uint64_t)sizeof(g_test_d2_sram_arena));
+  fb_prop_u64(&fb, "master-mask", UINT64_C(0x0C));
+  fb_prop_u32(&fb, "access", OS_MEMORY_ACCESS_RW);
+  fb_prop_u32(&fb, "cache-policy", OS_CACHE_POLICY_NONE);
+  fb_prop_u32(&fb, "cache-line-bytes", 32u);
+  fb_end(&fb);
+  fb_end(&fb);
+
+  fb_begin(&fb, "chosen");
+  fb_end(&fb);
+
+  fb_begin(&fb, "aliases");
+  fb_prop_str(&fb, "opt_a", "sref0");
+  if (!omit_req_alias)
+    {
+      fb_prop_str(&fb, "req_a", "sref0");
+    }
+  fb_end(&fb);
+
+  fb_begin(&fb, "providers");
+  fb_prop_u32(&fb, "count", 0u);
+  fb_end(&fb);
+
+  fb_begin(&fb, "devices");
+  fb_prop_u32(&fb, "count", 1u);
+  fb_begin(&fb, "sref0");
+  fb_prop_u32(&fb, "phandle", 10u);
+  fb_prop_str(&fb, "compatible", "test,dyn-sref");
+  fb_prop_str(&fb, "family", "none");
+  fb_prop_u32(&fb, "init-level", OS_INIT_LEVEL_BUS);
+  fb_begin(&fb, "resources");
+  fb_prop_u32(&fb, "count", 0u);
+  fb_end(&fb);
+  fb_begin(&fb, "hw-config");
+  fb_begin(&fb, "buf");
+  fb_prop_str(&fb, "storage-name", "sref0_buf");
+  fb_prop_u32(&fb, "bytes", bytes);
+  fb_prop_u32(&fb, "align", align);
+  if (domain != NULL)
+    {
+      fb_prop_str(&fb, "memory-domain", domain);
+    }
+  fb_end(&fb);
+  fb_end(&fb);
+  fb_end(&fb);
+  fb_end(&fb);
+
+  fb_end(&fb);
+  fb_w32(&fb, FDT_END);
+  return finalize_fdt(&fb, out, cap, NULL, NULL);
+}
+
+static int test_unified_dynamic_dtb_bundle_contracts(void)
+{
+  static uint8_t dtb_ok[4096];
+  static uint8_t dtb_bad[4096];
+  static const os_driver_entry drvs[] =
+  {
+    {
+      .compatible = "test,dyn-sref",
+      .driver = &g_dyn_sref_drv,
+      .hw_fields = g_dyn_sref_fields,
+      .hw_field_count = 1u,
+      .family = OS_FAMILY_NONE
+    }
+  };
+  os_alias_entry aliases[2];
+  os_platform_boot_desc bd;
+  uint32_t ok_len;
+  uint32_t bad_len;
+
+  w6_clear_all_hooks();
+  os_platform_reset();
+  os_dma_reset();
+
+  memset(aliases, 0, sizeof(aliases));
+  aliases[0].alias = "opt_a";
+  aliases[0].family = OS_FAMILY_NONE;
+  aliases[0].optional = true;
+  aliases[1].alias = "req_a";
+  aliases[1].family = OS_FAMILY_NONE;
+  aliases[1].optional = false;
+
+  ok_len = build_dyn_sref_dtb("D2_SRAM1", 256u, 64u, false, dtb_ok, sizeof(dtb_ok));
+  TEST_CHECK(ok_len > 40u);
+
+  memset(&bd, 0, sizeof(bd));
+  bd.drivers = drvs;
+  bd.driver_count = 1u;
+  bd.aliases = aliases;
+  bd.alias_count = 2u;
+  bd.default_dtb = dtb_ok;
+  bd.default_dtb_size = ok_len;
+  memcpy(bd.expected_fingerprint, k_test_fp, OS_DTB_FINGERPRINT_BYTES);
+
+  /* 1. pre_alloc_mem_sync runs AFTER /memory-windows and STRICTLY BEFORE /devices
+   *    while DMA alloc_count == 0 (starting from zero DMA topology!).
+   */
+  g_dyn_sync_calls = 0u;
+  g_dyn_sync_fail_next = false;
+  g_dyn_sync_saw_zero_probes = false;
+  g_dyn_sync_topo_ok = false;
+  g_dyn_sref_captured_buf = NULL;
+  g_probe_count = 0u;
+  os_platform_set_memory_sync_hook(dyn_pre_alloc_mem_sync_hook);
+  TEST_CHECK(os_platform_boot(dtb_ok, ok_len, &bd).code == OS_OK);
+  TEST_CHECK(g_dyn_sync_calls == 1u && g_dyn_sync_saw_zero_probes && g_dyn_sync_topo_ok);
+  TEST_CHECK(g_dyn_sref_captured_buf != NULL);
+  TEST_CHECK((((uintptr_t)g_dyn_sref_captured_buf) & 63u) == 0u);
+  TEST_CHECK((uintptr_t)g_dyn_sref_captured_buf >= (uintptr_t)g_test_d2_sram_arena &&
+             (uintptr_t)g_dyn_sref_captured_buf + 256u <=
+             (uintptr_t)g_test_d2_sram_arena + sizeof(g_test_d2_sram_arena));
+  /* Active DMA slice blocks retiring dyn_d2_heap while booted (alloc_count > 0) */
+  {
+    os_memory_topology no_heap_topo = g_dyn_topo;
+    no_heap_topo.heaps = NULL;
+    no_heap_topo.heap_count = 0u;
+    TEST_CHECK(os_dma_set_memory_topology(&no_heap_topo).code == OS_BUSY);
+  }
+
+  /* 2. Hot-reboot without manual reset: teardown frees prior DMA slices BEFORE
+   *    os_dma_reset_heaps(), then pre_alloc_mem_sync restores DMA heaps cleanly.
+   */
+  g_probe_count = 0u;
+  g_dyn_sync_topo_ok = false;
+  TEST_CHECK(os_platform_boot(dtb_ok, ok_len, &bd).code == OS_OK);
+  TEST_CHECK(g_dyn_sync_calls == 2u && g_dyn_sync_saw_zero_probes && g_dyn_sync_topo_ok);
+
+  /* Explicit os_platform_reset() + os_dma_reset_heaps() followed by reboot */
+  os_platform_reset();
+  os_dma_reset_heaps();
+  g_probe_count = 0u;
+  g_dyn_sync_topo_ok = false;
+  TEST_CHECK(os_platform_boot(dtb_ok, ok_len, &bd).code == OS_OK);
+  TEST_CHECK(g_dyn_sync_calls == 3u && g_dyn_sync_topo_ok);
+
+  /* 3a. mem_sync_fn failure on partition DTB cleanly falls back to default_dtb */
+  os_platform_reset();
+  g_dyn_sync_fail_next = true;
+  TEST_CHECK(os_platform_boot_partition(dtb_ok, ok_len, &bd).code == OS_OK);
+  TEST_CHECK((os_platform_get_boot_flags() & OS_BOOT_FLAG_FALLBACK_DTB) != 0u);
+  TEST_CHECK(aliases[0].target != NULL && aliases[1].target != NULL);
+
+  /* 3b. Failure AFTER /devices allocated DMA CRefStorage & bound opt_a alias
+   *     (missing required alias req_a) MUST roll back:
+   *     - zero dangling aliases[].target pointers
+   *     - DMA alloc_count == 0 (os_dma_set_memory_topology succeeds!)
+   *     - os_platform_boot_partition falls back cleanly to default_dtb
+   */
+  bad_len = build_dyn_sref_dtb("D2_SRAM1", 256u, 64u, true, dtb_bad, sizeof(dtb_bad));
+  TEST_CHECK(bad_len > 40u);
+  TEST_CHECK(os_platform_boot(dtb_bad, bad_len, &bd).code == OS_NOT_FOUND);
+  TEST_CHECK(aliases[0].target == NULL && aliases[1].target == NULL);
+  {
+    os_memory_topology no_heap_topo = g_dyn_topo;
+    no_heap_topo.heaps = NULL;
+    no_heap_topo.heap_count = 0u;
+    TEST_CHECK(os_dma_set_memory_topology(&no_heap_topo).code == OS_OK);
+  }
+  TEST_CHECK(dyn_install_multi_win_topo().code == OS_OK);
+
+  TEST_CHECK(os_platform_boot_partition(dtb_bad, bad_len, &bd).code == OS_OK);
+  TEST_CHECK((os_platform_get_boot_flags() & OS_BOOT_FLAG_FALLBACK_DTB) != 0u);
+  TEST_CHECK(aliases[0].target != NULL && aliases[1].target != NULL);
+
+  /* 4. Omitted memory-domain CRefStorage:
+   *    (a) With live DMA topology -> allocates from Tier-0 ONCHIP_FAST DMA heap
+   *        (is_dma_alloc == true: blocks topology swap while active, freed on reset)
+   *    (b) Without live DMA topology (NULL) -> allocates from os_typed_zalloc_aligned
+   */
+  os_platform_set_memory_sync_hook(NULL);
+  os_platform_reset();
+  os_dma_reset();
+  TEST_CHECK(dyn_install_multi_win_topo().code == OS_OK);
+
+  bad_len = build_dyn_sref_dtb(NULL, 192u, 32u, false, dtb_bad, sizeof(dtb_bad));
+  TEST_CHECK(bad_len > 40u);
+  g_dyn_sref_captured_buf = NULL;
+  TEST_CHECK(os_platform_boot(dtb_bad, bad_len, &bd).code == OS_OK);
+  TEST_CHECK(g_dyn_sref_captured_buf != NULL);
+  TEST_CHECK((((uintptr_t)g_dyn_sref_captured_buf) & 31u) == 0u);
+  TEST_CHECK((uintptr_t)g_dyn_sref_captured_buf >= (uintptr_t)g_test_d2_sram_arena &&
+             (uintptr_t)g_dyn_sref_captured_buf + 192u <=
+             (uintptr_t)g_test_d2_sram_arena + sizeof(g_test_d2_sram_arena));
+  {
+    os_memory_topology no_heap_topo = g_dyn_topo;
+    no_heap_topo.heaps = NULL;
+    no_heap_topo.heap_count = 0u;
+    TEST_CHECK(os_dma_set_memory_topology(&no_heap_topo).code == OS_BUSY);
+    os_platform_reset();
+    TEST_CHECK(os_dma_set_memory_topology(&no_heap_topo).code == OS_OK);
+  }
+
+  /* (b) Without live DMA topology -> primary RAM fallback */
+  os_dma_reset();
+  TEST_CHECK(os_dma_get_memory_topology() == NULL);
+  g_dyn_sref_captured_buf = NULL;
+  TEST_CHECK(os_platform_boot(dtb_bad, bad_len, &bd).code == OS_OK);
+  TEST_CHECK(g_dyn_sref_captured_buf != NULL);
+  TEST_CHECK((((uintptr_t)g_dyn_sref_captured_buf) & 31u) == 0u);
+  memset(g_dyn_sref_captured_buf, 0x5A, 192u);
+  os_platform_reset();
+
+  /* 5. Explicit memory-domain CRefStorage fail-closed contracts:
+   *    (a) Live DMA topology absent -> OS_DMA_UNREACHABLE
+   *    (b) Live RW window with no covering DMA heap -> OS_DMA_UNREACHABLE
+   *    (c) Live read-only window -> OS_PERMISSION_DENIED
+   */
+  os_dma_reset();
+  TEST_CHECK(os_platform_boot(dtb_ok, ok_len, &bd).code == OS_DMA_UNREACHABLE);
+
+  TEST_CHECK(dyn_install_multi_win_topo().code == OS_OK);
+  bad_len = build_dyn_sref_dtb("NO_HEAP_WIN", 128u, 32u, false, dtb_bad, sizeof(dtb_bad));
+  TEST_CHECK(bad_len > 40u);
+  TEST_CHECK(os_platform_boot(dtb_bad, bad_len, &bd).code == OS_DMA_UNREACHABLE);
+
+  bad_len = build_dyn_sref_dtb("RO_FLASH", 128u, 32u, false, dtb_bad, sizeof(dtb_bad));
+  TEST_CHECK(bad_len > 40u);
+  TEST_CHECK(os_platform_boot(dtb_bad, bad_len, &bd).code == OS_PERMISSION_DENIED);
+
+  /* 6. [F1] Hot re-boot via os_platform_boot_late() with active derived-heap
+   *    CRefStorage slice MUST tear down prior devices & DMA allocations
+   *    STRICTLY BEFORE calling mem_init_fn (so base topology reset + MPU
+   *    reprogramming succeeds with OS_OK instead of OS_BUSY).
+   */
+  os_platform_reset();
+  os_dma_reset();
+  w6_clear_all_hooks();
+  TEST_CHECK(dyn_install_multi_win_topo().code == OS_OK);
+  os_dma_reset();
+
+  bd.memory_windows = &g_dyn_wins[0];
+  bd.memory_window_count = 1u;
+  g_dyn_init_calls = 0u;
+  g_dyn_init_saw_zero_devs = false;
+  g_dyn_init_base_topo_ok = false;
+  g_dyn_sync_calls = 0u;
+  g_dyn_sref_captured_buf = NULL;
+  os_platform_set_memory_init_hook(dyn_boot_late_mem_init_hook);
+
+  /* Cold boot via os_platform_boot_late() */
+  TEST_CHECK(os_platform_boot_late(dtb_ok, ok_len, &bd).code == OS_OK);
+  TEST_CHECK(g_dyn_init_calls == 1u && g_dyn_init_saw_zero_devs &&
+             g_dyn_init_base_topo_ok && g_dyn_sync_calls == 0u);
+  TEST_CHECK(g_dyn_sref_captured_buf != NULL);
+
+  /* Hot re-boot WITHOUT os_platform_reset() while D2_SRAM1 slice is active! */
+  g_dyn_init_saw_zero_devs = false;
+  g_dyn_init_base_topo_ok = false;
+  g_dyn_sref_captured_buf = NULL;
+  TEST_CHECK(os_platform_boot_late(dtb_ok, ok_len, &bd).code == OS_OK);
+  TEST_CHECK(g_dyn_init_calls == 2u && g_dyn_init_saw_zero_devs &&
+             g_dyn_init_base_topo_ok && g_dyn_sync_calls == 0u);
+  TEST_CHECK(g_dyn_sref_captured_buf != NULL);
+  TEST_CHECK((uintptr_t)g_dyn_sref_captured_buf >= (uintptr_t)g_test_d2_sram_arena &&
+             (uintptr_t)g_dyn_sref_captured_buf + 256u <=
+             (uintptr_t)g_test_d2_sram_arena + sizeof(g_test_d2_sram_arena));
+  w6_clear_all_hooks();
+  bd.memory_windows = NULL;
+  bd.memory_window_count = 0u;
+
+  /* 7. [F2] Decoding CRefStorage (explicit AND omitted memory-domain) MUST NOT
+   *    call os_dma_get_memory_topology() or pin g_os_dma_view->exposed.
+   *    In-place os_dma_update_window_policy() succeeds even in ISR context iff
+   *    !exposed, and returns OS_INVALID_CONTEXT once exposed == true.
+   */
+  os_platform_reset();
+  os_dma_reset();
+  TEST_CHECK(dyn_install_multi_win_topo().code == OS_OK);
+  TEST_CHECK(os_platform_boot(dtb_ok, ok_len, &bd).code == OS_OK);
+  g_host_in_isr = true;
+  TEST_CHECK(os_dma_update_window_policy(
+               (uintptr_t)g_dyn_noheap_arena, sizeof(g_dyn_noheap_arena),
+               OS_MEMORY_ACCESS_RW | OS_MEMORY_ACCESS_EXECUTE,
+               OS_CACHE_POLICY_NONE, 32u).code == OS_OK);
+  g_host_in_isr = false;
+
+  os_platform_reset();
+  os_dma_reset();
+  TEST_CHECK(dyn_install_multi_win_topo().code == OS_OK);
+  bad_len = build_dyn_sref_dtb(NULL, 192u, 32u, false, dtb_bad, sizeof(dtb_bad));
+  TEST_CHECK(bad_len > 40u);
+  TEST_CHECK(os_platform_boot(dtb_bad, bad_len, &bd).code == OS_OK);
+  g_host_in_isr = true;
+  TEST_CHECK(os_dma_update_window_policy(
+               (uintptr_t)g_dyn_noheap_arena, sizeof(g_dyn_noheap_arena),
+               OS_MEMORY_ACCESS_RW | OS_MEMORY_ACCESS_EXECUTE,
+               OS_CACHE_POLICY_NONE, 32u).code == OS_OK);
+  g_host_in_isr = false;
+
+  /* Positive control: explicit os_dma_get_memory_topology() pins exposed == true */
+  TEST_CHECK(os_dma_get_memory_topology() != NULL);
+  g_host_in_isr = true;
+  TEST_CHECK(os_dma_update_window_policy(
+               (uintptr_t)g_dyn_noheap_arena, sizeof(g_dyn_noheap_arena),
+               OS_MEMORY_ACCESS_RW, OS_CACHE_POLICY_NONE, 32u).code ==
+             OS_INVALID_CONTEXT);
+  g_host_in_isr = false;
+
+  os_platform_reset();
+  os_dma_reset();
+  return 0;
+}
+
+/* [F3] Verify allocate_dma_bindings() OOM in os_platform_boot_partition()
+ * marks decode_failed and cleanly falls back to boot_desc->default_dtb.
+ */
+static int test_dma_bindings_oom_fallback(const uint8_t *valid_dtb,
+                                          uint32_t valid_len)
+{
+  os_platform_boot_desc bd = make_boot_desc(valid_dtb, valid_len);
+  uint32_t skip;
+  uint32_t dma_binding_skip = UINT32_MAX;
+  os_result res;
+
+  w6_clear_all_hooks();
+  for (skip = 0u; skip < 64u; skip++)
+    {
+      reset_counters();
+      host_fault_inject_reset();
+      host_fault_inject_zalloc_fail(skip, 1u);
+      res = os_platform_boot(valid_dtb, valid_len, &bd);
+      host_fault_inject_reset();
+      if (res.code == OS_NO_MEMORY &&
+          strstr(os_platform_last_boot_error(), "DMA binding table") != NULL)
+        {
+          dma_binding_skip = skip;
+          break;
+        }
+    }
+  TEST_CHECK(dma_binding_skip != UINT32_MAX);
+
+  reset_counters();
+  host_fault_inject_reset();
+  host_fault_inject_zalloc_fail(dma_binding_skip, 1u);
+  res = os_platform_boot_partition(valid_dtb, valid_len, &bd);
+  TEST_CHECK(res.code == OS_OK);
+  TEST_CHECK(host_fault_inject_zalloc_hits() == 1u);
+  TEST_CHECK((os_platform_get_boot_flags() & OS_BOOT_FLAG_FALLBACK_DTB) != 0u);
+  TEST_CHECK(os_platform_device_count() == 3u);
+  host_fault_inject_reset();
+  os_platform_reset();
   return 0;
 }
 
@@ -4028,7 +4377,11 @@ int main(void)
   TEST_CHECK(g_captured_bus_cfg.reg_base == (uintptr_t)0x40013400u);
   TEST_CHECK(g_captured_bus_cfg.label != NULL && strcmp(g_captured_bus_cfg.label, "SPI4_BUS") == 0);
   TEST_CHECK(g_captured_bus_cfg.opt_dma == NULL);
-  TEST_CHECK(g_captured_bus_cfg.scratch == g_test_d2_pool);
+  TEST_CHECK(g_captured_bus_cfg.scratch != NULL);
+  TEST_CHECK((((uintptr_t)g_captured_bus_cfg.scratch) & 31u) == 0u);
+  TEST_CHECK((uintptr_t)g_captured_bus_cfg.scratch >= (uintptr_t)g_test_d2_sram_arena &&
+             (uintptr_t)g_captured_bus_cfg.scratch + 256u <=
+             (uintptr_t)g_test_d2_sram_arena + sizeof(g_test_d2_sram_arena));
 
   TEST_CHECK(g_captured_child_cfg.bus_ref == os_platform_find_by_name("spi0"));
   TEST_CHECK(g_captured_child_cfg.clk_prov_ref == &g_mock_clk_prov.base);
@@ -4046,7 +4399,13 @@ int main(void)
     TEST_CHECK(udev != NULL && udev->family_config != NULL);
     ufc = (const os_uart_family_config_t *)(uintptr_t)udev->family_config;
     TEST_CHECK(ufc->initial_line.baudrate == 115200u);
-    TEST_CHECK(ufc->rx_ring == g_test_d2_pool + 256u);
+    TEST_CHECK(ufc->rx_ring != NULL);
+    TEST_CHECK((((uintptr_t)ufc->rx_ring) & 31u) == 0u);
+    TEST_CHECK((uintptr_t)ufc->rx_ring >= (uintptr_t)g_test_d2_sram_arena &&
+               (uintptr_t)ufc->rx_ring + 128u <=
+               (uintptr_t)g_test_d2_sram_arena + sizeof(g_test_d2_sram_arena));
+    TEST_CHECK((uintptr_t)ufc->rx_ring + 128u <= (uintptr_t)g_captured_bus_cfg.scratch ||
+               (uintptr_t)g_captured_bus_cfg.scratch + 256u <= (uintptr_t)ufc->rx_ring);
     TEST_CHECK(ufc->rx_ring_bytes == 128u);
     TEST_CHECK(ufc->dma.tx_mode == OS_TRANSPORT_IRQ);
     TEST_CHECK(ufc->dma.rx_mode == OS_TRANSPORT_DMA);
@@ -4101,18 +4460,19 @@ int main(void)
     TEST_CHECK(os_platform_boot(mut_dtb, mlen, &bd).code == OS_NOT_FOUND);
   }
 
-  /* 2e. Device count exceeding static pool */
+  /* 2e. Dynamic device scaling beyond old static capacity (5 devices -> OS_OK) */
   memset(&opts, 0, sizeof(opts));
-  opts.extra_devices = 2u; /* 3 + 2 = 5 > device_capacity (4) */
+  opts.extra_devices = 2u; /* 3 + 2 = 5 devices dynamically allocated */
   {
     uint32_t mlen = build_test_dtb(&opts, mut_dtb, sizeof(mut_dtb));
     reset_counters();
-    TEST_CHECK(os_platform_boot(mut_dtb, mlen, &bd).code == OS_NO_MEMORY);
+    TEST_CHECK(os_platform_boot(mut_dtb, mlen, &bd).code == OS_OK);
+    TEST_CHECK(os_platform_device_count() == 5u);
   }
 
-  /* 2f. CRefStorage exceeding static pool */
+  /* 2f. CRefStorage exceeding D2_SRAM1 DMA heap -> OS_NO_MEMORY */
   memset(&opts, 0, sizeof(opts));
-  opts.storage_bytes = 1024u; /* > 512B pool */
+  opts.storage_bytes = 16384u; /* > 8192B D2_SRAM1 DMA heap */
   {
     uint32_t mlen = build_test_dtb(&opts, mut_dtb, sizeof(mut_dtb));
     reset_counters();
@@ -4591,7 +4951,10 @@ int main(void)
       TEST_CHECK(os_uart_close(g_lifecycle_console_uart, OS_DEADLINE_MS(100)).code == OS_OK);
       TEST_CHECK(g_clk_active_count == 0);
 
-      /* Hot re-boot (without os_platform_reset) MUST run full teardown + LC_MEMORY_SYNC */
+      /* Hot re-boot (without os_platform_reset) MUST tear down prior devices
+       * BEFORE LC_MEMORY_INIT; with identical windows, zero redundant
+       * LC_MEMORY_SYNC runs after fresh LC_MEMORY_INIT.
+       */
       g_lifecycle_count = 0u;
       g_probe_count = 0u;
       g_early_retired = false;
@@ -4600,15 +4963,21 @@ int main(void)
       g_clk_active_count = g_stage0_early_claim_simulated ? 1 : 0;
       g_lifecycle_console_uart.v = 0u;
       TEST_CHECK(os_platform_boot_late(mut_dtb, tx_only_len, &bd).code == OS_OK);
-      TEST_CHECK(g_lifecycle_count == 8u);
+      TEST_CHECK(g_lifecycle_count == 7u);
       TEST_CHECK(g_lifecycle_events[0] == LC_MEMORY_INIT);
-      TEST_CHECK(g_lifecycle_events[1] == LC_MEMORY_SYNC);
-      TEST_CHECK(g_lifecycle_events[2] == LC_PROBE_BUS_30);
+      TEST_CHECK(g_lifecycle_events[1] == LC_PROBE_BUS_30);
+      TEST_CHECK(g_lifecycle_events[2] == LC_PROBE_UART_30);
       TEST_CHECK(os_uart_close(g_lifecycle_console_uart, OS_DEADLINE_MS(100)).code == OS_OK);
       TEST_CHECK(g_clk_active_count == 0);
 
-      /* Cold boot with different /memory-windows (3 vs 1) MUST still run LC_MEMORY_SYNC once */
-      reset_counters();
+      /* Hot re-boot with different /memory-windows (3 vs 1) MUST still run LC_MEMORY_SYNC once */
+      g_lifecycle_count = 0u;
+      g_probe_count = 0u;
+      g_early_retired = false;
+      g_stage0_early_held = g_stage0_early_claim_simulated;
+      g_emergency_console_alive = g_stage0_early_claim_simulated;
+      g_clk_active_count = g_stage0_early_claim_simulated ? 1 : 0;
+      g_lifecycle_console_uart.v = 0u;
       TEST_CHECK(os_platform_boot_late(ext_mem_dtb, ext_mem_len, &bd).code == OS_OK);
       TEST_CHECK(g_synced_window_count == 3u);
       TEST_CHECK(g_lifecycle_count == 8u);
@@ -4661,10 +5030,8 @@ int main(void)
     os_platform_set_console_boot_clock_hold(false);
   }
 
-  /* 4. OS_FAMILY_BLOCK ("block") roundtrip, vfs_path validation & [B3-R1a] orthogonal storage pool isolation */
+  /* 4. OS_FAMILY_BLOCK ("block") roundtrip, vfs_path validation & dynamic DMA CRefStorage */
   {
-    os_memory_window blk_wins[2];
-    os_memory_topology blk_topo;
     uint32_t blk_len;
     os_platform_boot_desc blk_bd;
     const os_device_desc *bdev;
@@ -4688,20 +5055,6 @@ int main(void)
     TEST_CHECK(blk_len > 40u);
 
     blk_bd = make_boot_desc(mut_dtb, blk_len);
-    blk_wins[0] = g_test_windows[0];
-    blk_wins[1] = g_test_windows[0];
-    blk_wins[1].name = "HOST_BLK_BOUNCE";
-    blk_wins[1].cpu_base = (uintptr_t)g_test_block_bounce_pool;
-    blk_wins[1].dma_base = (uintptr_t)g_test_block_bounce_pool;
-    blk_wins[1].size = sizeof(g_test_block_bounce_pool);
-    blk_bd.memory_windows = blk_wins;
-    blk_bd.memory_window_count = 2u;
-    blk_bd.device_capacity = 5u;
-    os_dma_reset();
-    memset(&blk_topo, 0, sizeof(blk_topo));
-    blk_topo.windows = blk_wins;
-    blk_topo.window_count = 2u;
-    TEST_CHECK(os_dma_set_memory_topology(&blk_topo).code == OS_OK);
 
     /* 4a. Happy-path OS_FAMILY_BLOCK decode, probe, VFS node, session-parked Clock/IRQ & alias/open */
     reset_counters();
@@ -4725,8 +5078,11 @@ int main(void)
     bfc = (const os_block_family_config_t *)(uintptr_t)bdev->family_config;
     TEST_CHECK(bfc != NULL);
     TEST_CHECK(bfc->vfs_path != NULL && strcmp(bfc->vfs_path, "/dev/sd0") == 0);
-    /* Allocated from OS_FAMILY_BLOCK pool (skipping OS_FAMILY_UART 8192B pool!) */
-    TEST_CHECK(bfc->bounce_buf == g_test_block_bounce_pool);
+    TEST_CHECK(bfc->bounce_buf != NULL);
+    TEST_CHECK((((uintptr_t)bfc->bounce_buf) & 63u) == 0u);
+    TEST_CHECK((uintptr_t)bfc->bounce_buf >= (uintptr_t)g_test_d2_sram_arena &&
+               (uintptr_t)bfc->bounce_buf + 4096u <=
+               (uintptr_t)g_test_d2_sram_arena + sizeof(g_test_d2_sram_arena));
     TEST_CHECK(bfc->bounce_bytes == 4096u);
     TEST_CHECK(bfc->max_hz == 50000000u);
     TEST_CHECK(bfc->dma.tx_mode == OS_TRANSPORT_DMA);
@@ -4763,35 +5119,13 @@ int main(void)
     TEST_CHECK(bfc->vfs_path != NULL && bfc->vfs_path[0] == '\0');
     TEST_CHECK(bfc->bounce_buf == NULL && bfc->bounce_bytes == 0u);
 
-    /* 4b. [B3-R1a] Bidirectional os_storage_pool_desc.family cross-family isolation:
-     *   (i)  OS_FAMILY_BLOCK requesting 4608B (> 4096B block pool) MUST fail OS_NO_MEMORY
-     *        even though OS_FAMILY_UART pool has 8192B free!
-     *   (ii) OS_FAMILY_UART requesting 1024B when only OS_FAMILY_NONE (512B) + OS_FAMILY_BLOCK (4096B)
-     *        pools are present MUST fail OS_NO_MEMORY without stealing from OS_FAMILY_BLOCK!
-     */
+    /* 4b. Dynamic DMA heap exhaustion for explicit-domain CRefStorage */
     memset(&opts, 0, sizeof(opts));
     opts.include_sd0 = true;
-    opts.sd0_bounce_slice_bytes = 4608u;
+    opts.sd0_bounce_slice_bytes = 8192u; /* Exceeds remaining 8192B D2_SRAM1 DMA heap */
     blk_len = build_test_dtb(&opts, mut_dtb, sizeof(mut_dtb));
     reset_counters();
     TEST_CHECK(os_platform_boot(mut_dtb, blk_len, &blk_bd).code == OS_NO_MEMORY);
-
-    {
-      const os_storage_pool_desc non_uart_pools[2] =
-      {
-        g_test_storage_pools[0], /* OS_FAMILY_NONE: 512B */
-        g_test_storage_pools[2]  /* OS_FAMILY_BLOCK: 4096B */
-      };
-      os_platform_boot_desc iso_bd = blk_bd;
-      iso_bd.storage_pools = non_uart_pools;
-      iso_bd.storage_pool_count = 2u;
-
-      memset(&opts, 0, sizeof(opts));
-      opts.uart_rx_ring_bytes = 1024u;
-      blk_len = build_test_dtb(&opts, mut_dtb, sizeof(mut_dtb));
-      reset_counters();
-      TEST_CHECK(os_platform_boot(mut_dtb, blk_len, &iso_bd).code == OS_NO_MEMORY);
-    }
 
     /* 4c. Malformed block DTB vectors: invalid vfs_path, unaligned bounce_bytes, zero max_hz,
      *     and mismatched sdcard alias family!
@@ -4930,10 +5264,13 @@ int main(void)
   TEST_CHECK(test_w6_boot_2_metadata_concurrency_and_resolve_order() == 0);
   TEST_CHECK(test_w6_boot_3_dma_reserve_toctou_and_tls_ecanceled() == 0);
   TEST_CHECK(test_w6_boot_4_wrap_single_crc_strict_schema_and_companion_count() == 0);
+  TEST_CHECK(test_unified_dynamic_dtb_bundle_contracts() == 0);
+  TEST_CHECK(test_dma_bindings_oom_fallback(valid_dtb, valid_len) == 0);
 
   os_platform_reset();
   os_uart_family_reset();
   os_block_family_reset();
+  os_dma_reset();
   printf("typed_dtb_robustness: PASS\n");
   return 0;
 }

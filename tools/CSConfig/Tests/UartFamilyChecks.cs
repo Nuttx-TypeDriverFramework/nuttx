@@ -13,7 +13,7 @@ TestDynamicCacheLinePortability64BAndUncached();
 TestC3Platform64ByteExternalMemoryWindowEndToEnd();
 TestLineAndDelimitedValidationMatrix();
 TestDmaDirectionMasterReachabilityAndDriverCaps();
-TestCapacityAggregationAndDerivedBoardSubset();
+TestDynamicDerivedScalingAndSupportContract();
 
 Console.WriteLine("All UartFamilyChecks passed.");
 return 0;
@@ -88,23 +88,18 @@ static void TestUartFamilyRefAndPackageContract()
         "UartNodeBase on 32B chip must align auto-sized delimited ring up to 608 (32B multiple).");
 
     var uartDriver = new DriverRef("stub_uart_driver", "stub,uart", "<stub_uart.h>", "STUB_UART", UartFamily.Ref);
-    var supDma = UartFamily.Support(uartDriver, maxDevices: 2, txTransport: TransportMode.Dma, rxTransport: TransportMode.Dma);
+    var supDma = UartFamily.Support(uartDriver, txTransport: TransportMode.Dma, rxTransport: TransportMode.Dma);
     Assert(supDma.Driver == uartDriver &&
-           supDma.MaxDevices == 2 &&
-           supDma.Budgets is not null &&
-           supDma.Budgets[UartFamily.RxBytesBudgetKey] == 1024u &&
            supDma.ExtraConfigSymbols is ["OS_DMA"],
         "UartFamily.Support(Dma) mismatch.");
 
-    var supIrq = UartFamily.Support(uartDriver, maxDevices: 1, txTransport: TransportMode.Irq, rxTransport: TransportMode.Irq);
-    Assert(supIrq.ExtraConfigSymbols is null &&
-           supIrq.Budgets![UartFamily.RxBytesBudgetKey] == 512u,
-        "UartFamily.Support(Irq) must not add OS_DMA and must budget 512 rxBytes.");
+    var supIrq = UartFamily.Support(uartDriver, txTransport: TransportMode.Irq, rxTransport: TransportMode.Irq);
+    Assert(supIrq.ExtraConfigSymbols is null,
+        "UartFamily.Support(Irq) must not add OS_DMA.");
 
-    var supPoll = UartFamily.Support(uartDriver, maxDevices: 2, txTransport: TransportMode.Poll, rxTransport: TransportMode.Poll);
-    Assert(supPoll.ExtraConfigSymbols is null &&
-           supPoll.Budgets![UartFamily.RxBytesBudgetKey] == 0u,
-        "UartFamily.Support(Poll RX) must reserve 0 rxBytes by default.");
+    var supPoll = UartFamily.Support(uartDriver, txTransport: TransportMode.Poll, rxTransport: TransportMode.Poll);
+    Assert(supPoll.ExtraConfigSymbols is null,
+        "UartFamily.Support(Poll RX) must not add OS_DMA.");
 
     var otherFamily = new FamilyRef(
         "spi", "OS_SPI",
@@ -264,23 +259,23 @@ static void TestC3Platform64ByteExternalMemoryWindowEndToEnd()
     Assert(profile.ConfigSymbols.TryGetValue("OS_DCACHE_LINE_BYTES", out var dcSym) && dcSym.Value == "64",
         $"C3: Expected CONFIG_OS_DCACHE_LINE_BYTES=64, got '{dcSym?.Value ?? "<missing>"}'.");
 
-    var uartCap = profile.GetFamilyCapacity(UartFamily.Ref);
-    Assert(uartCap[UartFamily.RxBytesBudgetKey] == 640u,
-        $"C3: Expected delimited 600B UART RX budget rounded to 64B -> 640u, got {uartCap[UartFamily.RxBytesBudgetKey]}.");
-
     byte[] fp = FirmwareFingerprintEmitter.ComputeBytes(profile);
     byte[] dtb = NuttXDtbEmitter.EmitDtb(profile.MainPlatform, fp);
     using var decodedDoc = JsonDocument.Parse(FdtDecoder.DecodeToJson(dtb));
     var uartDtbNode = decodedDoc.RootElement.GetProperty("root").GetProperty("nodes")
         .GetProperty("devices").GetProperty("nodes").GetProperty("uart0");
-    uint dtbRxRingBytes = uartDtbNode.GetProperty("nodes").GetProperty("family-config")
-        .GetProperty("properties").GetProperty("rx_ring_bytes").GetProperty("value").GetUInt32();
-    Assert(dtbRxRingBytes == 640u,
-        $"C3: Expected board.dtb /devices/uart0 family-config rx_ring_bytes=640 (matching 64B external window), got {dtbRxRingBytes}.");
+    var famNode = uartDtbNode.GetProperty("nodes").GetProperty("family-config");
+    uint dtbRxRingBytes = famNode.GetProperty("properties").GetProperty("rx_ring_bytes").GetProperty("value").GetUInt32();
+    uint dtbRxRingAlign = famNode.GetProperty("nodes").GetProperty("rx_ring")
+        .GetProperty("properties").GetProperty("align").GetProperty("value").GetUInt32();
+    Assert(dtbRxRingBytes == 640u && dtbRxRingAlign == 64u,
+        $"C3: Expected board.dtb /devices/uart0 family-config rx_ring_bytes=640 align=64 (matching 64B external window), got {dtbRxRingBytes} align={dtbRxRingAlign}.");
 
     string fw = TypedFirmwareEmitter.Emit(profile, (uint)dtb.Length);
-    Assert(fw.Contains("_Alignas(64u) static uint8_t g_os_uart_rx_pool[640u];", StringComparison.Ordinal),
-        "C3: Expected typed_firmware.c to emit 64-byte aligned g_os_uart_rx_pool[640u].");
+    Assert(!fw.Contains("g_os_uart_rx_pool", StringComparison.Ordinal) &&
+           !fw.Contains("g_os_uart_devs", StringComparison.Ordinal) &&
+           fw.Contains(".dev_stride = (uint32_t)sizeof(os_uart_dev)", StringComparison.Ordinal),
+        "C3: Expected typed_firmware.c to register UART dynamically without static pools.");
 
     // Derived board requesting 608B (32B-aligned, NOT 64B-aligned) must be rejected under 64B platform scope!
     var derivedBad = new C3DerivedBoard64B(UartRx.Raw(ringBytes: 608));
@@ -440,137 +435,28 @@ static void TestDmaDirectionMasterReachabilityAndDriverCaps()
         "OSCFG_CONFIG_MISSING:");
 }
 
-static void TestCapacityAggregationAndDerivedBoardSubset()
+static void TestDynamicDerivedScalingAndSupportContract()
 {
-    IFamilyPackage pkg = UartFamily.Package;
+    // Derived board with larger RX ring (2048 B vs 640 B) succeeds dynamically without static Firmware.Capacity!
+    var mainBoard = new C3Board64BExtWindow();
+    var derivedLarger = new C3DerivedBoard64B(UartRx.Raw(ringBytes: 2048));
+    var profile = HardwareProfile.From(
+        mainBoard,
+        derivedBoards: [(derivedLarger, "devicetree/derived_large_ring.cs")],
+        mainSourceFile: "devicetree/board_64b.cs");
+    profile.Validate();
 
-    var mainDevices = new IDeviceNode[]
-    {
-        new StubUartNode("uart0", UartFamily.Line(115200), UartRx.Raw(),
-            txTransport: TransportMode.Dma, rxTransport: TransportMode.Dma, txDmaMasterId: 0, rxDmaMasterId: 0),
-        new StubUartNode("uart1", UartFamily.Line(9600), UartRx.Raw())
-    };
+    byte[] fp = FirmwareFingerprintEmitter.ComputeBytes(profile);
+    byte[] mainDtb = NuttXDtbEmitter.EmitDtb(profile.MainPlatform, fp);
+    byte[] derivedDtb = NuttXDtbEmitter.EmitDtb(profile.DerivedBoards[0].Platform, fp);
+    Assert(derivedDtb.Length > 0, "Derived board with larger dynamic RX ring must emit valid DTB.");
 
-    var extraUartDriver = new DriverRef("extra_uart_driver", "stub,extra-uart", "<extra_uart.h>", "EXTRA_UART", UartFamily.Ref);
-    var spiFamily = new FamilyRef(
-        "spi", "OS_SPI",
-        new CType("os_spi_dev", "<nuttx/typed/backend/spi_storage.h>"),
-        new CType("os_spi_family_config_t", "<nuttx/typed/backend/spi.h>"),
-        "<nuttx/typed/spi.h>", "<nuttx/typed/backend/spi_storage.h>");
-    var spiDriver = new DriverRef("stub_spi_driver", "stub,spi", "<stub_spi.h>", "STUB_SPI", spiFamily);
-
-    var alsoSupport = new[]
-    {
-        UartFamily.Support(extraUartDriver, maxDevices: 1),
-        new DriverSupport(spiDriver, MaxDevices: 2)
-    };
-
-    var mergeCtx = new ValidationContext();
-    var merged = pkg.MergeCapacity(mainDevices, alsoSupport, [], mergeCtx);
-    Assert(!mergeCtx.HasErrors, "Valid MergeCapacity must not produce errors.");
-    Assert(merged.Count == 2 &&
-           merged[UartFamily.DevicesBudgetKey] == 3 &&
-           merged[UartFamily.RxBytesBudgetKey] == 1536,
-        $"Expected merged UART capacity devices=3, rxBytes=1536; got devices={merged[UartFamily.DevicesBudgetKey]}, rxBytes={merged[UartFamily.RxBytesBudgetKey]}.");
-
-    // Derived board at exact aggregated capacity boundary -> PASS
-    var derivedExact = new IDeviceNode[]
-    {
-        new StubUartNode("uart0", UartFamily.Line(115200), UartRx.Raw()),
-        new StubUartNode("uart1", UartFamily.Line(9600), UartRx.Raw()),
-        new StubUartNode("uart2", UartFamily.Line(9600), UartRx.Raw())
-    };
-    var exactCtx = new ValidationContext();
-    Assert(pkg.CheckSubset(derivedExact, merged, exactCtx, new SourceRef("derived.cs", "Devices")) && !exactCtx.HasErrors,
-        "Derived board at exact aggregated boundary must pass.");
-
-    // Fail: derived exceeds rxBytes within device limit
-    var overRxBoard = new IDeviceNode[]
-    {
-        new StubUartNode("uart0", UartFamily.Line(115200), UartRx.Raw(ringBytes: 1024)),
-        new StubUartNode("uart1", UartFamily.Line(9600), UartRx.Raw(ringBytes: 1024))
-    };
-    var overRxCtx = new ValidationContext();
-    Assert(!pkg.CheckSubset(overRxBoard, merged, overRxCtx, new SourceRef("derived-rx.cs", "Devices")) &&
-           overRxCtx.Errors.Any(e => e.Category == "OSCFG_CONFIG_MISSING"),
-        "Derived board exceeding rxBytes capacity must fail OSCFG_CONFIG_MISSING.");
-
-    // Raised Firmware.Capacity -> PASS (extra device slot gets automatic DefaultRingBytes headroom)
-    var raisedCtx = new ValidationContext();
-    var raisedCap = pkg.MergeCapacity(mainDevices, alsoSupport, [UartFamily.Max(devices: 4)], raisedCtx);
-    Assert(!raisedCtx.HasErrors && raisedCap["devices"] == 4 && raisedCap["rxBytes"] == 2048,
-        "Raised Firmware.Capacity mismatch.");
-
-    // Fail: derived exceeds devices
-    var overDevicesCap = new Dictionary<string, uint> { ["devices"] = 2, ["rxBytes"] = 2048 };
-    var overDevicesBoard = new IDeviceNode[]
-    {
-        new StubUartNode("u0", UartFamily.Line(9600), UartRx.Raw()),
-        new StubUartNode("u1", UartFamily.Line(9600), UartRx.Raw()),
-        new StubUartNode("u2", UartFamily.Line(9600), UartRx.Raw())
-    };
-    var overDevicesCtx = new ValidationContext();
-    Assert(!pkg.CheckSubset(overDevicesBoard, overDevicesCap, overDevicesCtx, new SourceRef("derived-b.cs", "Devices")),
-        "CheckSubset must return false when device count exceeds capacity.");
-    Assert(overDevicesCtx.Errors.Any(e => e.Format().StartsWith("derived-b.cs:Devices OSCFG_CONFIG_MISSING:", StringComparison.Ordinal)),
-        "Derived device overflow must emit OSCFG_CONFIG_MISSING.");
-
-    // Fail: Firmware.Capacity below main board usage + AlsoSupport, unaligned rxBytes, or unknown key
-    var belowDevicesCtx = new ValidationContext();
-    pkg.MergeCapacity(mainDevices, [], [UartFamily.Max(devices: 1)], belowDevicesCtx);
-    Assert(belowDevicesCtx.Errors.Any(e => e.Category == "OSCFG_CONFIG_MISSING"),
-        "Firmware.Capacity devices below main board must emit OSCFG_CONFIG_MISSING.");
-
-    var belowRxCtx = new ValidationContext();
-    pkg.MergeCapacity(mainDevices, [], [UartFamily.Max(rxBytes: 512)], belowRxCtx);
-    Assert(belowRxCtx.Errors.Any(e => e.Category == "OSCFG_CONFIG_MISSING"),
-        "Firmware.Capacity rxBytes below main board must emit OSCFG_CONFIG_MISSING.");
-
-    var unalignedRxCtx = new ValidationContext();
-    pkg.MergeCapacity(mainDevices, [], [UartFamily.Max(rxBytes: 1500)], unalignedRxCtx);
-    Assert(unalignedRxCtx.Errors.Any(e => e.Category == "OSCFG_DMA_DOMAIN"),
-        "Unaligned Firmware.Capacity rxBytes must emit OSCFG_DMA_DOMAIN.");
-
-    var unalignedSupportDriver = new DriverRef("sup_uart_drv", "stub,sup-uart", "<stub_uart.h>", "STUB_UART", UartFamily.Ref);
-    var unalignedSupportCtx = new ValidationContext();
-    pkg.MergeCapacity(mainDevices, [UartFamily.Support(unalignedSupportDriver, rxBytes: 500)], [], unalignedSupportCtx);
-    Assert(unalignedSupportCtx.Errors.Any(e => e.Category == "OSCFG_DMA_DOMAIN"),
-        "Unaligned Firmware.AlsoSupport rxBytes must emit OSCFG_DMA_DOMAIN.");
-
-    var unknownKeyCtx = new ValidationContext();
-    pkg.MergeCapacity([], [], [new FamilyCapacity(UartFamily.Ref, new Dictionary<string, uint> { ["bogusKey"] = 1024 })], unknownKeyCtx);
-    Assert(unknownKeyCtx.Errors.Any(e => e.Category == "OSCFG_CONFIG_MISSING"),
-        "Unknown capacity key must be rejected with OSCFG_CONFIG_MISSING.");
-
-    // BuildStoragePools emits g_os_uart_devs + cache-line-aligned g_os_uart_rx_pool in normal Cacheable SRAM (zero .bss.dma_nc_*)
-    var pools = pkg.BuildStoragePools(merged, mainDevices);
-    Assert(pools.Count == 2 &&
-           pools[0].Symbol == "g_os_uart_devs" &&
-           pools[0].Count == 3 &&
-           pools[0].ElementType == UartFamily.Ref.DeviceType &&
-           pools[0].MemoryDomain is null &&
-           pools[1].Symbol == "g_os_uart_rx_pool" &&
-           pools[1].Count == 1536 &&
-           pools[1].Align == 32 &&
-           pools[1].MemoryDomain is null,
-        $"BuildStoragePools must emit g_os_uart_devs and 32B cache-line-aligned g_os_uart_rx_pool (got align={pools[1].Align}).");
-
-    // Explicit 64B and 128B cache lines and uncached 4B floor propagate directly without hardcoded 64B floor
-    var pools64 = pkg.BuildStoragePools(merged, mainDevices, cacheLineBytes: 64u);
-    Assert(pools64.Count == 2 && pools64[1].Align == 64u,
-        $"Expected 64B pool alignment for cacheLineBytes=64, got {pools64[1].Align}.");
-    var pools128 = pkg.BuildStoragePools(merged, mainDevices, cacheLineBytes: 128u);
-    Assert(pools128.Count == 2 && pools128[1].Align == 128u,
-        $"Expected 128B pool alignment for cacheLineBytes=128, got {pools128[1].Align}.");
-    var pools4 = pkg.BuildStoragePools(merged, mainDevices, cacheLineBytes: 4u);
-    Assert(pools4.Count == 2 && pools4[1].Align == ChipCacheGeometry.MinDmaAlignBytes,
-        $"Expected {ChipCacheGeometry.MinDmaAlignBytes}B pool alignment for uncached cacheLineBytes=4, got {pools4[1].Align}.");
-
-    // TX-only / Poll RX firmware (rxBytes=0) omits g_os_uart_rx_pool cleanly
-    var txOnlyCap = new Dictionary<string, uint> { ["devices"] = 1, ["rxBytes"] = 0 };
-    var txOnlyPools = pkg.BuildStoragePools(txOnlyCap, [new StubUartNode("u_tx", UartFamily.Line(115200), UartRx.Disabled)]);
-    Assert(txOnlyPools.Count == 1 && txOnlyPools[0].Symbol == "g_os_uart_devs",
-        "TX-only firmware (rxBytes=0) must omit g_os_uart_rx_pool.");
+    string fw = TypedFirmwareEmitter.Emit(profile, (uint)mainDtb.Length);
+    Assert(!fw.Contains("g_os_uart_devs", StringComparison.Ordinal) &&
+           !fw.Contains("g_os_uart_rx_pool", StringComparison.Ordinal) &&
+           fw.Contains("OS_FAMILY_UART", StringComparison.Ordinal) &&
+           fw.Contains(".dev_stride = (uint32_t)sizeof(os_uart_dev)", StringComparison.Ordinal),
+        "UART firmware must register family metadata dynamically with zero static device/RX pools.");
 }
 
 static void AssertValid(UartNodeBase node)

@@ -170,10 +170,26 @@ public static class CValueHasher
             case CRefStorage rs:
                 AppendU32(sha, 11u);
                 AppendBool(sha, rs.Storage is not null);
-                AppendStr(sha, rs.Storage?.Name ?? string.Empty);
-                AppendU32(sha, rs.Storage?.Bytes ?? 0u);
-                AppendU32(sha, rs.Storage?.Align ?? 0u);
-                AppendStr(sha, (rs.Storage?.MemoryDomain ?? string.Empty).Trim());
+                if (rs.Storage is not null)
+                {
+                    if (!CValueValidation.TryValidateSingleLineStrictUtf8(rs.Storage.Name, out string? stNameErr))
+                        throw new InvalidDataException($"OSCFG_CONFIG_MISSING: CRefStorage Name {stNameErr}");
+                    if (string.IsNullOrWhiteSpace(rs.Storage.Name))
+                        throw new InvalidDataException("OSCFG_CONFIG_MISSING: CRefStorage Name must not be empty or whitespace.");
+                    if (!CValueValidation.TryNormalizeOptionalSingleLineStrictUtf8(rs.Storage.MemoryDomain, out string? normDom, out string? stDomErr))
+                        throw new InvalidDataException($"OSCFG_CONFIG_MISSING: CRefStorage MemoryDomain {stDomErr}");
+                    AppendStr(sha, rs.Storage.Name);
+                    AppendU32(sha, rs.Storage.Bytes);
+                    AppendU32(sha, rs.Storage.Align);
+                    AppendStr(sha, normDom ?? string.Empty);
+                }
+                else
+                {
+                    AppendStr(sha, string.Empty);
+                    AppendU32(sha, 0u);
+                    AppendU32(sha, 0u);
+                    AppendStr(sha, string.Empty);
+                }
                 break;
 
             default:

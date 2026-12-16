@@ -106,15 +106,15 @@ var h723 = STM32H723ZGT6.Chip;
                 $"V1.3 '{devName}' DTB encoding mismatch.");
         }
 
-        // Verify typed_firmware.c static device array & zero-malloc CAN storage pool
-        // ((64+64)*88 RX rings + 2*(32*4 std + 16*8 ext filter shadow) = 11264 + 512 = 11776 B)
-        Check(fwC.Contains("g_os_can_devs[2u]", StringComparison.Ordinal) &&
-              fwC.Contains("g_os_can_rx_ring_pool[11776u]", StringComparison.Ordinal) &&
+        // Verify typed_firmware.c registers CAN family & FDCAN1/2 dynamically without static pools
+        Check(!fwC.Contains("g_os_can_devs", StringComparison.Ordinal) &&
+              !fwC.Contains("g_os_can_rx_ring_pool", StringComparison.Ordinal) &&
+              fwC.Contains(".dev_stride = (uint32_t)sizeof(os_can_dev)", StringComparison.Ordinal) &&
               fwC.Contains("OS_FAMILY_CAN", StringComparison.Ordinal) &&
               fwC.Contains("stm32h7_fdcan_driver", StringComparison.Ordinal) &&
               fwC.Contains("FDCAN1_BASE", StringComparison.Ordinal) &&
               fwC.Contains("FDCAN2_BASE", StringComparison.Ordinal),
-            "typed_firmware.c missing CAN pools, family enum, or FDCAN1/2 driver descriptors.");
+            "typed_firmware.c missing CAN family metadata or FDCAN1/2 driver descriptors, or emitted obsolete static pools.");
 
         foreach (string macro in new[] { "OS_ALIAS_CAN0", "OS_ALIAS_CAN1" })
             Check(devH.Contains(macro, StringComparison.Ordinal), $"devices.h missing {macro}.");
@@ -422,8 +422,10 @@ var h723 = STM32H723ZGT6.Chip;
         PlatformArtifacts.Write(tempZero.FullName, zeroProf);
         string zeroFwC = File.ReadAllText(Path.Combine(tempZero.FullName, "generated", "typed", "typed_firmware.c"));
         byte[] zeroDtb = File.ReadAllBytes(Path.Combine(tempZero.FullName, "generated", "typed", "board.dtb"));
-        Check(zeroFwC.Contains("g_os_can_rx_ring_pool[5632u]", StringComparison.Ordinal),
-            "Zero-filter FDCAN must allocate 0 filter shadow bytes (exact 64*88 = 5632 B).");
+        Check(!zeroFwC.Contains("g_os_can_rx_ring_pool", StringComparison.Ordinal) &&
+              zeroProf.MainPlatform.Devices.Single().Storage.Count() == 1 &&
+              zeroProf.MainPlatform.Devices.Single().Storage.Single().Bytes == 5632u,
+            "Zero-filter FDCAN must request only the RX ring storage slice (exact 64*88 = 5632 B) with zero filter shadow slices.");
         using var zeroDoc = JsonDocument.Parse(FdtDecoder.DecodeToJson(zeroDtb));
         var zeroHwNode = zeroDoc.RootElement.GetProperty("root").GetProperty("nodes").GetProperty("devices")
             .GetProperty("nodes").GetProperty("can_nofilt").GetProperty("nodes").GetProperty("hw-config");
@@ -529,7 +531,7 @@ sealed class ReservedCanMainBoard : BoardDefinition
         Dtb = DtbPartition.Flash(0x080E0000, 32 * 1024),
         AlsoSupport =
         [
-            Fdcan.Support(maxDevices: 2, swRxRingFrames: 128)
+            Fdcan.Support()
         ],
         OptionalAliases =
         [
@@ -597,6 +599,6 @@ sealed class ReservedCanNoClockMainBoard : BoardDefinition
     public override FirmwareDecl Firmware => new()
     {
         Dtb = DtbPartition.Flash(0x080E0000, 32 * 1024),
-        AlsoSupport = [Fdcan.Support(maxDevices: 1)]
+        AlsoSupport = [Fdcan.Support()]
     };
 }

@@ -3,30 +3,29 @@ using CSConfig.Hardware;
 
 namespace CSConfig.NuttX.Families;
 
-internal static class FamilyDmaValidation
+public static class FamilyDmaValidation
 {
-    private static readonly AsyncLocal<(bool Active, IChip? PlatformChip, IReadOnlyList<MemoryWindow>? PlatformWindows, bool AllowDynamicStorageDomains)> PlatformValidationScope = new();
+    private static readonly AsyncLocal<(bool Active, IChip? PlatformChip, IReadOnlyList<MemoryWindow>? PlatformWindows)> PlatformValidationScope = new();
 
-    public readonly struct Scope(bool prevActive, IChip? prevChip, IReadOnlyList<MemoryWindow>? prevWindows, bool prevAllowDynamic) : IDisposable
+    internal readonly struct Scope(bool prevActive, IChip? prevChip, IReadOnlyList<MemoryWindow>? prevWindows) : IDisposable
     {
-        public void Dispose() => PlatformValidationScope.Value = (prevActive, prevChip, prevWindows, prevAllowDynamic);
+        public void Dispose() => PlatformValidationScope.Value = (prevActive, prevChip, prevWindows);
     }
 
-    public static Scope UsePlatformValidationScope(
+    internal static Scope UsePlatformValidationScope(
         IChip? platformChip,
-        IReadOnlyList<MemoryWindow> platformWindows,
-        bool allowDynamicStorageDomains = false)
+        IReadOnlyList<MemoryWindow> platformWindows)
     {
         var prev = PlatformValidationScope.Value;
-        PlatformValidationScope.Value = (true, platformChip, platformWindows, allowDynamicStorageDomains);
-        return new Scope(prev.Active, prev.PlatformChip, prev.PlatformWindows, prev.AllowDynamicStorageDomains);
+        PlatformValidationScope.Value = (true, platformChip, platformWindows);
+        return new Scope(prev.Active, prev.PlatformChip, prev.PlatformWindows);
     }
 
-    public static bool IsInsidePlatformValidation => PlatformValidationScope.Value.Active;
+    internal static bool IsInsidePlatformValidation => PlatformValidationScope.Value.Active;
 
-    public static uint ResolveDcacheLineBytes(IChip? chip, IReadOnlyList<MemoryWindow>? nodeWindows = null)
+    internal static uint ResolveDcacheLineBytes(IChip? chip, IReadOnlyList<MemoryWindow>? nodeWindows = null)
     {
-        var (_, platChip, platWins, _) = PlatformValidationScope.Value;
+        var (_, platChip, platWins) = PlatformValidationScope.Value;
         uint maxLine = 0u;
 
         static void Scan(IReadOnlyList<MemoryWindow>? wins, ref uint currentMax)
@@ -48,33 +47,6 @@ internal static class FamilyDmaValidation
         return Math.Max(ChipCacheGeometry.MinDmaAlignBytes, maxLine);
     }
 
-    public static uint ResolveFamilyCacheLineBytes(uint explicitCacheLineBytes, IEnumerable<IDeviceNode>? devices)
-    {
-        if (explicitCacheLineBytes > 0u)
-            return Math.Max(ChipCacheGeometry.MinDmaAlignBytes, explicitCacheLineBytes);
-
-        var (active, platChip, platWins, _) = PlatformValidationScope.Value;
-        if (active && (platChip is not null || platWins is { Count: > 0 }))
-            return ChipCacheGeometry.ResolveDcacheLineBytes(platChip, platWins);
-
-        uint maxAlign = 0u;
-        if (devices is not null)
-        {
-            foreach (var dev in devices)
-            {
-                if (dev is null || dev.Storage is null)
-                    continue;
-                foreach (var st in dev.Storage)
-                {
-                    if (st is not null && st.Align > maxAlign)
-                        maxAlign = st.Align;
-                }
-            }
-        }
-
-        return Math.Max(ChipCacheGeometry.MinDmaAlignBytes, maxAlign);
-    }
-
     public static void ValidateStandaloneDeviceName(
         ValidationContext ctx,
         SourceRef source,
@@ -89,7 +61,7 @@ internal static class FamilyDmaValidation
 
     private static IReadOnlyList<MemoryWindow> ResolveEffectiveWindows(IReadOnlyList<MemoryWindow> nodeWindows)
     {
-        var (_, _, platWins, _) = PlatformValidationScope.Value;
+        var (_, _, platWins) = PlatformValidationScope.Value;
         if (platWins is null || platWins.Count == 0)
             return nodeWindows;
         if (nodeWindows.Count == 0)
@@ -110,7 +82,7 @@ internal static class FamilyDmaValidation
         return merged;
     }
 
-    public static void ValidateDirectionMaster(
+    internal static void ValidateDirectionMaster(
         ValidationContext ctx,
         SourceRef source,
         string deviceLabel,
@@ -154,7 +126,7 @@ internal static class FamilyDmaValidation
         }
     }
 
-    public static void ValidateBufferPoolReachability(
+    internal static void ValidateBufferPoolReachability(
         ValidationContext ctx,
         SourceRef source,
         string deviceLabel,
@@ -166,6 +138,16 @@ internal static class FamilyDmaValidation
         string masterDesc,
         ulong bufferBytes = 0UL)
     {
+        if (!CValueValidation.TryNormalizeOptionalSingleLineStrictUtf8(memoryDomain, out string? domain, out string? utf8Err))
+        {
+            if (!IsInsidePlatformValidation)
+            {
+                ctx.Error(source, "OSCFG_CONFIG_MISSING",
+                    $"{deviceLabel} {bufferLabel} memory domain {utf8Err}");
+            }
+            return;
+        }
+
         windows = ResolveEffectiveWindows(windows);
         if (windows.Count == 0)
             return;
@@ -173,37 +155,34 @@ internal static class FamilyDmaValidation
         IChip? effectiveChip = chip ?? PlatformValidationScope.Value.PlatformChip;
         MemoryWindow? defaultRamWin = StorageLayoutBuilder.ResolveDefaultRamWindow(effectiveChip, windows);
 
-        if (!string.IsNullOrWhiteSpace(memoryDomain))
+        if (domain is not null)
         {
-            string domain = memoryDomain.Trim();
             var win = windows.FirstOrDefault(w => string.Equals(w.Name.Trim(), domain, StringComparison.OrdinalIgnoreCase));
             if (win is null)
             {
-                ctx.Error(source, "OSCFG_DMA_DOMAIN",
-                    $"{deviceLabel} {bufferLabel} memory domain '{domain}' was not found in chip/board memory windows.");
+                if (!IsInsidePlatformValidation)
+                {
+                    ctx.Error(source, "OSCFG_DMA_DOMAIN",
+                        $"{deviceLabel} {bufferLabel} memory domain '{domain}' was not found in chip/board memory windows.");
+                }
                 return;
             }
 
             if ((win.Access & MemoryAccess.ReadWrite) != MemoryAccess.ReadWrite)
             {
-                ctx.Error(source, "OSCFG_DMA_DOMAIN",
-                    $"{deviceLabel} {bufferLabel} memory domain '{win.Name}' is not read-write ({win.Access}).");
+                if (!IsInsidePlatformValidation)
+                {
+                    ctx.Error(source, "OSCFG_DMA_DOMAIN",
+                        $"{deviceLabel} {bufferLabel} memory domain '{win.Name}' is not read-write ({win.Access}).");
+                }
                 return;
             }
 
-            if (requiredMasterMask != 0UL && (win.MasterMask & requiredMasterMask) != requiredMasterMask)
+            if (requiredMasterMask != 0UL &&
+                (win.MasterMask & requiredMasterMask) != requiredMasterMask)
             {
                 ctx.Error(source, "OSCFG_DMA_DOMAIN",
                     $"{deviceLabel} {masterDesc} cannot reach {bufferLabel} memory domain '{win.Name}'.");
-                return;
-            }
-
-            if (!PlatformValidationScope.Value.AllowDynamicStorageDomains &&
-                defaultRamWin is not null &&
-                !string.Equals(win.Name.Trim(), defaultRamWin.Name.Trim(), StringComparison.OrdinalIgnoreCase))
-            {
-                ctx.Error(source, "OSCFG_DMA_DOMAIN",
-                    $"{deviceLabel} declares {bufferLabel} memory domain '{win.Name}', but static firmware storage pools reside in default .bss RAM window '{defaultRamWin.Name}' (0x{defaultRamWin.CpuBase:x8}) without custom linker section placement.");
                 return;
             }
 
@@ -215,22 +194,56 @@ internal static class FamilyDmaValidation
             return;
         }
 
-        if (defaultRamWin is not null)
+        if (defaultRamWin is not null &&
+            (defaultRamWin.Access & MemoryAccess.ReadWrite) != MemoryAccess.ReadWrite)
         {
-            if ((defaultRamWin.Access & MemoryAccess.ReadWrite) != MemoryAccess.ReadWrite)
+            if (!IsInsidePlatformValidation)
             {
                 ctx.Error(source, "OSCFG_DMA_DOMAIN",
                     $"{deviceLabel} default RAM window '{defaultRamWin.Name}' (0x{defaultRamWin.CpuBase:x8}) is not read-write ({defaultRamWin.Access}).");
             }
-            else if (requiredMasterMask != 0UL && (defaultRamWin.MasterMask & requiredMasterMask) != requiredMasterMask)
+            return;
+        }
+
+        IReadOnlyList<MemoryWindow> krnSourceWindows = effectiveChip?.MemoryWindows is { Count: > 0 } chipWins
+            ? chipWins
+            : windows;
+        var krnOverlappingRw = new List<MemoryWindow>();
+        for (int i = 0; i < krnSourceWindows.Count; i++)
+        {
+            var w = krnSourceWindows[i];
+            if (w is not null &&
+                w.Size > 0UL &&
+                (w.Access & MemoryAccess.ReadWrite) == MemoryAccess.ReadWrite &&
+                StorageLayoutBuilder.OverlapsDefaultRamRange(effectiveChip, w, defaultRamWin))
             {
-                ctx.Error(source, "OSCFG_DMA_DOMAIN",
-                    $"{deviceLabel} {masterDesc} cannot reach default RAM window '{defaultRamWin.Name}' (0x{defaultRamWin.CpuBase:x8}).");
+                krnOverlappingRw.Add(w);
             }
-            else if (!IsInsidePlatformValidation && bufferBytes > 0UL && bufferBytes > defaultRamWin.Size)
+        }
+
+        if (krnOverlappingRw.Count > 0)
+        {
+            if (requiredMasterMask != 0UL)
             {
-                ctx.Error(source, "OSCFG_DMA_DOMAIN",
-                    $"{deviceLabel} {bufferLabel} ({bufferBytes} bytes) exceeds default RAM window '{defaultRamWin.Name}' size ({defaultRamWin.Size} bytes).");
+                foreach (var krnWin in krnOverlappingRw)
+                {
+                    if ((krnWin.MasterMask & requiredMasterMask) != requiredMasterMask)
+                    {
+                        ctx.Error(source, "OSCFG_DMA_DOMAIN",
+                            $"{deviceLabel} {masterDesc} cannot reach default RAM window '{krnWin.Name}' (0x{krnWin.CpuBase:x8}).");
+                        return;
+                    }
+                }
+            }
+
+            if (!IsInsidePlatformValidation && bufferBytes > 0UL)
+            {
+                ulong krnHeapCap = StorageLayoutBuilder.ComputeEffectiveKrnHeapCapacityBytes(effectiveChip, windows, defaultRamWin);
+                if (krnHeapCap > 0UL && bufferBytes > krnHeapCap)
+                {
+                    ctx.Error(source, "OSCFG_DMA_DOMAIN",
+                        $"{deviceLabel} {bufferLabel} ({bufferBytes} bytes) exceeds default RAM range capacity ({krnHeapCap} bytes).");
+                }
             }
         }
     }

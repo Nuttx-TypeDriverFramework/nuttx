@@ -31,9 +31,8 @@ public interface IPwmChannelNode : IDeviceNode
     PwmPeriodPolicy PeriodPolicy { get; }
 }
 
-public sealed class PwmFamily : DeviceCountFamilyPackageBase
+public sealed class PwmFamily : FamilyPackageBase
 {
-    public const string DevicesBudgetKey = "devices";
     public const uint DutyPpmMax = 1_000_000u;
 
     private const string PwmPublicHeader = "<nuttx/typed/pwm.h>";
@@ -70,10 +69,6 @@ public sealed class PwmFamily : DeviceCountFamilyPackageBase
 
     public override string CFamilyEnumMacro => "OS_FAMILY_PWM";
 
-    protected override string DisplayName => "PWM";
-
-    protected override string SubsetDeviceNoun => "PWM channel device(s)";
-
     public override string? ResetFunction => "os_pwm_family_reset";
 
     public override int TeardownOrder => 15;
@@ -104,7 +99,6 @@ public sealed class PwmFamily : DeviceCountFamilyPackageBase
 
     public static DriverSupport Support(
         DriverRef driver,
-        uint maxDevices = 1,
         [CallerFilePath] string file = "",
         [CallerMemberName] string member = "")
     {
@@ -115,28 +109,8 @@ public sealed class PwmFamily : DeviceCountFamilyPackageBase
                 $"Driver '{driver.Symbol}' belongs to family '{driver.Family.Name}', expected '{Ref.Name}'.",
                 nameof(driver));
         }
-        if (maxDevices == 0u)
-        {
-            throw new ArgumentOutOfRangeException(
-                nameof(maxDevices),
-                "PWM DriverSupport maxDevices must be greater than 0.");
-        }
 
-        return new DriverSupport(driver, maxDevices, null, null, new SourceRef(file, member));
-    }
-
-    public static FamilyCapacity Max(
-        int devices,
-        [CallerFilePath] string file = "",
-        [CallerMemberName] string member = "")
-    {
-        if (devices < 0)
-            throw new ArgumentOutOfRangeException(nameof(devices), "PWM capacity devices must be non-negative.");
-
-        return new FamilyCapacity(
-            Ref,
-            new Dictionary<string, uint>(StringComparer.Ordinal) { [DevicesBudgetKey] = (uint)devices },
-            new SourceRef(file, member));
+        return new DriverSupport(driver, null, new SourceRef(file, member));
     }
 
     public static bool IsPwmFamily(FamilyRef? f) =>

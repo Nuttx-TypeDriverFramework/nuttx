@@ -13,7 +13,7 @@ extern "C" {
 
 /* Provider-lifetime SMP IRQ dispatch & quiesce slot implementing a lock-free
  * ISR 2-bucket alternating-epoch Dekker (__ATOMIC_SEQ_CST) barrier:
- * - Zero-initialized (.bss) starts with enabled == 0u (fail-closed).
+ * - Zero-initialized storage starts with enabled == 0u (fail-closed).
  * - os_irq_smp_dispatch() is 100% lock-free in ISR and never touches sync_busy.
  * - os_irq_smp_synchronize() is thread-only, safe both after disable() AND
  *   while enabled == 1u (live sub-source abort without masking the IRQ line or

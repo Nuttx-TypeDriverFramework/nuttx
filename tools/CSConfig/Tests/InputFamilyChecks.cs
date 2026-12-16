@@ -123,8 +123,9 @@ using CSConfig.NuttX.Families;
                fwC.Contains("OS_FAMILY_INPUT", StringComparison.Ordinal) &&
                fwC.Contains("OS_FAMILY_FLAG_SESSION_PARKED", StringComparison.Ordinal) &&
                fwC.Contains("os_input_family_reset", StringComparison.Ordinal) &&
-               fwC.Contains("g_os_input_devs[1u]", StringComparison.Ordinal) &&
-               fwC.Contains("g_os_input_event_pool[1536u]", StringComparison.Ordinal) &&
+               !fwC.Contains("g_os_input_devs", StringComparison.Ordinal) &&
+               !fwC.Contains("g_os_input_event_pool", StringComparison.Ordinal) &&
+               fwC.Contains(".dev_stride = (uint32_t)sizeof(os_input_dev)", StringComparison.Ordinal) &&
                fwC.Contains("<nuttx/typed/backend/input_storage.h>", StringComparison.Ordinal) &&
                fwC.Contains("OS_FIELD(os_input_family_config_t, event_ring, REF_STORAGE)", StringComparison.Ordinal) &&
                fwC.Contains("OS_FIELD(os_input_family_config_t, event_ring_bytes, U32)", StringComparison.Ordinal) &&
@@ -201,7 +202,7 @@ using CSConfig.NuttX.Families;
     }
 }
 
-// 4. Positive AlsoSupport pre-reservation (no input device on main board, enabled on derived board)
+// 4. Positive AlsoSupport driver inclusion & dynamic derived scaling without static pools
 {
     var profile = HardwareProfile.From(
         new AlsoSupportInputMainBoard(),
@@ -212,203 +213,45 @@ using CSConfig.NuttX.Families;
     {
         PlatformArtifacts.Write(temp.FullName, profile);
         string fwC = File.ReadAllText(Path.Combine(temp.FullName, "generated", "typed", "typed_firmware.c"));
-        Assert(fwC.Contains("g_os_input_devs[1u]", StringComparison.Ordinal) &&
-               fwC.Contains("g_os_input_event_pool[1536u]", StringComparison.Ordinal) &&
+        Assert(!fwC.Contains("g_os_input_devs", StringComparison.Ordinal) &&
+               !fwC.Contains("g_os_input_event_pool", StringComparison.Ordinal) &&
+               fwC.Contains("fake_touch_driver", StringComparison.Ordinal) &&
                profile.ConfigRequirements.Any(r => r.Symbol == "OS_INPUT" && r.Required) &&
                profile.ConfigRequirements.Any(r => r.Symbol == "OS_I2C" && r.Required),
-            "AlsoSupport must reserve g_os_input_devs[1u], g_os_input_event_pool[1536u], OS_INPUT, and OS_I2C.");
+            "AlsoSupport must register fake_touch_driver dynamically without static pools and require OS_INPUT + OS_I2C.");
     }
     finally
     {
         temp.Delete(recursive: true);
     }
+
+    var scaledProfile = HardwareProfile.From(
+        new TouchIrqMainBoard(),
+        [
+            (new TwoTouchDerivedBoard(), "devicetree/derived/two_touch.cs"),
+            (new DeeperQueueDerivedBoard(), "devicetree/derived/deeper_queue.cs")
+        ]);
+    Assert(scaledProfile.DerivedBoards.Count == 2,
+        "Derived boards scaling touch count or EventQueueDepth must succeed dynamically.");
 }
 
-// 5. Positive Firmware.Capacity auto-scaling, explicit eventBytes, and non-touch keypad node
+// 5. Positive non-touch keypad node storage request check
 {
-    var autoScaledProfile = HardwareProfile.From(new CustomInputBoard(
-        [new FakeKeypadNode("keys0") { EventQueueDepth = 64 }],
-        capacities: [InputFamily.Max(devices: 3u)]));
-    var autoCap = autoScaledProfile.GetFamilyCapacity(InputFamily.Ref);
-    Assert(autoCap[InputFamily.DevicesBudgetKey] == 3u &&
-           autoCap[InputFamily.EventBytesBudgetKey] == 3u * InputFamily.DefaultEventBytes,
-        $"Expected auto-scaled Input capacity {{devices:3, eventBytes:{3u * InputFamily.DefaultEventBytes}}}, got {autoCap[InputFamily.EventBytesBudgetKey]}.");
-
-    var explicitProfile = HardwareProfile.From(new CustomInputBoard(
-        [new FakeKeypadNode("keys0") { EventQueueDepth = 16 }],
-        capacities: [InputFamily.Max(devices: 3u, eventBytes: 2400u)]));
-    var expCap = explicitProfile.GetFamilyCapacity(InputFamily.Ref);
-    Assert(expCap[InputFamily.DevicesBudgetKey] == 3u &&
-           expCap[InputFamily.EventBytesBudgetKey] == 2400u,
-        $"Expected explicit Input capacity {{devices:3, eventBytes:2400}}, got {expCap[InputFamily.EventBytesBudgetKey]}.");
+    var keypadProfile = HardwareProfile.From(new CustomInputBoard(
+        [new FakeKeypadNode("keys0") { EventQueueDepth = 64 }]));
+    var st = keypadProfile.MainPlatform.Devices.Single().Storage.Single();
+    Assert(st.Bytes == InputFamily.DefaultEventBytes && st.Align == InputFamily.EventAlignBytes,
+        $"Expected keypad storage {InputFamily.DefaultEventBytes}B align {InputFamily.EventAlignBytes}, got {st.Bytes}B align {st.Align}.");
 }
 
-// 6. Negative Gates (Support, MergeCapacity Gate A P3-1 overflow & orphan pool, CheckSubset, Validate)
+// 6. Negative Gates (Support, Validate)
 {
-    // 6a. InputFamily.Support argument guards
+    // 6a. InputFamily.Support rejects wrong family driver
     AssertThrows<ArgumentException>(
         () => InputFamily.Support(FakeGpioPinNode.GpioDriver),
         "SupportWrongFamily");
-    AssertThrows<ArgumentOutOfRangeException>(
-        () => InputFamily.Support(FakeTouchNode.TouchDriver, maxDevices: 0u),
-        "SupportZeroDevices");
-    AssertThrows<ArgumentOutOfRangeException>(
-        () => InputFamily.Support(FakeTouchNode.TouchDriver, maxDevices: 3_000_000u),
-        "SupportDefaultEventBytesOverflow");
 
-    // 6b. Gate A P3-1: MergeCapacity 64-bit overflow -> structured OSCFG_CONFIG_MISSING (NEVER raw OverflowException!)
-    ExpectOscfgError(
-        () => HardwareProfile.From(new CustomInputBoard(
-            [],
-            alsoSupport:
-            [
-                new DriverSupport(FakeTouchNode.TouchDriver, MaxDevices: uint.MaxValue,
-                    Budgets: new Dictionary<string, uint> { ["devices"] = uint.MaxValue, ["eventBytes"] = 1536u }),
-                new DriverSupport(FakeTouchNode.TouchDriver, MaxDevices: 10u,
-                    Budgets: new Dictionary<string, uint> { ["devices"] = 10u, ["eventBytes"] = 1536u })
-            ])),
-        "OSCFG_CONFIG_MISSING",
-        "exceeds 32-bit firmware capacity limit",
-        "MergeCapacity-DevicesSumOverflow");
-
-    ExpectOscfgError(
-        () => HardwareProfile.From(new CustomInputBoard(
-            [],
-            alsoSupport:
-            [
-                new DriverSupport(FakeTouchNode.TouchDriver, MaxDevices: 1u,
-                    Budgets: new Dictionary<string, uint> { ["devices"] = 1u, ["eventBytes"] = 0xFFFFFFE8u }),
-                new DriverSupport(FakeTouchNode.TouchDriver, MaxDevices: 1u,
-                    Budgets: new Dictionary<string, uint> { ["devices"] = 1u, ["eventBytes"] = 1536u })
-            ])),
-        "OSCFG_CONFIG_MISSING",
-        "exceeds 32-bit firmware pool limit",
-        "MergeCapacity-EventBytesSumOverflow");
-
-    ExpectOscfgError(
-        () => HardwareProfile.From(new CustomInputBoard(
-            [],
-            alsoSupport: [new DriverSupport(FakeTouchNode.TouchDriver, MaxDevices: 3_000_000u)])),
-        "OSCFG_CONFIG_MISSING",
-        "exceeds 32-bit firmware pool limit",
-        "MergeCapacity-AlsoSupportDefaultEventBytesOverflow");
-
-    ExpectOscfgError(
-        () => HardwareProfile.From(new CustomInputBoard(
-            [new FakeKeypadNode("keys0")],
-            capacities: [InputFamily.Max(devices: 3_000_000u)])),
-        "OSCFG_CONFIG_MISSING",
-        "exceeds 32-bit firmware pool limit",
-        "MergeCapacity-AutoScaleEventBytesOverflow");
-
-    // 6c. Gate A P3-1: explicit rejection of devices == 0u && eventBytes > 0u + BuildStoragePools 0-device safety
-    ExpectOscfgError(
-        () => HardwareProfile.From(new CustomInputBoard(
-            [],
-            capacities: [InputFamily.Max(devices: 0u, eventBytes: 1536u)])),
-        "OSCFG_CONFIG_MISSING",
-        "0 input devices",
-        "MergeCapacity-OrphanEventPoolWithZeroDevices");
-
-    Assert(
-        InputFamily.Package.BuildStoragePools(
-            new Dictionary<string, uint> { ["devices"] = 0u, ["eventBytes"] = 1536u },
-            []).Count == 0,
-        "BuildStoragePools must emit 0 pools when maxDevices == 0.");
-
-    // 6d. MergeCapacity AlsoSupport & Capacity validation negatives
-    ExpectOscfgError(
-        () => HardwareProfile.From(new CustomInputBoard(
-            [],
-            alsoSupport: [new DriverSupport(FakeTouchNode.TouchDriver, MaxDevices: 0u)])),
-        "OSCFG_CONFIG_MISSING",
-        "MaxDevices",
-        "AlsoSupport-RawZeroMaxDevices");
-
-    ExpectOscfgError(
-        () => HardwareProfile.From(new CustomInputBoard(
-            [],
-            alsoSupport: [new DriverSupport(FakeTouchNode.TouchDriver, MaxDevices: 1u,
-                Budgets: new Dictionary<string, uint> { ["devices"] = 2u, ["eventBytes"] = 1536u })])),
-        "OSCFG_CONFIG_MISSING",
-        "must match MaxDevices",
-        "AlsoSupport-MismatchedDevicesBudget");
-
-    ExpectOscfgError(
-        () => HardwareProfile.From(new CustomInputBoard(
-            [],
-            alsoSupport: [InputFamily.Support(FakeTouchNode.TouchDriver, maxDevices: 1u, eventBytes: 1000u)])),
-        "OSCFG_CONFIG_MISSING",
-        "multiple of 24",
-        "AlsoSupport-UnalignedEventBytes");
-
-    ExpectOscfgError(
-        () => HardwareProfile.From(new CustomInputBoard(
-            [],
-            alsoSupport: [InputFamily.Support(FakeTouchNode.TouchDriver, maxDevices: 1u, eventBytes: 24u)])),
-        "OSCFG_CONFIG_MISSING",
-        "at least 384 bytes",
-        "AlsoSupport-EventBytesTooSmall");
-
-    ExpectOscfgError(
-        () => HardwareProfile.From(new CustomInputBoard(
-            [],
-            alsoSupport: [new DriverSupport(FakeTouchNode.TouchDriver, MaxDevices: 1u,
-                Budgets: new Dictionary<string, uint> { ["devices"] = 1u, ["eventBytes"] = 1536u, ["bogus"] = 1u })])),
-        "OSCFG_CONFIG_MISSING",
-        "Unknown Input AlsoSupport budget key",
-        "AlsoSupport-UnknownBudgetKey");
-
-    ExpectOscfgError(
-        () => HardwareProfile.From(new CustomInputBoard(
-            [new FakeKeypadNode("keys0"), new FakeKeypadNode("keys1", instanceId: 1u)],
-            capacities: [InputFamily.Max(devices: 1u)])),
-        "OSCFG_CONFIG_MISSING",
-        "cannot be less than",
-        "Capacity-DevicesTooSmall");
-
-    ExpectOscfgError(
-        () => HardwareProfile.From(new CustomInputBoard(
-            [new FakeKeypadNode("keys0") { EventQueueDepth = 64 }],
-            capacities: [InputFamily.Max(devices: 1u, eventBytes: 384u)])),
-        "OSCFG_CONFIG_MISSING",
-        "cannot be less than",
-        "Capacity-EventBytesTooSmall");
-
-    ExpectOscfgError(
-        () => HardwareProfile.From(new CustomInputBoard(
-            [new FakeKeypadNode("keys0")],
-            capacities: [InputFamily.Max(devices: 1u, eventBytes: 1550u)])),
-        "OSCFG_CONFIG_MISSING",
-        "multiple of 24",
-        "Capacity-EventBytesUnaligned");
-
-    ExpectOscfgError(
-        () => HardwareProfile.From(new CustomInputBoard(
-            [new FakeKeypadNode("keys0")],
-            capacities: [new FamilyCapacity(InputFamily.Ref, new Dictionary<string, uint> { ["bogus"] = 1u })])),
-        "OSCFG_CONFIG_MISSING",
-        "Unknown Input capacity budget key",
-        "Capacity-UnknownKey");
-
-    // 6e. Derived board exceeding firmware devices or eventBytes capacity
-    ExpectOscfgError(
-        () => HardwareProfile.From(
-            new TouchIrqMainBoard(),
-            [(new TwoTouchDerivedBoard(), "devicetree/derived/two_touch.cs")]),
-        "OSCFG_CONFIG_MISSING",
-        "Input device(s)",
-        "Derived-ExceedDevices");
-
-    ExpectOscfgError(
-        () => HardwareProfile.From(
-            new TouchIrqMainBoard(),
-            [(new DeeperQueueDerivedBoard(), "devicetree/derived/deeper_queue.cs")]),
-        "OSCFG_CONFIG_MISSING",
-        "Input event ring byte(s)",
-        "Derived-ExceedEventBytes");
-
-    // 6f. InputNodeBase.Validate negatives (name, depth, huge depth no overflow, contacts, dimensions, transform)
+    // 6b. InputNodeBase.Validate negatives (name, depth, huge depth no overflow, contacts, dimensions, transform)
     {
         var standaloneCtx = new ValidationContext();
         new FakeKeypadNode("0bad-input").Validate(standaloneCtx);
@@ -906,7 +749,7 @@ sealed class AlsoSupportInputMainBoard : BoardDefinition
     public override FirmwareDecl Firmware => new()
     {
         Dtb = DtbPartition.Flash(0x080E0000UL, 0x20000UL),
-        AlsoSupport = [InputFamily.Support(FakeTouchNode.TouchDriver, maxDevices: 1u, extraConfigSymbols: ["OS_I2C"])],
+        AlsoSupport = [InputFamily.Support(FakeTouchNode.TouchDriver, extraConfigSymbols: ["OS_I2C"])],
         OptionalAliases = [("touch", InputFamily.Ref)]
     };
 }
@@ -929,8 +772,7 @@ sealed class AlsoSupportInputDerivedBoard : DerivedBoard<AlsoSupportInputMainBoa
 
 sealed class CustomInputBoard(
     IReadOnlyList<IDeviceNode> devices,
-    IReadOnlyList<DriverSupport>? alsoSupport = null,
-    IReadOnlyList<FamilyCapacity>? capacities = null) : BoardDefinition
+    IReadOnlyList<DriverSupport>? alsoSupport = null) : BoardDefinition
 {
     public override IChip Chip => FakeInputChip.Instance;
     public override IClockPlan Clock => new FakeInputClockPlan();
@@ -938,7 +780,6 @@ sealed class CustomInputBoard(
     public override FirmwareDecl Firmware => new()
     {
         Dtb = DtbPartition.Flash(0x080E0000UL, 0x20000UL),
-        AlsoSupport = alsoSupport ?? [],
-        Capacity = capacities ?? []
+        AlsoSupport = alsoSupport ?? []
     };
 }

@@ -4,15 +4,11 @@ using CSConfig.Hardware;
 
 namespace CSConfig.NuttX.Families.Usb;
 
-public sealed class UsbBulkFamily : StoragePoolFamilyPackageBase
+public sealed class UsbBulkFamily : FamilyPackageBase
 {
-    public const string DevicesBudgetKey = "devices";
-    public const string StorageBytesBudgetKey = "storageBytes";
-
     public const uint DefaultRxBufBytes = 2048u;
     public const uint DefaultTxBufBytes = 2048u;
     public const uint MaxBufBytes = 65536u;
-    public const uint DefaultStorageBytesPerDevice = DefaultRxBufBytes + DefaultTxBufBytes;
 
     private static readonly CType FamilyConfigStructType =
         new("os_usb_bulk_family_config_t", "<nuttx/typed/backend/usb_bulk_storage.h>");
@@ -56,20 +52,9 @@ public sealed class UsbBulkFamily : StoragePoolFamilyPackageBase
 
     public override string CFamilyEnumMacro => "OS_FAMILY_USB_BULK";
 
-    protected override string DisplayName => "USB bulk";
-
-    protected override string StorageBudgetKey => StorageBytesBudgetKey;
-
-    protected override string StoragePoolSymbol => "g_os_usb_bulk_storage_pool";
-
-    protected override string SubsetDeviceNoun => "usb_bulk function(s)";
-
     public override string? ResetFunction => "os_usb_bulk_family_reset";
 
     public override int TeardownOrder => 42;
-
-    protected override uint GetDefaultStorageBytesPerDevice(uint effectiveAlign) =>
-        DefaultStorageBytesPerDevice;
 
     public override string? DescribeDevice(IDeviceNode node)
     {
@@ -88,17 +73,13 @@ public sealed class UsbBulkFamily : StoragePoolFamilyPackageBase
     }
 
     public static DriverSupport Support(
-        uint maxDevices = 1,
-        uint? storageBytes = null,
         IReadOnlyList<string>? extraConfigSymbols = null,
         [CallerFilePath] string file = "",
         [CallerMemberName] string member = "") =>
-        Support(BuiltInDriver, maxDevices, storageBytes, extraConfigSymbols, file, member);
+        Support(BuiltInDriver, extraConfigSymbols, file, member);
 
     public static DriverSupport Support(
         DriverRef driver,
-        uint maxDevices = 1,
-        uint? storageBytes = null,
         IReadOnlyList<string>? extraConfigSymbols = null,
         [CallerFilePath] string file = "",
         [CallerMemberName] string member = "")
@@ -111,50 +92,10 @@ public sealed class UsbBulkFamily : StoragePoolFamilyPackageBase
                 nameof(driver));
         }
 
-        if (maxDevices == 0u)
-        {
-            throw new ArgumentOutOfRangeException(
-                nameof(maxDevices),
-                maxDevices,
-                "OSCFG_CONFIG_MISSING: maxDevices must be greater than 0.");
-        }
-
-        ulong effectiveBytes64 = storageBytes is uint sb
-            ? sb
-            : (ulong)maxDevices * DefaultStorageBytesPerDevice;
-        if (effectiveBytes64 > uint.MaxValue)
-        {
-            throw new ArgumentOutOfRangeException(
-                storageBytes.HasValue ? nameof(storageBytes) : nameof(maxDevices),
-                $"OSCFG_DMA_DOMAIN: Computed USB bulk storage size ({effectiveBytes64} bytes) exceeds 32-bit pool limit.");
-        }
-
-        var budgets = new Dictionary<string, uint>(StringComparer.Ordinal)
-        {
-            [DevicesBudgetKey] = maxDevices,
-            [StorageBytesBudgetKey] = (uint)effectiveBytes64
-        };
-
         return new DriverSupport(
             driver,
-            maxDevices,
-            budgets,
             extraConfigSymbols,
             new SourceRef(file, member));
-    }
-
-    public static FamilyCapacity Max(
-        uint? devices = null,
-        uint? storageBytes = null,
-        [CallerFilePath] string file = "",
-        [CallerMemberName] string member = "")
-    {
-        var limits = new Dictionary<string, uint>(StringComparer.Ordinal);
-        if (devices is uint d)
-            limits[DevicesBudgetKey] = d;
-        if (storageBytes is uint sb)
-            limits[StorageBytesBudgetKey] = sb;
-        return new FamilyCapacity(Ref, limits, new SourceRef(file, member));
     }
 
     public static bool IsUsbBulkFamily(FamilyRef? f) =>

@@ -176,10 +176,8 @@ try
         roslynDir.Delete(true);
     }
 
-    // Derived board exceeding device count capacity (3 UARTs > 2) must fail OSCFG_CONFIG_MISSING.
-    ExpectActionError("derived exceeds UART device capacity",
-        () => HardwareProfile.From(mainBoard, [(new OverDeviceBudgetDerivedBoard(), "devicetree/derived/over_dev.cs")]),
-        "devicetree/derived/over_dev.cs:Devices OSCFG_CONFIG_MISSING:");
+    // Derived board scaling to more UART instances (3 > 2) now succeeds dynamically without static pools.
+    HardwareProfile.From(mainBoard, [(new OverDeviceBudgetDerivedBoard(), "devicetree/derived/over_dev.cs")]).Validate();
 
     // Derived board missing required main-board alias ("modbus") must fail OSCFG_CONFIG_MISSING.
     ExpectActionError("derived missing required alias",
@@ -657,7 +655,7 @@ static void RunRoslynTest5HostValidation(string boardManifestTemplate, string so
                 new()
                 {
                     Dtb = DtbPartition.Flash(0x080E0000, 16 * 1024),
-                    AlsoSupport = [UartFamily.Support(CpuOnlyContracts.Drv, maxDevices: 1, txTransport: TransportMode.Dma, rxTransport: TransportMode.Dma)]
+                    AlsoSupport = [UartFamily.Support(CpuOnlyContracts.Drv, txTransport: TransportMode.Dma, rxTransport: TransportMode.Dma)]
                 }
                 """) },
         "devicetree/board.cs", "Firmware", "OSCFG_CONFIG_MISSING", "SupportsDma=false");
@@ -678,7 +676,7 @@ static void RunRoslynTest5HostValidation(string boardManifestTemplate, string so
                 new()
                 {
                     Dtb = DtbPartition.Flash(0x080E0000, 16 * 1024),
-                    AlsoSupport = [UartFamily.Support(NoPollAlsoContracts.Drv, maxDevices: 1, txTransport: TransportMode.Poll, rxTransport: TransportMode.Irq)]
+                    AlsoSupport = [UartFamily.Support(NoPollAlsoContracts.Drv, txTransport: TransportMode.Poll, rxTransport: TransportMode.Irq)]
                 }
                 """) },
         "devicetree/board.cs", "Firmware", "OSCFG_CONFIG_MISSING", "SupportsPoll=false");
@@ -904,9 +902,8 @@ static void RunRoslynTest7DerivedBoardMatching(string boardManifestTemplate, str
             public override FirmwareDecl Firmware => new()
             {
                 Dtb = DtbPartition.Flash(0x080E0000, 16 * 1024),
-                AlsoSupport = [new DriverSupport(Test7Contracts.IncludedSpiDriver, MaxDevices: 1)],
-                OptionalAliases = [("aux", UartFamily.Ref)],
-                Capacity = [UartFamily.Max(devices: 2)]
+                AlsoSupport = [new DriverSupport(Test7Contracts.IncludedSpiDriver)],
+                OptionalAliases = [("aux", UartFamily.Ref)]
             };
         }
         """;
@@ -990,40 +987,44 @@ static void RunRoslynTest7DerivedBoardMatching(string boardManifestTemplate, str
         },
         "devicetree/derived/unlisted_drv.cs", "Devices", "OSCFG_CONFIG_MISSING", "OTHER_UART");
 
-    // 7.2a Capacity devices > Max (3 > 2)
-    ExpectRoslynBoardError("7.2a capacity devices > Max", boardManifestTemplate, socManifest,
-        new()
-        {
-            ["devicetree/board.cs"] = mainCs,
-            ["devicetree/derived/over_dev.cs"] = """
-                using System.Collections.Generic;
-                using CSConfig.Hardware;
-                using CSConfig.NuttX.Families;
-                using ST.STM32.STM32H7;
-                using ST.STM32.STM32H7.Host;
+    // 7.2a Derived board dynamically scaling beyond main board UART count (3 > 2) succeeds with identical fingerprint
+    {
+        var scaledProfile = LoadRoslynBoard(boardManifestTemplate, socManifest,
+            new()
+            {
+                ["devicetree/board.cs"] = mainCs,
+                ["devicetree/derived/over_dev.cs"] = """
+                    using System.Collections.Generic;
+                    using CSConfig.Hardware;
+                    using CSConfig.NuttX.Families;
+                    using ST.STM32.STM32H7;
+                    using ST.STM32.STM32H7.Host;
 
-                namespace ICS.Boards;
+                    namespace ICS.Boards;
 
-                public sealed class OverDevBoard : DerivedBoard<Test7MainBoard>
-                {
-                    public override string Name => "over-dev";
-                    public override IEnumerable<IDeviceNode> Devices
+                    public sealed class OverDevBoard : DerivedBoard<Test7MainBoard>
                     {
-                        get
+                        public override string Name => "over-dev";
+                        public override IEnumerable<IDeviceNode> Devices
                         {
-                            var h7 = (PartSelection)Chip;
-                            return
-                            [
-                                Base.Device("uart0"),
-                                Base.Device("uart1"),
-                                new Uart("uart2", h7.USART3) { Tx = h7.PB10, Rx = h7.PB11 }
-                            ];
+                            get
+                            {
+                                var h7 = (PartSelection)Chip;
+                                return
+                                [
+                                    Base.Device("uart0"),
+                                    Base.Device("uart1"),
+                                    new Uart("uart2", h7.USART3) { Tx = h7.PB10, Rx = h7.PB11 }
+                                ];
+                            }
                         }
                     }
-                }
-                """
-        },
-        "devicetree/derived/over_dev.cs", "Devices", "OSCFG_CONFIG_MISSING");
+                    """
+            });
+        scaledProfile.Validate();
+        if (scaledProfile.DerivedBoards.Count != 1 || scaledProfile.DerivedBoards[0].Platform.Devices.Count != 3)
+            throw new Exception("7.2a: Derived board with 3 UARTs must load cleanly under dynamic allocation.");
+    }
 
     // 7.2b Derived board using DMA when main board has OS_DMA=n -> OSCFG_CONFIG_MISSING
     ExpectRoslynBoardError("7.2b derived uses DMA without OS_DMA in main board", boardManifestTemplate, socManifest,
@@ -1339,8 +1340,7 @@ static void RunRoslynTest7DerivedBoardMatching(string boardManifestTemplate, str
                 public override Chosen Chosen => new() { Console = "uart0" };
                 public override FirmwareDecl Firmware => new()
                 {
-                    Dtb = DtbPartition.Flash(0x080E0000, {{dtbSize}}),
-                    Capacity = [UartFamily.Max(devices: 3)]
+                    Dtb = DtbPartition.Flash(0x080E0000, {{dtbSize}})
                 };
             }
             """;
@@ -1836,7 +1836,7 @@ static void RunSdmmcGraphAndCrossCompileChecks(
             public override FirmwareDecl Firmware => new()
             {
                 Dtb = DtbPartition.Flash(0x080E0000, 16 * 1024),
-                AlsoSupport = [Sdmmc.Support(maxDevices: 1, transport: TransportMode.Dma, bounceSectors: 8)],
+                AlsoSupport = [Sdmmc.Support(transport: TransportMode.Dma)],
                 OptionalAliases = [("sdcard", BlockFamily.Ref)]
             };
         }
@@ -2083,7 +2083,7 @@ static void RunSdmmcGraphAndCrossCompileChecks(
                 new()
                 {
                     Dtb = DtbPartition.Flash(0x080E0000, 16 * 1024),
-                    AlsoSupport = [Sdmmc.Support(maxDevices: 1, transport: TransportMode.Dma, bounceSectors: 8)]
+                    AlsoSupport = [Sdmmc.Support(transport: TransportMode.Dma)]
                 }
                 """) },
         "devicetree/board.cs", "Clock", "OSCFG_CLOCK_CONFLICT", "STM32H7_SDMMC");
@@ -2191,9 +2191,10 @@ static void RunSdmmcGraphAndCrossCompileChecks(
                 """) },
         "devicetree/board.cs", "Devices", "OSCFG_IRQ_CONFLICT", "8..15");
 
-    // 2h. Bus-matrix IDMA unreachable bounce window:
-    //     SDMMC1 (D1 AXI master 6) cannot reach D2_SRAM ("not reachable"), whereas SDMMC2 (D2 master 7) reaches D2_SRAM
-    //     and hits default .bss placement check; neither reaches DTCM ("not reachable") -> OSCFG_DMA_DOMAIN
+    // 2h. Bus-matrix IDMA bounce window reachability & dynamic on-chip heap placement:
+    //     SDMMC1 (D1 AXI master 6) cannot reach D2_SRAM ("not reachable");
+    //     SDMMC2 (D2 master 7) CAN reach D2_SRAM and now succeeds dynamically with window-pinned D2_SRAM budget;
+    //     neither reaches DTCM ("not reachable") -> OSCFG_DMA_DOMAIN.
     ExpectRoslynBoardError("SDMMC1 bounce in unreachable D2_SRAM", boardManifestTemplate, socManifest,
         new() { ["devicetree/board.cs"] = MakeSdmmcBoardCs(
             sdmmcExpr: """
@@ -2206,17 +2207,22 @@ static void RunSdmmcGraphAndCrossCompileChecks(
                 """) },
         "devicetree/board.cs", "Devices", "OSCFG_DMA_DOMAIN", "D2_SRAM", "cannot reach bounce memory domain");
 
-    ExpectRoslynBoardError("SDMMC2 reaches D2_SRAM (hits .bss placement check)", boardManifestTemplate, socManifest,
-        new() { ["devicetree/board.cs"] = MakeSdmmcBoardCs(
-            sdmmcExpr: """
-                new Sdmmc("sd0", H723.SDMMC2)
-                {
-                    Ck = H723.PD6, Cmd = H723.PA0,
-                    Data = [H723.PB14, H723.PB15, H723.PG11, H723.PG12],
-                    BounceSectors = 8, BounceMemoryDomain = "D2_SRAM"
-                }
-                """) },
-        "devicetree/board.cs", "Devices", "OSCFG_DMA_DOMAIN", "D2_SRAM", "default .bss RAM window 'AXI_SRAM'");
+    {
+        var sd2D2Profile = LoadRoslynBoard(boardManifestTemplate, socManifest,
+            new() { ["devicetree/board.cs"] = MakeSdmmcBoardCs(
+                sdmmcExpr: """
+                    new Sdmmc("sd0", H723.SDMMC2)
+                    {
+                        Ck = H723.PD6, Cmd = H723.PA0,
+                        Data = [H723.PB14, H723.PB15, H723.PG11, H723.PG12],
+                        BounceSectors = 8, BounceMemoryDomain = "D2_SRAM"
+                    }
+                    """) });
+        sd2D2Profile.Validate();
+        string specJson = OnChipHeapSpecEmitter.Emit(sd2D2Profile);
+        if (!specJson.Contains("\"window\": \"D2_SRAM\"", StringComparison.Ordinal))
+            throw new Exception("SDMMC2 with BounceMemoryDomain='D2_SRAM' must emit window-pinned D2_SRAM budget in onchip_heap_spec.json.");
+    }
 
     ExpectRoslynBoardError("SDMMC2 bounce in unreachable DTCM", boardManifestTemplate, socManifest,
         new() { ["devicetree/board.cs"] = MakeSdmmcBoardCs(
@@ -2507,7 +2513,7 @@ sealed class OptionalAliasMainBoard : BoardDefinition
     public override FirmwareDecl Firmware => new()
     {
         Dtb = DtbPartition.Flash(0x080E0000, 16 * 1024),
-        AlsoSupport = [new DriverSupport(OptionalAliasWrongFamilyDerivedBoard.OtherDriver, MaxDevices: 1)],
+        AlsoSupport = [new DriverSupport(OptionalAliasWrongFamilyDerivedBoard.OtherDriver)],
         OptionalAliases = [("aux", UartFamily.Ref)]
     };
 }
@@ -2619,7 +2625,7 @@ sealed class IrqMainWithDmaSupportBoard : BoardDefinition
         Dtb = DtbPartition.Flash(0x080E0000, 16 * 1024),
         AlsoSupport =
         [
-            UartFamily.Support(Uart.DriverRef, maxDevices: 2, txTransport: TransportMode.Dma, rxTransport: TransportMode.Dma)
+            UartFamily.Support(Uart.DriverRef, txTransport: TransportMode.Dma, rxTransport: TransportMode.Dma)
         ]
     };
 }
@@ -2740,7 +2746,7 @@ sealed class AlsoSchemaMainBoard : BoardDefinition
     public override FirmwareDecl Firmware => new()
     {
         Dtb = DtbPartition.Flash(0x080E0000, 16 * 1024),
-        AlsoSupport = [UartFamily.Support(AlsoDriver, maxDevices: 1)]
+        AlsoSupport = [UartFamily.Support(AlsoDriver)]
     };
 }
 

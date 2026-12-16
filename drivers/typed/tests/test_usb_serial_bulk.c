@@ -648,15 +648,25 @@ static os_usb_serial_family_config_t g_ser_fcfg;
 static os_usb_bulk_family_config_t   g_bulk_fcfg;
 static bool                          g_swap_ser_bulk_ifaces;
 
-static os_usb_dev_instance    g_usb_inst[1];
-static os_usb_serial_instance g_ser_inst[1];
-static os_usb_bulk_instance   g_bulk_inst[1];
-
-static os_device_desc g_devs[3];
-static os_resource    g_res_pool[4];
 static os_alias_entry g_aliases[3];
 static uint8_t        g_fdt_blob[2048];
-static _Alignas(8) uint8_t g_cfg_arena[1024];
+
+static const os_device_desc *test_dev(uint32_t i)
+{
+  return os_platform_device_at(i);
+}
+
+static os_usb_serial_instance *test_ser_inst(void)
+{
+  const os_device_desc *d = os_platform_device_at(1u);
+  return d != NULL ? (os_usb_serial_instance *)(uintptr_t)d->runtime : NULL;
+}
+
+static os_usb_bulk_instance *test_bulk_inst(void)
+{
+  const os_device_desc *d = os_platform_device_at(2u);
+  return d != NULL ? (os_usb_bulk_instance *)(uintptr_t)d->runtime : NULL;
+}
 
 static const uint8_t k_dev_desc[18] =
 {
@@ -755,10 +765,8 @@ static const os_family_entry g_fam_entries[3] =
     .family_fields = NULL,
     .family_field_count = 0u,
     .flags = OS_FAMILY_FLAG_SESSION_PARKED,
-    .dev_pool = (uint8_t *)g_usb_inst,
     .dev_stride = (uint32_t)sizeof(os_usb_dev_instance),
     .dev_align = (uint32_t)_Alignof(os_usb_dev_instance),
-    .dev_capacity = 1u,
     .reset = os_usb_dev_family_reset
   },
   {
@@ -769,10 +777,8 @@ static const os_family_entry g_fam_entries[3] =
     .family_fields = NULL,
     .family_field_count = 0u,
     .flags = OS_FAMILY_FLAG_CONSOLE_CAPABLE,
-    .dev_pool = (uint8_t *)g_ser_inst,
     .dev_stride = (uint32_t)sizeof(os_usb_serial_instance),
     .dev_align = (uint32_t)_Alignof(os_usb_serial_instance),
-    .dev_capacity = 1u,
     .reset = os_usb_serial_family_reset,
     .console_ops = &g_os_usb_serial_console_ops
   },
@@ -784,10 +790,8 @@ static const os_family_entry g_fam_entries[3] =
     .family_fields = NULL,
     .family_field_count = 0u,
     .flags = 0u,
-    .dev_pool = (uint8_t *)g_bulk_inst,
     .dev_stride = (uint32_t)sizeof(os_usb_bulk_instance),
     .dev_align = (uint32_t)_Alignof(os_usb_bulk_instance),
-    .dev_capacity = 1u,
     .reset = os_usb_bulk_family_reset
   }
 };
@@ -958,8 +962,6 @@ static os_result boot_usb_composite(bool hs_capable,
     }
   os_usb_put_be32(g_fdt_blob + crc_off, crc ^ UINT32_C(0xFFFFFFFF));
 
-  memset(g_devs, 0, sizeof(g_devs));
-  memset(g_res_pool, 0, sizeof(g_res_pool));
   memset(g_aliases, 0, sizeof(g_aliases));
   g_aliases[0].alias = "usb_main";
   g_aliases[0].family = OS_FAMILY_USB_DEV;
@@ -969,12 +971,6 @@ static os_result boot_usb_composite(bool hs_capable,
   g_aliases[2].family = OS_FAMILY_USB_BULK;
 
   memset(&bd, 0, sizeof(bd));
-  bd.devices = g_devs;
-  bd.device_capacity = 3u;
-  bd.resource_pool = g_res_pool;
-  bd.resource_capacity = 4u;
-  bd.config_arena = g_cfg_arena;
-  bd.config_arena_bytes = sizeof(g_cfg_arena);
   bd.families = g_fam_entries;
   bd.family_count = 3u;
   bd.drivers = g_drv_entries;
@@ -1635,15 +1631,16 @@ static int run_open_device_tests(void)
   printf("[test] usb_serial / usb_bulk open_device() contracts...\n");
   TEST_CHECK(boot_usb_composite(false, 128u, false).code == OS_OK);
 
-  for (i = 0u; i < 3u; i++)
+  for (i = 0u; i < os_platform_device_count(); i++)
     {
-      if (g_devs[i].family == OS_FAMILY_USB_SERIAL)
+      const os_device_desc *d = test_dev(i);
+      if (d != NULL && d->family == OS_FAMILY_USB_SERIAL)
         {
-          ser_dev = &g_devs[i];
+          ser_dev = d;
         }
-      else if (g_devs[i].family == OS_FAMILY_USB_BULK)
+      else if (d != NULL && d->family == OS_FAMILY_USB_BULK)
         {
-          bulk_dev = &g_devs[i];
+          bulk_dev = d;
         }
     }
   TEST_CHECK(ser_dev != NULL && bulk_dev != NULL);
@@ -2163,7 +2160,7 @@ static int run_serial_disconnect_first_reset_test(void)
   TEST_CHECK(!g_udc.started);
   TEST_CHECK(!g_udc.in[2].open && !g_udc.out[2].open);
   TEST_CHECK(!os_typed_dev_is_ready_acq(
-    &((const os_typed_dev_sync *)(uintptr_t)g_ser_inst[0].port.sync_storage)->slot_state));
+    &((const os_typed_dev_sync *)(uintptr_t)test_ser_inst()->port.sync_storage)->slot_state));
 
   CloseHandle(cb->entered_ev);
   CloseHandle(cb->release_ev);
@@ -2216,7 +2213,7 @@ static int run_serial_disconnect_first_reset_test(void)
   TEST_CHECK(InterlockedCompareExchange(&cb->cb_done, 0, 0) == 1);
   TEST_CHECK(rctx.worker_hits > 0u);
   TEST_CHECK(!g_udc.started && !os_typed_dev_is_ready_acq(
-    &((const os_typed_dev_sync *)(uintptr_t)g_ser_inst[0].port.sync_storage)->slot_state));
+    &((const os_typed_dev_sync *)(uintptr_t)test_ser_inst()->port.sync_storage)->slot_state));
 
   CloseHandle(cb->entered_ev);
   CloseHandle(cb->release_ev);
@@ -2254,7 +2251,7 @@ static int run_serial_disconnect_first_reset_test(void)
                wctx.res.code == OS_DISCONNECTED);
     TEST_CHECK(!g_udc.started && !g_udc.in[2].open);
     TEST_CHECK(!os_typed_dev_is_ready_acq(
-      &((const os_typed_dev_sync *)(uintptr_t)g_ser_inst[0].port.sync_storage)->slot_state));
+      &((const os_typed_dev_sync *)(uintptr_t)test_ser_inst()->port.sync_storage)->slot_state));
     os_platform_reset();
   }
 
@@ -2390,7 +2387,7 @@ static int run_serial_tx_gate_and_fault_tests(void)
   }
 
   /* 5. Re-probe rejection (OS_BUSY while open) + mask==0 drain during close */
-  TEST_CHECK(os_usb_serial_driver.probe(&g_devs[1], NULL).code == OS_BUSY);
+  TEST_CHECK(os_usb_serial_driver.probe(test_dev(1u), NULL).code == OS_BUSY);
   {
     w5_ser_cb_ctx *cb = (w5_ser_cb_ctx *)calloc(1u, sizeof(*cb));
     os_usb_serial_listener dummy_cb;
@@ -2439,7 +2436,7 @@ static int run_serial_tx_gate_and_fault_tests(void)
   }
 
   /* 6. Idle re-probe rejection (OS_ALREADY_EXISTS after close) */
-  TEST_CHECK(os_usb_serial_driver.probe(&g_devs[1], NULL).code ==
+  TEST_CHECK(os_usb_serial_driver.probe(test_dev(1u), NULL).code ==
              OS_ALREADY_EXISTS);
 
   os_platform_reset();
@@ -2495,7 +2492,7 @@ static int run_bulk_disconnect_first_reset_test(void)
   TEST_CHECK(!g_udc.started);
   TEST_CHECK(!g_udc.in[3].open && !g_udc.out[3].open);
   TEST_CHECK(!os_typed_dev_is_ready_acq(
-    &((const os_typed_dev_sync *)(uintptr_t)g_bulk_inst[0].port.sync_storage)->slot_state));
+    &((const os_typed_dev_sync *)(uintptr_t)test_bulk_inst()->port.sync_storage)->slot_state));
 
   CloseHandle(cb->entered_ev);
   CloseHandle(cb->release_ev);
@@ -2540,7 +2537,7 @@ static int run_bulk_disconnect_first_reset_test(void)
                wctx.res.code == OS_DISCONNECTED);
     TEST_CHECK(!g_udc.started && !g_udc.in[3].open);
     TEST_CHECK(!os_typed_dev_is_ready_acq(
-      &((const os_typed_dev_sync *)(uintptr_t)g_bulk_inst[0].port.sync_storage)->slot_state));
+      &((const os_typed_dev_sync *)(uintptr_t)test_bulk_inst()->port.sync_storage)->slot_state));
     os_platform_reset();
   }
 
@@ -2820,7 +2817,7 @@ static int run_bulk_contention_overflow_and_fault_tests(void)
   }
 
   /* 6. Re-probe rejection + mask==0 drain during close */
-  TEST_CHECK(os_usb_bulk_driver.probe(&g_devs[2], NULL).code == OS_BUSY);
+  TEST_CHECK(os_usb_bulk_driver.probe(test_dev(2u), NULL).code == OS_BUSY);
   {
     w5_bulk_cb_ctx *cb = (w5_bulk_cb_ctx *)calloc(1u, sizeof(*cb));
     os_usb_bulk_listener dummy_cb;
@@ -2866,7 +2863,7 @@ static int run_bulk_contention_overflow_and_fault_tests(void)
     CloseHandle(rel_th);
   }
 
-  TEST_CHECK(os_usb_bulk_driver.probe(&g_devs[2], NULL).code ==
+  TEST_CHECK(os_usb_bulk_driver.probe(test_dev(2u), NULL).code ==
              OS_ALREADY_EXISTS);
 
   os_platform_reset();
@@ -3000,15 +2997,15 @@ static int test_r2_usb_serial_bulk_probe_race_and_lock_reuse(void)
   TEST_CHECK(boot_usb_composite(false, 256u, false).code == OS_OK);
   os_usb_serial_family_reset();
   os_usb_bulk_family_reset();
-  memset(g_ser_inst, 0, sizeof(g_ser_inst));
-  memset(g_bulk_inst, 0, sizeof(g_bulk_inst));
+  memset(test_ser_inst(), 0, sizeof(os_usb_serial_instance));
+  memset(test_bulk_inst(), 0, sizeof(os_usb_bulk_instance));
 
-  if (run_r2_probe_race_for_class(&os_usb_serial_driver, &g_devs[1],
+  if (run_r2_probe_race_for_class(&os_usb_serial_driver, test_dev(1u),
                                   true) != 0)
     {
       return 1;
     }
-  if (run_r2_probe_race_for_class(&os_usb_bulk_driver, &g_devs[2],
+  if (run_r2_probe_race_for_class(&os_usb_bulk_driver, test_dev(2u),
                                   false) != 0)
     {
       return 1;

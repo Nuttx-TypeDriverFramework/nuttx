@@ -145,11 +145,12 @@ var h723 = STM32H723ZGT6.Chip;
             .ToHashSet(StringComparer.Ordinal);
         Check(!bWinNames.Contains("OCTOSPI1"), "ics-stm32h723zg-b.dtb /memory-windows must exclude OCTOSPI1.");
 
-        // Verify exact multi-driver MTD drv_priv quotas (1 ospi0 + AlsoSupport(w25qxx, 1) -> [1u] each, not [2u]!)
-        Check(fwC.Contains("static os_mtd_dev g_os_mtd_devs[2u];", StringComparison.Ordinal) &&
-              fwC.Contains("static stm32h7_ospi_flash_priv_storage g_os_drv_priv_stm32h7_ospi_flash_driver[1u];", StringComparison.Ordinal) &&
-              fwC.Contains("static w25qxx_priv_storage g_os_drv_priv_w25qxx_driver[1u];", StringComparison.Ordinal),
-            "V1.3 typed_firmware.c must emit exact per-driver MTD priv pools: ospi[1u] and w25qxx[1u] (no double-quota).");
+        // Verify MTD family metadata & driver registration without static device/priv pools
+        Check(!fwC.Contains("g_os_mtd_devs", StringComparison.Ordinal) &&
+              !fwC.Contains("g_os_drv_priv_", StringComparison.Ordinal) &&
+              fwC.Contains(".dev_stride = (uint32_t)sizeof(os_mtd_dev)", StringComparison.Ordinal) &&
+              fwC.Contains("&w25qxx_driver", StringComparison.Ordinal),
+            "V1.3 typed_firmware.c must register MTD family and ospi/w25qxx drivers dynamically without static pools.");
 
         // Verify generated firmware artifacts
         Check(fwC.Contains("&stm32h7_ospi_flash_driver", StringComparison.Ordinal) &&
@@ -172,8 +173,9 @@ var h723 = STM32H723ZGT6.Chip;
             "OS_MTD must be derived 'y' and read-only.");
         Check(cfg.Find("STM32H7_OSPI_FLASH").Value == "y" && !cfg.Find("STM32H7_OSPI_FLASH").Editable,
             "STM32H7_OSPI_FLASH must be derived 'y' and read-only.");
-        Check(cfg.Find("TESTING_TYPED_OSPI_TEST").Value == "y",
-            "TESTING_TYPED_OSPI_TEST must be enabled in V1.3 defconfig.");
+        var ospiTestSym = cfg.Find("TESTING_TYPED_OSPI_TEST");
+        Check(ospiTestSym.Editable && (ospiTestSym.Value == "y" || ospiTestSym.Value == "n"),
+            "TESTING_TYPED_OSPI_TEST must be visible and editable when OS_MTD and STM32H7_OSPI_FLASH are enabled.");
 
         Console.WriteLine($"[INFO] V1.3 33-device board.dtb = {mainDtb.Length} B, board_b.dtb = {boardBDtb.Length} B.");
     }
@@ -430,8 +432,9 @@ var h723 = STM32H723ZGT6.Chip;
         byte[] dualDtb = File.ReadAllBytes(Path.Combine(genDir, "board.dtb"));
         string dualFwC = File.ReadAllText(Path.Combine(genDir, "typed_firmware.c"));
 
-        Check(dualFwC.Contains("g_os_drv_priv_stm32h7_ospi_flash_driver[2u]", StringComparison.Ordinal),
-            "Dual OSPI typed_firmware.c must generate g_os_drv_priv_stm32h7_ospi_flash_driver[2u].");
+        Check(!dualFwC.Contains("g_os_drv_priv_", StringComparison.Ordinal) &&
+              dualFwC.Contains("&stm32h7_ospi_flash_driver", StringComparison.Ordinal),
+            "Dual OSPI typed_firmware.c must register stm32h7_ospi_flash_driver dynamically without static priv pools.");
         Check(dualFwC.Contains("OCTOSPI1_R_BASE", StringComparison.Ordinal) &&
               dualFwC.Contains("OCTOSPI2_R_BASE", StringComparison.Ordinal) &&
               dualFwC.Contains("OCTOSPI1_BASE", StringComparison.Ordinal) &&
@@ -483,23 +486,14 @@ var h723 = STM32H723ZGT6.Chip;
         if (dualTemp.Exists) dualTemp.Delete(recursive: true);
     }
 
-    // Negative: Main board has 1 ospi0 + AlsoSupport(w25qxx, 1) (MTD family cap=2, per-driver ospi cap=1) ->
-    //           Derived board declaring 2 ospi devices must fail OSCFG_CONFIG_MISSING!
-    bool dualDerivedRejected = false;
-    try
-    {
-        _ = HardwareProfile.From(
-            new SingleOspiPlusW25qSupportBoard(),
-            derivedBoards: [(new DerivedDualOspiOverQuotaBoard(), "derived_dual_ospi.cs")],
-            mainSourceFile: "single_ospi_main.cs");
-    }
-    catch (InvalidDataException ex) when (ex.Message.Contains("OSCFG_CONFIG_MISSING", StringComparison.Ordinal) &&
-                                          ex.Message.Contains("stm32h7_ospi_flash_driver", StringComparison.Ordinal))
-    {
-        dualDerivedRejected = true;
-    }
-    Check(dualDerivedRejected,
-        "Derived board declaring 2 OSPI devices when firmware only provisioned 1 OSPI + 1 W25Qxx must fail OSCFG_CONFIG_MISSING.");
+    // Positive: Main board has 1 ospi0 + AlsoSupport(w25qxx) -> Derived board declaring 2 OSPI devices succeeds dynamically!
+    var dynamicDualDerivedProfile = HardwareProfile.From(
+        new SingleOspiPlusW25qSupportBoard(),
+        derivedBoards: [(new DerivedDualOspiOverQuotaBoard(), "derived_dual_ospi.cs")],
+        mainSourceFile: "single_ospi_main.cs");
+    dynamicDualDerivedProfile.Validate();
+    Check(dynamicDualDerivedProfile.DerivedBoards[0].Platform.Devices.OfType<OspiFlash>().Count() == 2,
+        "Derived board declaring 2 OSPI devices must succeed dynamically when firmware includes stm32h7_ospi_flash_driver.");
 }
 
 Console.WriteLine("OspiFlashChecks passed.");
@@ -735,8 +729,7 @@ sealed class SingleOspiPlusW25qSupportBoard : BoardDefinition
         Header: "<w25qxx/w25qxx.h>",
         ConfigSymbol: "W25QXX",
         Family: MtdFamily.Ref,
-        ConfigSchema: new CStruct(new CType("w25qxx_driver_config_t", "<w25qxx/w25qxx.h>"), [new CField("max_hz", new CInt(20_000_000u, CIntKind.U32))]),
-        PrivStateType: new CType("w25qxx_priv_storage", "<w25qxx/w25qxx.h>"));
+        ConfigSchema: new CStruct(new CType("w25qxx_driver_config_t", "<w25qxx/w25qxx.h>"), [new CField("max_hz", new CInt(20_000_000u, CIntKind.U32))]));
 
     public override string Name => "single-ospi-plus-w25q";
     public override IChip Chip => H723;
@@ -756,7 +749,7 @@ sealed class SingleOspiPlusW25qSupportBoard : BoardDefinition
     public override FirmwareDecl Firmware => new()
     {
         Dtb = DtbPartition.Flash(0x080E0000, 16 * 1024),
-        AlsoSupport = [MtdFamily.Support(SyntheticW25qxxDriver, maxDevices: 1)]
+        AlsoSupport = [MtdFamily.Support(SyntheticW25qxxDriver)]
     };
 }
 

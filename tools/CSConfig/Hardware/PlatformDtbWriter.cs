@@ -78,6 +78,17 @@ public static class PlatformDtbWriter
             throw new InvalidDataException($"{boardSrc.File}:{nameof(IPlatform.Chosen)} OSCFG_TOPOLOGY: Platform Chosen must not be null.");
         if (platform.MemoryWindows is null)
             throw new InvalidDataException($"{boardSrc.File}:{nameof(IPlatform.MemoryWindows)} OSCFG_DMA_DOMAIN: Platform MemoryWindows must not be null.");
+        if (platform.Chip.MemoryWindows is null)
+            throw new InvalidDataException($"{boardSrc.File}:{nameof(IChip.MemoryWindows)} OSCFG_DMA_DOMAIN: Chip MemoryWindows must not be null.");
+
+        var onChipWindowNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var w in platform.Chip.MemoryWindows)
+        {
+            if (w is null)
+                throw new InvalidDataException($"{boardSrc.File}:{nameof(IChip.MemoryWindows)} OSCFG_DMA_DOMAIN: Chip MemoryWindows must not contain null entries.");
+            if (CValueValidation.TryNormalizeOptionalSingleLineStrictUtf8(w.Name, out string? onChipName, out _) && onChipName is not null)
+                onChipWindowNames.Add(onChipName);
+        }
 
         if (!platform.IsCompiled)
         {
@@ -135,20 +146,14 @@ public static class PlatformDtbWriter
         dtb.PropertyString("architecture", platform.Chip.Architecture);
         dtb.PropertyU32("is-derived", platform.IsDerived ? 1u : 0u);
 
-        if (platform.MemoryWindows.Count > 0)
-        {
-            var winErrors = new List<string>();
-            IReadOnlyList<MemoryWindow> validatedWindows = BoardPlatform.ValidateMemoryWindows(
-                platform.MemoryWindows,
-                platform.Chip.AddressBits,
-                "Memory window",
-                winErrors);
-            if (winErrors.Count > 0)
-            {
-                throw new InvalidDataException(
-                    $"{boardSrc.File}:{nameof(IPlatform.MemoryWindows)} OSCFG_DMA_DOMAIN: {winErrors[0]}");
-            }
+        var memoryWindowMap = BuildValidatedMemoryWindowMap(
+            platform.MemoryWindows,
+            platform.Chip.AddressBits,
+            boardSrc,
+            out IReadOnlyList<MemoryWindow> validatedWindows);
 
+        if (validatedWindows.Count > 0)
+        {
             var sortedWindows = validatedWindows
                 .OrderBy(w => w.CpuBase)
                 .ThenBy(w => w.DmaBase)
@@ -188,7 +193,7 @@ public static class PlatformDtbWriter
         dtb.EndNode();
 
         EmitProvidersNode(dtb, sortedProviders, providerPhandles, boardSrc);
-        EmitDevicesNode(dtb, sortedDevices, devicePhandles, providerPhandles, boardSrc);
+        EmitDevicesNode(dtb, sortedDevices, devicePhandles, providerPhandles, memoryWindowMap, onChipWindowNames, boardSrc);
 
         dtb.EndNode();
 
@@ -236,6 +241,13 @@ public static class PlatformDtbWriter
             throw new InvalidDataException($"{boardSrc.File}:{nameof(IPlatform.Providers)} OSCFG_TOPOLOGY: Base platform Providers must not be null.");
         if (basePlatform.Devices is null)
             throw new InvalidDataException($"{boardSrc.File}:{nameof(IPlatform.Devices)} OSCFG_TOPOLOGY: Base platform Devices must not be null.");
+        if (basePlatform.MemoryWindows is null)
+            throw new InvalidDataException($"{boardSrc.File}:{nameof(IPlatform.MemoryWindows)} OSCFG_DMA_DOMAIN: Base platform MemoryWindows must not be null.");
+        var memoryWindowMap = BuildValidatedMemoryWindowMap(
+            basePlatform.MemoryWindows,
+            basePlatform.Chip.AddressBits,
+            boardSrc,
+            out _);
         SourceRef aliasSrc = new(boardSrc.File, nameof(BoardDefinition.Aliases));
 
         if (overlayDevices.Count == 0)
@@ -407,7 +419,7 @@ public static class PlatformDtbWriter
             dtb.EndNode();
         }
 
-        EmitDevicesNode(dtb, sortedOverlayDevices, devicePhandles, providerPhandles, boardSrc);
+        EmitDevicesNode(dtb, sortedOverlayDevices, devicePhandles, providerPhandles, memoryWindowMap, onChipWindowNames: null, boardSrc);
 
         if (validatedAliases.Count > 0)
         {
@@ -426,13 +438,13 @@ public static class PlatformDtbWriter
 
     private static void ValidateRootMetadata(IPlatform platform, SourceRef boardSrc)
     {
-        if (string.IsNullOrWhiteSpace(platform.BoardName) || !CValueValidation.TryValidateStrictUtf8String(platform.BoardName, out _))
+        if (!CValueValidation.TryValidateSingleLineStrictUtf8(platform.BoardName, out _) || string.IsNullOrWhiteSpace(platform.BoardName))
             throw new InvalidDataException($"{boardSrc.File}:Name OSCFG_TOPOLOGY: Board name must be a non-empty valid UTF-8 string without control characters.");
         if (platform.Chip is null)
             throw new InvalidDataException($"{boardSrc.File}:Chip OSCFG_TOPOLOGY: Platform Chip must not be null.");
-        if (string.IsNullOrWhiteSpace(platform.Chip.Name) || !CValueValidation.TryValidateStrictUtf8String(platform.Chip.Name, out _))
+        if (!CValueValidation.TryValidateSingleLineStrictUtf8(platform.Chip.Name, out _) || string.IsNullOrWhiteSpace(platform.Chip.Name))
             throw new InvalidDataException($"{boardSrc.File}:Chip OSCFG_TOPOLOGY: Chip.Name must be a non-empty valid UTF-8 string without control characters.");
-        if (string.IsNullOrWhiteSpace(platform.Chip.Architecture) || !CValueValidation.TryValidateStrictUtf8String(platform.Chip.Architecture, out _))
+        if (!CValueValidation.TryValidateSingleLineStrictUtf8(platform.Chip.Architecture, out _) || string.IsNullOrWhiteSpace(platform.Chip.Architecture))
             throw new InvalidDataException($"{boardSrc.File}:Chip OSCFG_TOPOLOGY: Chip.Architecture must be a non-empty valid UTF-8 string without control characters.");
         if (platform.Chip.AddressBits is not (32 or 64))
             throw new InvalidDataException($"{boardSrc.File}:Chip OSCFG_TOPOLOGY: Chip.AddressBits must be 32 or 64, got {platform.Chip.AddressBits}.");
@@ -449,20 +461,20 @@ public static class PlatformDtbWriter
         if (!CValueValidation.IsValidIdentifier(device.Name))
             throw new InvalidDataException($"{devSrc.File}:{devSrc.Member} OSCFG_TOPOLOGY: {labelPrefix} name '{device.Name}' must be a valid C identifier.");
         if (device.Family is null ||
-            string.IsNullOrWhiteSpace(device.Family.Name) ||
-            !CValueValidation.TryValidateStrictUtf8String(device.Family.Name, out _))
+            !CValueValidation.TryValidateSingleLineStrictUtf8(device.Family.Name, out _) ||
+            string.IsNullOrWhiteSpace(device.Family.Name))
         {
             throw new InvalidDataException($"{devSrc.File}:{devSrc.Member} OSCFG_TOPOLOGY: {labelPrefix} '{device.Name}' must declare a non-empty valid Family.");
         }
         if (device.Driver is null)
             throw new InvalidDataException($"{devSrc.File}:{devSrc.Member} OSCFG_TOPOLOGY: {labelPrefix} '{device.Name}' must declare a non-null Driver.");
-        if (string.IsNullOrWhiteSpace(device.Driver.Compatible) ||
-            !CValueValidation.TryValidateStrictUtf8String(device.Driver.Compatible, out _))
+        if (!CValueValidation.TryValidateSingleLineStrictUtf8(device.Driver.Compatible, out _) ||
+            string.IsNullOrWhiteSpace(device.Driver.Compatible))
         {
             throw new InvalidDataException($"{devSrc.File}:{devSrc.Member} OSCFG_TOPOLOGY: {labelPrefix} '{device.Name}' Driver.Compatible must be a non-empty valid string.");
         }
-        if (string.IsNullOrWhiteSpace(device.Driver.Symbol) ||
-            !CValueValidation.TryValidateStrictUtf8String(device.Driver.Symbol, out _))
+        if (!CValueValidation.TryValidateSingleLineStrictUtf8(device.Driver.Symbol, out _) ||
+            string.IsNullOrWhiteSpace(device.Driver.Symbol))
         {
             throw new InvalidDataException($"{devSrc.File}:{devSrc.Member} OSCFG_TOPOLOGY: {labelPrefix} '{device.Name}' Driver.Symbol must be a non-empty valid string.");
         }
@@ -702,11 +714,43 @@ public static class PlatformDtbWriter
         dtb.EndNode();
     }
 
+    private static Dictionary<string, MemoryWindow> BuildValidatedMemoryWindowMap(
+        IReadOnlyList<MemoryWindow> windows,
+        int addressBits,
+        SourceRef boardSrc,
+        out IReadOnlyList<MemoryWindow> validatedWindows)
+    {
+        var map = new Dictionary<string, MemoryWindow>(StringComparer.OrdinalIgnoreCase);
+        if (windows.Count == 0)
+        {
+            validatedWindows = [];
+            return map;
+        }
+
+        var winErrors = new List<string>();
+        validatedWindows = BoardPlatform.ValidateMemoryWindows(
+            windows,
+            addressBits,
+            "Memory window",
+            winErrors);
+        if (winErrors.Count > 0)
+        {
+            throw new InvalidDataException(
+                $"{boardSrc.File}:{nameof(IPlatform.MemoryWindows)} OSCFG_DMA_DOMAIN: {winErrors[0]}");
+        }
+
+        foreach (var w in validatedWindows)
+            map.TryAdd(w.Name.Trim(), w);
+        return map;
+    }
+
     private static void EmitDevicesNode(
         DtbWriter dtb,
         IReadOnlyList<IDeviceNode> sortedDevices,
         Dictionary<IDeviceNode, uint> devicePhandles,
         Dictionary<IProviderNode, uint> providerPhandles,
+        IReadOnlyDictionary<string, MemoryWindow> memoryWindowMap,
+        IReadOnlySet<string>? onChipWindowNames,
         SourceRef boardSrc)
     {
         dtb.BeginNode("devices");
@@ -739,13 +783,13 @@ public static class PlatformDtbWriter
                 dtb.BeginNode("item-" + i.ToString(CultureInfo.InvariantCulture));
                 dtb.PropertyU32("provider", provPhandle);
                 dtb.PropertyU32("kind", (uint)res.Provider.Kind);
-                EmitNamedCValue(dtb, "config", res.Config, devicePhandles, providerPhandles, devSrc);
+                EmitNamedCValue(dtb, "config", res.Config, devicePhandles, providerPhandles, memoryWindowMap, onChipWindowNames, devSrc);
                 dtb.EndNode();
             }
             dtb.EndNode();
 
-            EmitNamedCValue(dtb, "family-config", device.FamilyConfig, devicePhandles, providerPhandles, devSrc);
-            EmitNamedCValue(dtb, "hw-config", device.HwConfig, devicePhandles, providerPhandles, devSrc);
+            EmitNamedCValue(dtb, "family-config", device.FamilyConfig, devicePhandles, providerPhandles, memoryWindowMap, onChipWindowNames, devSrc);
+            EmitNamedCValue(dtb, "hw-config", device.HwConfig, devicePhandles, providerPhandles, memoryWindowMap, onChipWindowNames, devSrc);
             dtb.EndNode();
         }
         dtb.EndNode();
@@ -931,9 +975,7 @@ public static class PlatformDtbWriter
                 throw new InvalidDataException($"{boardSrc.File}:{nameof(IChip.Providers)} OSCFG_TOPOLOGY: Provider list must not contain null entries.");
             if (string.IsNullOrEmpty(provider.Symbol) ||
                 provider.Symbol.Contains('/') ||
-                provider.Symbol.Contains('\0') ||
-                provider.Symbol.Any(static c => c < 0x20 || c == 0x7F) ||
-                !CValueValidation.TryValidateStrictUtf8String(provider.Symbol, out _))
+                !CValueValidation.TryValidateSingleLineStrictUtf8(provider.Symbol, out _))
             {
                 throw new InvalidDataException($"{boardSrc.File}:{nameof(IChip.Providers)} OSCFG_TOPOLOGY: Provider symbol '{provider.Symbol}' is invalid for FDT node naming.");
             }
@@ -1169,6 +1211,8 @@ public static class PlatformDtbWriter
         CValue value,
         IReadOnlyDictionary<IDeviceNode, uint> devicePhandles,
         IReadOnlyDictionary<IProviderNode, uint> providerPhandles,
+        IReadOnlyDictionary<string, MemoryWindow> memoryWindowMap,
+        IReadOnlySet<string>? onChipWindowNames,
         SourceRef ownerSource)
     {
         if (value is null)
@@ -1256,21 +1300,18 @@ public static class PlatformDtbWriter
                     throw new InvalidDataException(
                         $"{ownerSource.File}:{ownerSource.Member} OSCFG_TOPOLOGY: CRefStorage property '{name}' references a null StorageRequest.");
                 }
-                if (string.IsNullOrEmpty(rs.Storage.Name) || rs.Storage.Bytes == 0u)
-                {
-                    throw new InvalidDataException(
-                        $"{ownerSource.File}:{ownerSource.Member} OSCFG_CONFIG_MISSING: CRefStorage '{rs.Storage.Name ?? "<empty>"}' for property '{name}' must specify a non-empty name and non-zero byte length.");
-                }
-                if (!CValueValidation.TryValidateStrictUtf8String(rs.Storage.Name, out string? storageNameErr))
+                if (rs.Storage.Name is not null &&
+                    !CValueValidation.TryValidateSingleLineStrictUtf8(rs.Storage.Name, out string? storageNameErr))
                 {
                     throw new InvalidDataException(
                         $"{ownerSource.File}:{ownerSource.Member} OSCFG_CONFIG_MISSING: CRefStorage name for property '{name}' {storageNameErr}");
                 }
-                string? trimmedDomain = string.IsNullOrWhiteSpace(rs.Storage.MemoryDomain)
-                    ? null
-                    : rs.Storage.MemoryDomain.Trim();
-                if (trimmedDomain is not null &&
-                    !CValueValidation.TryValidateStrictUtf8String(trimmedDomain, out string? storageDomainErr))
+                if (string.IsNullOrWhiteSpace(rs.Storage.Name) || rs.Storage.Bytes == 0u)
+                {
+                    throw new InvalidDataException(
+                        $"{ownerSource.File}:{ownerSource.Member} OSCFG_CONFIG_MISSING: CRefStorage '{rs.Storage.Name ?? "<empty>"}' for property '{name}' must specify a non-empty name and non-zero byte length.");
+                }
+                if (!CValueValidation.TryNormalizeOptionalSingleLineStrictUtf8(rs.Storage.MemoryDomain, out string? trimmedDomain, out string? storageDomainErr))
                 {
                     throw new InvalidDataException(
                         $"{ownerSource.File}:{ownerSource.Member} OSCFG_CONFIG_MISSING: CRefStorage '{rs.Storage.Name}' memory domain for property '{name}' {storageDomainErr}");
@@ -1281,12 +1322,37 @@ public static class PlatformDtbWriter
                     throw new InvalidDataException(
                         $"{ownerSource.File}:{ownerSource.Member} OSCFG_DMA_DOMAIN: CRefStorage '{rs.Storage.Name}' for property '{name}' alignment ({rs.Storage.Align}) must be a power of two.");
                 }
+                string? canonicalDomain = null;
+                if (trimmedDomain is not null)
+                {
+                    if (!memoryWindowMap.TryGetValue(trimmedDomain, out var win))
+                    {
+                        throw new InvalidDataException(
+                            $"{ownerSource.File}:{ownerSource.Member} OSCFG_DMA_DOMAIN: CRefStorage '{rs.Storage.Name}' memory domain '{trimmedDomain}' for property '{name}' was not found in chip/board memory windows.");
+                    }
+                    if (onChipWindowNames is not null && !onChipWindowNames.Contains(win.Name.Trim()))
+                    {
+                        throw new InvalidDataException(
+                            $"{ownerSource.File}:{ownerSource.Member} OSCFG_DMA_DOMAIN: CRefStorage '{rs.Storage.Name}' memory domain '{win.Name}' for property '{name}' references an external memory window which is not available during base/derived board initialization.");
+                    }
+                    if ((win.Access & MemoryAccess.ReadWrite) != MemoryAccess.ReadWrite)
+                    {
+                        throw new InvalidDataException(
+                            $"{ownerSource.File}:{ownerSource.Member} OSCFG_DMA_DOMAIN: CRefStorage '{rs.Storage.Name}' memory domain '{win.Name}' for property '{name}' is not read-write ({win.Access}).");
+                    }
+                    if (rs.Storage.Bytes > win.Size)
+                    {
+                        throw new InvalidDataException(
+                            $"{ownerSource.File}:{ownerSource.Member} OSCFG_DMA_DOMAIN: CRefStorage '{rs.Storage.Name}' ({rs.Storage.Bytes} bytes) for property '{name}' exceeds memory domain '{win.Name}' size ({win.Size} bytes).");
+                    }
+                    canonicalDomain = win.Name;
+                }
                 dtb.BeginNode(propName);
                 dtb.PropertyString("storage-name", rs.Storage.Name);
                 dtb.PropertyU32("bytes", rs.Storage.Bytes);
                 dtb.PropertyU32("align", rs.Storage.Align);
-                if (trimmedDomain is not null)
-                    dtb.PropertyString("memory-domain", trimmedDomain);
+                if (canonicalDomain is not null)
+                    dtb.PropertyString("memory-domain", canonicalDomain);
                 dtb.EndNode();
                 break;
 
@@ -1316,7 +1382,7 @@ public static class PlatformDtbWriter
                     string fieldProp = SanitizePropertyName(field.Name);
                     if (!seenFields.Add(fieldProp))
                         throw new InvalidDataException($"{ownerSource.File}:{ownerSource.Member} OSCFG_CONFIG_MISSING: Duplicate field '{fieldProp}' in struct '{st.Type.Name}'.");
-                    EmitNamedCValue(dtb, field.Name, field.Value, devicePhandles, providerPhandles, ownerSource);
+                    EmitNamedCValue(dtb, field.Name, field.Value, devicePhandles, providerPhandles, memoryWindowMap, onChipWindowNames, ownerSource);
                 }
                 dtb.EndNode();
                 break;
@@ -1353,12 +1419,12 @@ public static class PlatformDtbWriter
                     var item = arr.Items[i];
                     if (item is CStruct or CArray or CRefStorage)
                     {
-                        EmitNamedCValue(dtb, itemName, item, devicePhandles, providerPhandles, ownerSource);
+                        EmitNamedCValue(dtb, itemName, item, devicePhandles, providerPhandles, memoryWindowMap, onChipWindowNames, ownerSource);
                     }
                     else
                     {
                         dtb.BeginNode(itemName);
-                        EmitNamedCValue(dtb, "value", item, devicePhandles, providerPhandles, ownerSource);
+                        EmitNamedCValue(dtb, "value", item, devicePhandles, providerPhandles, memoryWindowMap, onChipWindowNames, ownerSource);
                         dtb.EndNode();
                     }
                 }

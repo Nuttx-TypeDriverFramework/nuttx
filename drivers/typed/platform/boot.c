@@ -77,9 +77,9 @@ static os_platform_early_retire_fn g_early_retire_fn;
 static os_platform_board_late_fn g_board_late_fn;
 static os_platform_boot_desc g_active_boot_copy;
 static const os_platform_boot_desc *g_active_boot_desc;
-static os_dtb_decoded_meta g_active_meta;
+static os_dtb_bundle *g_base_bundle;
 static overlay_lifecycle_state g_overlay_state;
-static os_overlay_bundle *g_overlay_bundle;
+static os_dtb_bundle *g_overlay_bundle;
 static char g_last_boot_error[160];
 static char g_last_overlay_error[128];
 static os_typed_wait_queue g_dma_op_waiters;
@@ -137,10 +137,23 @@ static void boot_end(void)
   spin_unlock_irqrestore(&g_boot_lock, irq);
 }
 
+static void clear_base_alias_targets_locked(void)
+{
+  if (g_active_boot_desc != NULL && g_active_boot_copy.aliases != NULL)
+    {
+      uint32_t i;
+      for (i = 0u; i < g_active_boot_copy.alias_count; i++)
+        {
+          g_active_boot_copy.aliases[i].target = NULL;
+        }
+    }
+}
+
 static void clear_active_boot_locked(void)
 {
+  clear_base_alias_targets_locked();
   g_active_boot_desc = NULL;
-  memset(&g_active_meta, 0, sizeof(g_active_meta));
+  g_base_bundle = NULL;
 }
 
 static void set_device_state(os_device_desc *dev, os_device_state state)
@@ -203,11 +216,11 @@ static const os_device_desc *find_device_by_name_locked(const char *name)
       return NULL;
     }
 
-  if (g_active_boot_desc->devices != NULL)
+  if (g_base_bundle != NULL && g_base_bundle->devices != NULL)
     {
-      for (i = 0u; i < g_active_meta.device_count; i++)
+      for (i = 0u; i < g_base_bundle->device_count; i++)
         {
-          const os_device_desc *dev = &g_active_boot_desc->devices[i];
+          const os_device_desc *dev = &g_base_bundle->devices[i];
           if (dev->name != NULL && strcmp(dev->name, name) == 0) return dev;
         }
     }
@@ -434,7 +447,7 @@ uint32_t os_platform_get_boot_flags(void)
 const char *os_platform_board_name(void)
 {
   irqstate_t irq = spin_lock_irqsave(&g_boot_lock);
-  const char *name = g_active_meta.board_name;
+  const char *name = g_base_bundle != NULL ? g_base_bundle->meta.board_name : NULL;
   spin_unlock_irqrestore(&g_boot_lock, irq);
   return name != NULL ? name : "";
 }
@@ -458,7 +471,7 @@ const os_platform_boot_desc *os_platform_current_boot_desc(void)
 uint32_t os_platform_device_count(void)
 {
   irqstate_t irq = spin_lock_irqsave(&g_boot_lock);
-  uint32_t count = g_active_meta.device_count;
+  uint32_t count = g_base_bundle != NULL ? g_base_bundle->device_count : 0u;
   if (g_overlay_bundle != NULL)
     {
       count += g_overlay_bundle->device_count;
@@ -472,18 +485,18 @@ const os_device_desc *os_platform_device_at(uint32_t index)
   const os_device_desc *dev = NULL;
   irqstate_t irq = spin_lock_irqsave(&g_boot_lock);
 
-  if (g_active_boot_desc != NULL)
+  if (g_base_bundle != NULL)
     {
-      if (index < g_active_meta.device_count)
+      if (index < g_base_bundle->device_count)
         {
-          if (g_active_boot_desc->devices != NULL)
+          if (g_base_bundle->devices != NULL)
             {
-              dev = &g_active_boot_desc->devices[index];
+              dev = &g_base_bundle->devices[index];
             }
         }
       else if (g_overlay_bundle != NULL && g_overlay_bundle->devices != NULL)
         {
-          uint32_t ov_idx = index - g_active_meta.device_count;
+          uint32_t ov_idx = index - g_base_bundle->device_count;
           if (ov_idx < g_overlay_bundle->device_count)
             {
               dev = &g_overlay_bundle->devices[ov_idx];
@@ -568,7 +581,7 @@ const os_family_entry *os_platform_find_family(os_family_kind family)
 const os_device_desc *os_platform_chosen_console(void)
 {
   irqstate_t irq = spin_lock_irqsave(&g_boot_lock);
-  const os_device_desc *dev = g_active_meta.chosen_console;
+  const os_device_desc *dev = g_base_bundle != NULL ? g_base_bundle->meta.chosen_console : NULL;
   spin_unlock_irqrestore(&g_boot_lock, irq);
   return dev;
 }
@@ -576,7 +589,7 @@ const os_device_desc *os_platform_chosen_console(void)
 const struct os_console_transport_ops *os_platform_chosen_console_ops(void)
 {
   irqstate_t irq = spin_lock_irqsave(&g_boot_lock);
-  const os_device_desc *dev = g_active_meta.chosen_console;
+  const os_device_desc *dev = g_base_bundle != NULL ? g_base_bundle->meta.chosen_console : NULL;
   const struct os_console_transport_ops *ops = NULL;
 
   if (dev != NULL && g_active_boot_desc != NULL)
@@ -1278,7 +1291,8 @@ static os_result probe_one_device(const os_platform_boot_desc *boot_desc,
     {
       bool keep_console_clock = false;
       irqstate_t irq = spin_lock_irqsave(&g_boot_lock);
-      if (g_hold_console_boot_clock && g_active_meta.chosen_console == dev &&
+      if (g_hold_console_boot_clock &&
+          g_base_bundle != NULL && g_base_bundle->meta.chosen_console == dev &&
           g_console_boot_clock_dev == NULL)
         {
           g_console_boot_clock_dev = dev;
@@ -1417,31 +1431,10 @@ static void park_session_dma_reservations(const os_platform_boot_desc *boot_desc
     }
 }
 
-static os_result allocate_dma_bindings(const os_platform_boot_desc *boot_desc,
-                                       uint32_t device_count)
+static os_result allocate_dma_bindings(uint32_t dma_total)
 {
-  uint32_t dma_total = 0u;
   dev_dma_binding *bindings;
   irqstate_t irq;
-  uint32_t i;
-
-  for (i = 0u; i < device_count; i++)
-    {
-      const os_device_desc *d = &boot_desc->devices[i];
-      uint32_t r;
-      for (r = 0u; r < d->resource_count; r++)
-        {
-          if (d->resources[r].kind == OS_RESOURCE_DMA && d->resources[r].provider != NULL)
-            {
-              if (dma_total == UINT32_MAX)
-                {
-                  record_boot_errorf("DMA binding table count overflow");
-                  return os_plat_res(OS_NO_MEMORY);
-                }
-              dma_total++;
-            }
-        }
-    }
 
   if (dma_total == 0u) return OS_RESULT_OK;
   if ((size_t)dma_total > SIZE_MAX / sizeof(dev_dma_binding))
@@ -1491,23 +1484,22 @@ static void teardown_device_array(os_device_desc *devs,
 
 /* Exact 7-step reset teardown sequence (base + overlay):
  * 1. Release console boot clock
- * 2. Reverse family reset() while runtime/drv_priv/g_dma_bindings are live
- * 3. Snapshot/clear g_overlay_bundle, restore base_alias_binds, clear flags/error/active boot
+ * 2. Reverse family reset() while runtime/drv_priv/storage_bufs/g_dma_bindings are live
+ * 3. Detach g_overlay_bundle & g_base_bundle, clear base alias targets, clear active boot & flags
  * 4. Reverse-teardown READY overlay then base devices (honoring !parked)
  * 5. Drain/swap/free g_dma_bindings
- * 6. Free ov_bundle (including storage_bufs[] strictly BEFORE os_dma_reset_heaps)
+ * 6. Free ov_bundle & base_bundle (including storage_bufs[] strictly BEFORE os_dma_reset_heaps)
  * 7. Reset DMA heaps (optional) and set g_overlay_state = OVERLAY_NONE
  */
 static void teardown_active_boot_resources(bool reset_dma_heaps,
                                            const os_platform_boot_desc *fallback_desc)
 {
-  os_device_desc *active_devs = NULL;
-  uint32_t active_count = 0u;
   const os_family_entry *active_fams = NULL;
   uint32_t active_fam_count = 0u;
   const os_family_entry *reset_fams = NULL;
   uint32_t reset_fam_count = 0u;
-  os_overlay_bundle *ov_bundle = NULL;
+  os_dtb_bundle *ov_bundle = NULL;
+  os_dtb_bundle *base_bundle = NULL;
   dev_dma_binding *old_bindings;
   irqstate_t irq;
 
@@ -1544,30 +1536,9 @@ static void teardown_active_boot_resources(bool reset_dma_heaps,
   irq = spin_lock_irqsave(&g_boot_lock);
   ov_bundle = g_overlay_bundle;
   g_overlay_bundle = NULL;
-  if (ov_bundle != NULL && g_active_boot_desc != NULL &&
-      g_active_boot_copy.aliases != NULL)
-    {
-      uint32_t k;
-      for (k = 0u; k < ov_bundle->base_alias_bind_count; k++)
-        {
-          uint32_t bidx = ov_bundle->base_alias_binds[k].base_index;
-          if (bidx < g_active_boot_copy.alias_count)
-            {
-              g_active_boot_copy.aliases[bidx].target = NULL;
-            }
-        }
-    }
+  base_bundle = g_base_bundle;
   g_boot_flags &= ~OS_BOOT_FLAG_OVERLAY_APPLIED;
   g_last_overlay_error[0] = '\0';
-  if (g_active_boot_desc != NULL && g_active_boot_copy.devices != NULL)
-    {
-      active_devs = g_active_boot_copy.devices;
-      active_count = g_active_meta.device_count;
-      if (active_count > g_active_boot_copy.device_capacity)
-        {
-          active_count = g_active_boot_copy.device_capacity;
-        }
-    }
   clear_active_boot_locked();
   spin_unlock_irqrestore(&g_boot_lock, irq);
 
@@ -1577,7 +1548,11 @@ static void teardown_active_boot_resources(bool reset_dma_heaps,
       teardown_device_array(ov_bundle->devices, ov_bundle->device_count,
                             active_fams, active_fam_count);
     }
-  teardown_device_array(active_devs, active_count, active_fams, active_fam_count);
+  if (base_bundle != NULL)
+    {
+      teardown_device_array(base_bundle->devices, base_bundle->device_count,
+                            active_fams, active_fam_count);
+    }
 
   /* Step 5 */
   dma_op_lock();
@@ -1591,8 +1566,9 @@ static void teardown_active_boot_resources(bool reset_dma_heaps,
 
   if (old_bindings != NULL) os_typed_free(old_bindings);
 
-  /* Step 6: free overlay storage_bufs[] strictly BEFORE os_dma_reset_heaps() */
-  os_overlay_bundle_free(ov_bundle);
+  /* Step 6: free bundle storage_bufs[] strictly BEFORE os_dma_reset_heaps() */
+  os_dtb_bundle_free(ov_bundle);
+  os_dtb_bundle_free(base_bundle);
 
   /* Step 7 */
 #ifdef CONFIG_OS_DMA
@@ -1640,7 +1616,55 @@ static bool memory_windows_equal(const os_memory_window *a, uint32_t a_count,
   return true;
 }
 
+typedef struct boot_mem_sync_ctx
+{
+  os_dtb_mem_sync_hook         base;
+  os_platform_memory_sync_fn   mem_sync_fn;
+  const os_platform_boot_desc *boot_desc;
+  boot_attempt                *info;
+  bool                         cold_mem_inited;
+  bool                         sync_failed;
+} boot_mem_sync_ctx;
+
+static os_result boot_on_memory_windows(os_dtb_mem_sync_hook *hook,
+                                        const os_memory_window *windows,
+                                        uint32_t count)
+{
+  boot_mem_sync_ctx *sc = OS_CONTAINER_OF(hook, boot_mem_sync_ctx, base);
+  os_result res;
+
+  if (sc->mem_sync_fn == NULL)
+    {
+      return OS_RESULT_OK;
+    }
+
+  if (sc->cold_mem_inited && !sc->info->did_teardown &&
+      memory_windows_equal(sc->boot_desc->memory_windows,
+                           sc->boot_desc->memory_window_count,
+                           windows, count))
+    {
+      return OS_RESULT_OK;
+    }
+
+  sc->info->did_mem_sync = true;
+  res = sc->mem_sync_fn(windows, count);
+  if (res.code != OS_OK)
+    {
+      sc->sync_failed = true;
+    }
+  return res;
+}
+
 /* Single-pass FDT check + decode + probe pipeline (caller holds g_boot_running) */
+
+static bool has_active_boot_locked(void)
+{
+  return g_active_boot_desc != NULL || g_base_bundle != NULL ||
+         g_dma_bindings != NULL ||
+         g_console_boot_clock_dev != NULL ||
+         g_overlay_bundle != NULL ||
+         g_overlay_state != OVERLAY_NONE;
+}
 
 static os_result boot_from_blob_locked(const uint8_t *blob, uint32_t blob_bytes,
                                        const os_platform_boot_desc *boot_desc,
@@ -1648,8 +1672,9 @@ static os_result boot_from_blob_locked(const uint8_t *blob, uint32_t blob_bytes,
                                        bool force_teardown, bool cold_mem_inited)
 {
   boot_attempt info = { OS_BOOT_FLAG_NONE, false, false, false };
+  boot_mem_sync_ctx sync_ctx;
   os_platform_memory_sync_fn mem_sync_fn;
-  os_dtb_decoded_meta meta;
+  os_dtb_bundle *base_bundle = NULL;
   bool had_active_boot;
   irqstate_t irq;
   os_result res;
@@ -1659,10 +1684,7 @@ static os_result boot_from_blob_locked(const uint8_t *blob, uint32_t blob_bytes,
   irq = spin_lock_irqsave(&g_boot_lock);
   g_last_boot_error[0] = '\0';
   mem_sync_fn = g_memory_sync_fn;
-  had_active_boot = g_active_boot_desc != NULL || g_dma_bindings != NULL ||
-                    g_console_boot_clock_dev != NULL ||
-                    g_overlay_bundle != NULL ||
-                    g_overlay_state != OVERLAY_NONE;
+  had_active_boot = has_active_boot_locked();
   spin_unlock_irqrestore(&g_boot_lock, irq);
 
   if (had_active_boot || force_teardown)
@@ -1671,82 +1693,87 @@ static os_result boot_from_blob_locked(const uint8_t *blob, uint32_t blob_bytes,
       info.did_teardown = true;
     }
 
+  sync_ctx.base.on_memory_windows = boot_on_memory_windows;
+  sync_ctx.mem_sync_fn = mem_sync_fn;
+  sync_ctx.boot_desc = boot_desc;
+  sync_ctx.info = &info;
+  sync_ctx.cold_mem_inited = cold_mem_inited;
+  sync_ctx.sync_failed = false;
+
   {
     char err_buf[sizeof(g_last_boot_error)];
 
     err_buf[0] = '\0';
-    res = os_dtb_decode_into_pools(blob, blob_bytes, boot_desc, &meta,
-                                   err_buf, sizeof(err_buf));
+    res = os_dtb_decode_boot(blob, blob_bytes, boot_desc,
+                             &sync_ctx.base, &base_bundle,
+                             err_buf, sizeof(err_buf));
     if (res.code != OS_OK)
       {
-        uint32_t dflags = res.detail &
-          (OS_BOOT_FLAG_FALLBACK_DTB | OS_BOOT_FLAG_FINGERPRINT_MISMATCH);
-        irq = spin_lock_irqsave(&g_boot_lock);
-        memcpy(g_last_boot_error, err_buf, sizeof(g_last_boot_error));
-        spin_unlock_irqrestore(&g_boot_lock, irq);
-        info.flags = dflags != 0u ? dflags : OS_BOOT_FLAG_FALLBACK_DTB;
-        info.decode_failed = true;
-        res.detail = 0u;
-        if (err_buf[0] != '\0')
+        if (sync_ctx.sync_failed)
           {
-            syslog(LOG_ERR, "typed boot error: %s\n", err_buf);
+            info.decode_failed = true;
+            info.flags = OS_BOOT_FLAG_FALLBACK_DTB;
+            record_boot_errorf("platform memory window sync failed (code=%u)",
+                               (unsigned int)res.code);
+          }
+        else
+          {
+            uint32_t dflags = res.detail &
+              (OS_BOOT_FLAG_FALLBACK_DTB | OS_BOOT_FLAG_FINGERPRINT_MISMATCH);
+            irq = spin_lock_irqsave(&g_boot_lock);
+            memcpy(g_last_boot_error, err_buf, sizeof(g_last_boot_error));
+            spin_unlock_irqrestore(&g_boot_lock, irq);
+            info.flags = dflags != 0u ? dflags : OS_BOOT_FLAG_FALLBACK_DTB;
+            info.decode_failed = true;
+            res.detail = 0u;
+            if (err_buf[0] != '\0')
+              {
+                syslog(LOG_ERR, "typed boot error: %s\n", err_buf);
+              }
           }
         goto done;
       }
   }
 
-  irq = spin_lock_irqsave(&g_boot_lock);
-  g_active_boot_copy = *boot_desc;
-  g_active_boot_copy.memory_windows = meta.memory_windows;
-  g_active_boot_copy.memory_window_count = meta.memory_window_count;
-  g_active_meta = meta;
-  g_active_boot_desc = &g_active_boot_copy;
-  spin_unlock_irqrestore(&g_boot_lock, irq);
-
-  if (mem_sync_fn != NULL &&
-      !(cold_mem_inited && !info.did_teardown &&
-        memory_windows_equal(boot_desc->memory_windows, boot_desc->memory_window_count,
-                             meta.memory_windows, meta.memory_window_count)))
-    {
-      info.did_mem_sync = true;
-      res = mem_sync_fn(meta.memory_windows, meta.memory_window_count);
-      if (res.code != OS_OK)
-        {
-          irq = spin_lock_irqsave(&g_boot_lock);
-          clear_active_boot_locked();
-          spin_unlock_irqrestore(&g_boot_lock, irq);
-          info.decode_failed = true;
-          info.flags = OS_BOOT_FLAG_FALLBACK_DTB;
-          record_boot_errorf("platform memory window sync failed (code=%u)",
-                             (unsigned int)res.code);
-          goto done;
-        }
-    }
-
-  res = allocate_dma_bindings(boot_desc, meta.device_count);
+  res = allocate_dma_bindings(base_bundle->dma_resource_count);
   if (res.code != OS_OK)
     {
-      irq = spin_lock_irqsave(&g_boot_lock);
-      clear_active_boot_locked();
-      spin_unlock_irqrestore(&g_boot_lock, irq);
+      if (boot_desc->aliases != NULL)
+        {
+          for (i = 0u; i < boot_desc->alias_count; i++)
+            {
+              boot_desc->aliases[i].target = NULL;
+            }
+        }
+      os_dtb_bundle_free(base_bundle);
+      info.decode_failed = true;
+      info.flags = OS_BOOT_FLAG_FALLBACK_DTB;
       goto done;
     }
 
+  irq = spin_lock_irqsave(&g_boot_lock);
+  g_active_boot_copy = *boot_desc;
+  g_active_boot_copy.memory_windows = base_bundle->meta.memory_windows;
+  g_active_boot_copy.memory_window_count = base_bundle->meta.memory_window_count;
+  g_base_bundle = base_bundle;
+  g_active_boot_desc = &g_active_boot_copy;
+  spin_unlock_irqrestore(&g_boot_lock, irq);
+
   for (s = 0u; s < 6u; s++)
     {
-      run_probe_stage(boot_desc, boot_desc->devices, meta.device_count,
+      run_probe_stage(boot_desc, base_bundle->devices, base_bundle->device_count,
                       k_boot_stages[s], NULL, NULL);
       res = run_stage_post_hook(k_boot_stages[s]);
       if (res.code != OS_OK)
         {
-          park_session_dma_reservations(boot_desc, boot_desc->devices,
-                                        meta.device_count);
+          park_session_dma_reservations(boot_desc, base_bundle->devices,
+                                        base_bundle->device_count);
           goto done;
         }
     }
 
-  park_session_dma_reservations(boot_desc, boot_desc->devices,
-                                meta.device_count);
+  park_session_dma_reservations(boot_desc, base_bundle->devices,
+                                base_bundle->device_count);
 
   for (i = 0u; i < boot_desc->alias_count; i++)
     {
@@ -1762,12 +1789,12 @@ static os_result boot_from_blob_locked(const uint8_t *blob, uint32_t blob_bytes,
         }
     }
 
-  if (meta.chosen_console != NULL &&
-      os_device_state_load_acq(meta.chosen_console) != OS_DEVICE_STATE_READY)
+  if (base_bundle->meta.chosen_console != NULL &&
+      os_device_state_load_acq(base_bundle->meta.chosen_console) != OS_DEVICE_STATE_READY)
     {
       record_boot_errorf("chosen.console '%s' failed to probe",
-                         meta.chosen_console->name != NULL
-                           ? meta.chosen_console->name : "<null>");
+                         base_bundle->meta.chosen_console->name != NULL
+                           ? base_bundle->meta.chosen_console->name : "<null>");
       res = os_plat_res(OS_DEPENDENCY_FAILED);
       goto done;
     }
@@ -1849,18 +1876,27 @@ os_result os_platform_boot_late(const uint8_t *partition_blob,
   os_platform_early_retire_fn retire_fn;
   os_platform_board_late_fn board_fn;
   bool cold_mem_inited = false;
+  bool had_active_boot;
   irqstate_t irq;
   os_result res;
 
   OS_TRY(boot_enter(boot_desc, true));
 
-  /* Step 1: SoC memory / MPU cache-policy verification before DTB boot */
+  /* Step 1: Tear down any active boot before SoC memory / MPU re-init so
+   * external MPU changes and topology resets never collide with live drivers
+   * or active CRefStorage DMA slices.
+   */
   irq = spin_lock_irqsave(&g_boot_lock);
   mem_init_fn = g_memory_init_fn;
+  had_active_boot = has_active_boot_locked();
   spin_unlock_irqrestore(&g_boot_lock, irq);
 
   if (mem_init_fn != NULL)
     {
+      if (had_active_boot)
+        {
+          teardown_active_boot_resources(true, boot_desc);
+        }
       res = mem_init_fn(boot_desc);
       if (res.code != OS_OK)
         {
@@ -1950,7 +1986,7 @@ out:
 os_result os_platform_apply_dtb(const uint8_t *blob, uint32_t blob_bytes)
 {
   char err_buf[sizeof(g_last_overlay_error)];
-  os_overlay_bundle *bundle = NULL;
+  os_dtb_bundle *bundle = NULL;
   dev_dma_binding *new_bindings = NULL;
   dev_dma_binding *old_bindings = NULL;
   uint32_t new_cap = 0u;
@@ -1975,7 +2011,7 @@ os_result os_platform_apply_dtb(const uint8_t *blob, uint32_t blob_bytes)
     }
 
   irq = spin_lock_irqsave(&g_boot_lock);
-  if (g_active_boot_desc == NULL)
+  if (g_active_boot_desc == NULL || g_base_bundle == NULL)
     {
       spin_unlock_irqrestore(&g_boot_lock, irq);
       return os_plat_res(OS_UNAVAILABLE);
@@ -1994,16 +2030,16 @@ os_result os_platform_apply_dtb(const uint8_t *blob, uint32_t blob_bytes)
   spin_unlock_irqrestore(&g_boot_lock, irq);
 
   /* 2. Phase 1: atomic decode, allocation & 4-layer conflict pre-validation.
-   * g_active_boot_copy and g_active_meta are immutable while OVERLAY_VALIDATING
+   * g_active_boot_copy and g_base_bundle are immutable while OVERLAY_VALIDATING
    * because boot_try_begin() rejects concurrent boot/reset.
    */
   err_buf[0] = '\0';
   res = os_dtb_decode_overlay(blob, blob_bytes,
-                              &g_active_boot_copy, &g_active_meta,
+                              &g_active_boot_copy, g_base_bundle,
                               &bundle, err_buf, sizeof(err_buf));
   if (res.code != OS_OK)
     {
-      os_overlay_bundle_free(bundle);
+      os_dtb_bundle_free(bundle);
       irq = spin_lock_irqsave(&g_boot_lock);
       set_overlay_error_locked(err_buf);
       g_overlay_state = OVERLAY_NONE;
@@ -2040,7 +2076,7 @@ os_result os_platform_apply_dtb(const uint8_t *blob, uint32_t blob_bytes)
       if (new_bindings == NULL)
         {
           dma_op_unlock();
-          os_overlay_bundle_free(bundle);
+          os_dtb_bundle_free(bundle);
           irq = spin_lock_irqsave(&g_boot_lock);
           set_overlay_error_locked("overlay: DMA binding table OOM");
           g_overlay_state = OVERLAY_NONE;

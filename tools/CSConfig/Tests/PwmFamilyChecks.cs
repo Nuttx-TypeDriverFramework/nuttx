@@ -105,13 +105,13 @@ var h723 = STM32H723ZGT6.Chip;
                 $"V1.3 PWM node '{pwmName}' DTB encoding mismatch.");
         }
 
-        Check(fwC.Contains("g_os_pwm_devs[3u]", StringComparison.Ordinal) &&
+        Check(!fwC.Contains("g_os_pwm_devs", StringComparison.Ordinal) &&
               fwC.Contains("stm32h7_tim_driver", StringComparison.Ordinal) &&
               fwC.Contains("stm32h7_pwm_driver", StringComparison.Ordinal) &&
               fwC.Contains("OS_FAMILY_PWM", StringComparison.Ordinal) &&
               fwC.Contains("TIM3_BASE", StringComparison.Ordinal) &&
               fwC.Contains("TIM4_BASE", StringComparison.Ordinal),
-            "typed_firmware.c must emit g_os_pwm_devs[3u], stm32h7_tim_driver, stm32h7_pwm_driver, OS_FAMILY_PWM, TIM3_BASE, TIM4_BASE.");
+            "typed_firmware.c must omit g_os_pwm_devs while emitting stm32h7_tim_driver, stm32h7_pwm_driver, OS_FAMILY_PWM, TIM3_BASE, TIM4_BASE.");
 
         foreach (string macro in new[] { "OS_ALIAS_PWM0", "OS_ALIAS_PWM1", "OS_ALIAS_PWM2" })
             Check(devH.Contains(macro, StringComparison.Ordinal), $"devices.h missing {macro}.");
@@ -298,28 +298,15 @@ var h723 = STM32H723ZGT6.Chip;
         "TIM23/TIM24/TIM15 AF lookup mismatch.");
 }
 
-// 8. Positive + Negative: Tim.Max (DriverCapacity) + PwmFamily.Max for derived board expansion
+// 8. Positive: Derived board dynamically adds a second TIM + PWM without static Capacity/DriverCapacity declarations
 {
-    var mainWithCap = new ExpandableTimMainBoard(timCap: 2, pwmCap: 2);
+    var mainBoard = new ExpandableTimMainBoard();
     var derived2 = new DerivedTwoTimBoard();
-    var okProfile = HardwareProfile.From(mainWithCap, [(derived2, "derived/two_tim.cs")], mainSourceFile: "devicetree/board.cs");
+    var okProfile = HardwareProfile.From(mainBoard, [(derived2, "derived/two_tim.cs")], mainSourceFile: "devicetree/board.cs");
     okProfile.Validate();
-
-    var mainNoCap = new ExpandableTimMainBoard(timCap: null, pwmCap: 2);
-    bool failedNoDriverCap = false;
-    try
-    {
-        _ = HardwareProfile.From(mainNoCap, [(derived2, "derived/two_tim.cs")], mainSourceFile: "devicetree/board.cs");
-    }
-    catch (InvalidDataException ex) when (ex.Message.Contains("OSCFG_CONFIG_MISSING", StringComparison.Ordinal) &&
-                                          ex.Message.Contains("stm32h7_tim_driver", StringComparison.Ordinal))
-    {
-        failedNoDriverCap = true;
-    }
-    Check(failedNoDriverCap, "Derived board adding second TIM without Tim.Max(2) DriverCapacity must fail OSCFG_CONFIG_MISSING.");
 }
 
-// 9. Positive: Firmware.AlsoSupport(Tim.Support(1), Pwm.Support(2)) CSConfig derivation & provenance
+// 9. Positive: Firmware.AlsoSupport(Tim.Support(), Pwm.Support()) CSConfig derivation & provenance
 {
     var mainReserved = new ReservedPwmMainBoard();
     var derivedPwm = new DerivedReservedPwmBoard();
@@ -410,9 +397,6 @@ sealed class CustomPwmBoard(H723ClockPlan clock, IReadOnlyList<IDeviceNode> devi
 
 sealed class ExpandableTimMainBoard : BoardDefinition
 {
-    private readonly int? timCap;
-    private readonly int pwmCap;
-
     internal static readonly PartSelection H723 = STM32H723ZGT6.Chip;
     internal static readonly H723ClockPlan Clk = new()
     {
@@ -423,14 +407,6 @@ sealed class ExpandableTimMainBoard : BoardDefinition
         CpuDivider = 1, AhbDivider = 2,
         Apb1Divider = 2, Apb2Divider = 2, Apb3Divider = 2, Apb4Divider = 2
     };
-
-    public ExpandableTimMainBoard() : this(timCap: 2, pwmCap: 2) { }
-
-    public ExpandableTimMainBoard(int? timCap, int pwmCap)
-    {
-        this.timCap = timCap;
-        this.pwmCap = pwmCap;
-    }
 
     public override string Name => "ics-stm32h723zg";
     public override IChip Chip => H723;
@@ -450,8 +426,6 @@ sealed class ExpandableTimMainBoard : BoardDefinition
     public override FirmwareDecl Firmware => new()
     {
         Dtb = DtbPartition.Flash(0x080E0000, 32 * 1024),
-        Capacity = [PwmFamily.Max(pwmCap)],
-        DriverCapacity = timCap.HasValue ? [Tim.Max(timCap.Value)] : [],
         OptionalAliases = [("pwm1", PwmFamily.Ref)]
     };
 }
@@ -516,7 +490,7 @@ sealed class ReservedPwmMainBoard : BoardDefinition
     public override FirmwareDecl Firmware => new()
     {
         Dtb = DtbPartition.Flash(0x080E0000, 32 * 1024),
-        AlsoSupport = [Tim.Support(1), Pwm.Support(2)],
+        AlsoSupport = [Tim.Support(), Pwm.Support()],
         OptionalAliases = [("pwm0", PwmFamily.Ref)]
     };
 }

@@ -15,7 +15,7 @@ extern "C" {
 typedef struct os_block_family_config_t
 {
   const char        *vfs_path;      /* 如 "/dev/sd0"；不导出 VFS 块节点时为 "" */
-  uint8_t           *bounce_buf;    /* 可选静态多扇区对齐回弹池切片 (CRefStorage) */
+  uint8_t           *bounce_buf;    /* 可选多扇区对齐回弹缓冲区 (CRefStorage) */
   uint32_t           bounce_bytes;  /* 0 或 512B 的整数倍 */
   uint32_t           max_hz;        /* 设备树配置的最高总线频率 (Hz) */
   os_family_dma_caps dma;           /* Poll / Irq / Dma 三态与主控能力描述 */

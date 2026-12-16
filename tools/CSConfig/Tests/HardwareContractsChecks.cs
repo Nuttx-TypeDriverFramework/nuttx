@@ -492,10 +492,10 @@ static void TestPlatformDtbWriterAndDecoder()
         new("WIN_A", 0x20000000UL, 0x20000000UL, 0x10000UL, 0x1UL, MemoryAccess.ReadWrite, CachePolicy.None, 0u),
         new("WIN_LOW", 0x10000000UL, 0x10000000UL, 0x10000UL, 0x1UL, MemoryAccess.ReadWrite, CachePolicy.None, 0u),
     };
+    var winTestDev = new TopologyDeviceNode("z_bus", InitLevel.Bus, parent: null, provider: clkProvider, memoryDomain: "WIN_Z");
     var sortedWinPlatform = new StubPlatform(
-        "sorted-win-board", new StubChip(), new StubClockPlan(),
-        [busParent], [clkProvider], [Alias.Bind("log", "z_bus")], new Chosen { Console = "z_bus" },
-        memoryWindows: unsortedWindows);
+        "sorted-win-board", new StubChip(unsortedWindows), new StubClockPlan(),
+        [winTestDev], [clkProvider], [Alias.Bind("log", "z_bus")], new Chosen { Console = "z_bus" });
     byte[] sortedWinDtb = PlatformDtbWriter.Write(sortedWinPlatform, fingerprint);
     Assert(sortedWinDtb.Length % 4 == 0, "PlatformDtbWriter output must be 4-byte aligned.");
     using var sortedWinDoc = JsonDocument.Parse(FdtDecoder.DecodeToJson(sortedWinDtb));
@@ -512,11 +512,30 @@ static void TestPlatformDtbWriterAndDecoder()
         new("WIN_OV2", 0x20010000UL, 0x20010000UL, 0x20000UL, 0x1UL, MemoryAccess.ReadWrite, CachePolicy.None, 0u),
     };
     var overlapWinPlatform = new StubPlatform(
-        "overlap-win-board", new StubChip(), new StubClockPlan(),
-        [busParent], [clkProvider], [Alias.Bind("log", "z_bus")], new Chosen { Console = "z_bus" },
-        memoryWindows: overlappingWindows);
+        "overlap-win-board", new StubChip(overlappingWindows), new StubClockPlan(),
+        [winTestDev], [clkProvider], [Alias.Bind("log", "z_bus")], new Chosen { Console = "z_bus" });
     AssertThrows<InvalidDataException>(() => PlatformDtbWriter.Write(overlapWinPlatform, fingerprint),
         "Overlapping /memory-windows CpuBase spans must throw OSCFG_DMA_DOMAIN.");
+
+    // Direct PlatformDtbWriter.Write must reject external RW CRefStorage.MemoryDomain outside Chip.MemoryWindows
+    // and fail closed when Chip.MemoryWindows is null.
+    var extWin = new MemoryWindow("FMC_SDRAM1", 0xC0000000UL, 0xC0000000UL, 0x02000000UL, 0x1UL, MemoryAccess.ReadWrite, CachePolicy.WriteBack, 32u);
+    var onChipStub = new StubChip();
+    var extMergedWindows = onChipStub.MemoryWindows.Concat([extWin]).ToArray();
+    var extStorageDev = new TopologyDeviceNode("ext_dev", InitLevel.Bus, parent: null, provider: clkProvider, memoryDomain: "FMC_SDRAM1");
+    var extStoragePlatform = new StubPlatform(
+        "ext-win-board", onChipStub, new StubClockPlan(),
+        [extStorageDev], [clkProvider], Aliases.Empty, new Chosen(),
+        memoryWindows: extMergedWindows);
+    AssertThrows<InvalidDataException>(() => PlatformDtbWriter.Write(extStoragePlatform, fingerprint),
+        "Base PlatformDtbWriter.Write must reject external RW CRefStorage.MemoryDomain outside Chip.MemoryWindows.");
+
+    var nullChipWinPlatform = new StubPlatform(
+        "null-chip-win-board", new NullMemoryWindowsChip(), new StubClockPlan(),
+        [], [clkProvider], Aliases.Empty, new Chosen(),
+        memoryWindows: []);
+    AssertThrows<InvalidDataException>(() => PlatformDtbWriter.Write(nullChipWinPlatform, fingerprint),
+        "Base PlatformDtbWriter.Write must fail closed when Chip.MemoryWindows is null.");
 }
 
 static void AssertThrows<TException>(Action action, string message) where TException : Exception
@@ -837,7 +856,7 @@ static void TestRoslynCompileTimeNegatives()
 
 sealed record StubProvider(string Symbol, string Header, ResourceKind Kind) : IProviderNode;
 
-sealed class StubChip : IChip
+sealed class StubChip(IReadOnlyList<MemoryWindow>? memoryWindows = null) : IChip
 {
     public string Name => "GenericX1";
     public string Architecture => "arm-generic";
@@ -846,11 +865,21 @@ sealed class StubChip : IChip
         ["ARCH"] = "arm",
         ["CHIP"] = "GenericX1"
     };
-    public IReadOnlyList<MemoryWindow> MemoryWindows { get; } =
+    public IReadOnlyList<MemoryWindow> MemoryWindows { get; } = memoryWindows ??
     [
-        new MemoryWindow("SRAM0", 0x20000000, 0x20000000, 0x20000, 0b11, MemoryAccess.ReadWrite, CachePolicy.WriteBack, 32)
+        new MemoryWindow("SRAM0", 0x20000000, 0x20000000, 0x20000, 0b11, MemoryAccess.ReadWrite, CachePolicy.WriteBack, 32),
+        new MemoryWindow("D2_SRAM", 0x30000000, 0x30000000, 0x10000, 0b11, MemoryAccess.ReadWrite, CachePolicy.WriteBack, 32)
     ];
     public IReadOnlyList<IProviderNode> Providers { get; } = [new StubProvider("vendor_clk", "<vendor_clk.h>", ResourceKind.Clock)];
+}
+
+sealed class NullMemoryWindowsChip : IChip
+{
+    public string Name => "NullWinChip";
+    public string Architecture => "arm-generic";
+    public IReadOnlyDictionary<string, string> Identity { get; } = new Dictionary<string, string>();
+    public IReadOnlyList<MemoryWindow> MemoryWindows => null!;
+    public IReadOnlyList<IProviderNode> Providers => [];
 }
 
 sealed class SyntheticRiscv32ContractChip : IChip
@@ -963,7 +992,8 @@ sealed class TopologyDeviceNode(
     InitLevel level,
     IDeviceNode? parent,
     IProviderNode provider,
-    IDeviceNode? peerRef = null) : IDeviceNode
+    IDeviceNode? peerRef = null,
+    string memoryDomain = "D2_SRAM") : IDeviceNode
 {
     private static readonly FamilyRef SerialFamily = new(
         "serial",
@@ -980,7 +1010,7 @@ sealed class TopologyDeviceNode(
         "VENDOR_SERIAL",
         SerialFamily);
 
-    private readonly StorageRequest ring = new($"{name}_buf", 256, 32, "D2_SRAM");
+    private readonly StorageRequest ring = new($"{name}_buf", 256, 32, memoryDomain);
 
     public string Name => name;
     public IDeviceNode? Parent => parent;

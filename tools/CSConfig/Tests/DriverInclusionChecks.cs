@@ -193,17 +193,18 @@ ConvertedConfig LoadSyntheticTuningVisibility(IHardwareFacts facts) => Converted
           !headerB.Contains("CONFIG_OS_DMA", StringComparison.Ordinal),
         "Scenario B: config.h must define UART + reserved SPI + W25QXX and omit OS_DMA");
 
-    // Verify exact driver private pool sizing: real Uart emits priv pool [1u],
-    // while synthetic mock DriverRefs with PrivStateType == null emit 0u/0u/0u.
+    // Verify zero static driver private pools (all drv_priv allocated dynamically via driver->priv_size/priv_align).
     byte[] fpB = FirmwareFingerprintEmitter.ComputeBytes(profileB);
     byte[] dtbB = PlatformDtbWriter.Write(profileB.MainPlatform, fpB);
     string fwB = TypedFirmwareEmitter.Emit(profileB, (uint)dtbB.Length);
-    Check(fwB.Contains("static stm32h7_uart_priv_storage g_os_drv_priv_stm32h7_uart_driver[1u];", StringComparison.Ordinal) &&
-          fwB.Contains(".priv_pool = (uint8_t *)g_os_drv_priv_stm32h7_uart_driver,\n    .priv_pool_cap = 1u,\n    .priv_stride = (uint32_t)sizeof(stm32h7_uart_priv_storage)", StringComparison.Ordinal) &&
-          fwB.Contains(".priv_pool = NULL,\n    .priv_pool_cap = 0u,\n    .priv_stride = 0u", StringComparison.Ordinal) &&
-          !fwB.Contains("g_os_drv_priv_stm32h7_spi_driver", StringComparison.Ordinal) &&
-          !fwB.Contains("g_os_drv_priv_w25qxx_driver", StringComparison.Ordinal),
-        "Scenario B: typed_firmware.c must emit priv pool for real Stm32H7Uart and NULL for PrivStateType==null mocks.");
+    Check(!fwB.Contains("g_os_drv_priv_", StringComparison.Ordinal) &&
+          !fwB.Contains(".priv_pool", StringComparison.Ordinal) &&
+          !fwB.Contains(".priv_pool_cap", StringComparison.Ordinal) &&
+          !fwB.Contains(".priv_stride", StringComparison.Ordinal) &&
+          fwB.Contains("stm32h7_uart_driver", StringComparison.Ordinal) &&
+          fwB.Contains("stm32h7_spi_driver", StringComparison.Ordinal) &&
+          fwB.Contains("w25qxx_driver", StringComparison.Ordinal),
+        "Scenario B: typed_firmware.c must omit all static driver private pools while registering UART, SPI, and W25QXX drivers.");
 }
 
 // 4. Scenario C: Neither Devices nor AlsoSupport has UART/SPI/W25Qxx -> all driver/family symbols are 'n' and uncompiled!
@@ -1786,8 +1787,8 @@ internal sealed class UartPlusReservedSpiW25qBoard : TestH723BoardBase
         Dtb = DefaultDtb,
         AlsoSupport =
         [
-            new DriverSupport(TestSpiAndMtdRefs.Stm32H7SpiDriver, MaxDevices: 2),
-            new DriverSupport(TestSpiAndMtdRefs.W25qxxDriver, MaxDevices: 1),
+            new DriverSupport(TestSpiAndMtdRefs.Stm32H7SpiDriver),
+            new DriverSupport(TestSpiAndMtdRefs.W25qxxDriver),
         ],
         OptionalAliases = [("storage", TestSpiAndMtdRefs.MtdFamilyRef)]
     };
@@ -1834,7 +1835,7 @@ internal sealed class ReservedSdmmcOnlyBoard(TransportMode transport) : TestH723
         Dtb = DefaultDtb,
         AlsoSupport =
         [
-            Sdmmc.Support(maxDevices: 1, transport: transport, bounceSectors: transport == TransportMode.Dma ? 8u : 0u)
+            Sdmmc.Support(transport: transport)
         ],
         OptionalAliases = [("sdcard", BlockFamily.Ref)]
     };

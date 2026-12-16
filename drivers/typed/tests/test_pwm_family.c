@@ -315,11 +315,20 @@ static const os_pwm_backend_ops g_mock_ops_fixed_only =
 
 #define MOCK_PWM_COUNT 3u
 
-static os_pwm_dev             g_pwm_devs[MOCK_PWM_COUNT];
 static mock_pwm_hw            g_hw[MOCK_PWM_COUNT];
 static os_pwm_family_config_t g_fcfg[MOCK_PWM_COUNT];
-static os_device_desc         g_devs[MOCK_PWM_COUNT];
 static os_alias_entry         g_aliases[4];
+
+static const os_device_desc *test_dev(uint32_t i)
+{
+  return os_platform_device_at(i);
+}
+
+static const os_pwm_dev *test_pwm_dev(uint32_t i)
+{
+  const os_device_desc *d = os_platform_device_at(i);
+  return d != NULL ? (const os_pwm_dev *)(uintptr_t)d->runtime : NULL;
+}
 
 static const char *const k_dev_names[MOCK_PWM_COUNT] =
 {
@@ -388,10 +397,8 @@ static const os_family_entry g_fam_entries[1] =
     .family_fields = NULL,
     .family_field_count = 0u,
     .flags = 0u,
-    .dev_pool = (uint8_t *)g_pwm_devs,
     .dev_stride = sizeof(os_pwm_dev),
     .dev_align = _Alignof(os_pwm_dev),
-    .dev_capacity = MOCK_PWM_COUNT,
     .reset = os_pwm_family_reset
   }
 };
@@ -399,7 +406,6 @@ static const os_family_entry g_fam_entries[1] =
 static int setup_mock_pwm_platform(void)
 {
   static uint8_t blob[4096];
-  static _Alignas(8) uint8_t arena[1024];
   static os_platform_boot_desc bd;
   uint8_t sblk[2048];
   size_t slen = 0u;
@@ -587,10 +593,6 @@ static int setup_mock_pwm_platform(void)
     bd.driver_count       = 1u;
     bd.families           = g_fam_entries;
     bd.family_count       = 1u;
-    bd.devices            = g_devs;
-    bd.device_capacity    = MOCK_PWM_COUNT;
-    bd.config_arena       = arena;
-    bd.config_arena_bytes = sizeof(arena);
     bd.aliases            = g_aliases;
     bd.alias_count        = 4u;
     bd.system_clock_hz    = UINT64_C(550000000);
@@ -1162,18 +1164,18 @@ static int test_open_device_and_close_deadline(void)
 
   /* Invalid & ISR open_device checks */
   TEST_CHECK(os_pwm_open_device(NULL, &h).code == OS_INVALID_ARGUMENT);
-  TEST_CHECK(os_pwm_open_device(&g_devs[0], NULL).code == OS_INVALID_ARGUMENT);
-  wrong_fam = g_devs[0];
+  TEST_CHECK(os_pwm_open_device(test_dev(0u), NULL).code == OS_INVALID_ARGUMENT);
+  wrong_fam = *test_dev(0u);
   wrong_fam.family = OS_FAMILY_GPIO;
   TEST_CHECK(os_pwm_open_device(&wrong_fam, &h).code == OS_TYPE_MISMATCH);
 
   g_host_in_isr = true;
-  TEST_CHECK(os_pwm_open_device(&g_devs[0], &h).code == OS_INVALID_CONTEXT);
+  TEST_CHECK(os_pwm_open_device(test_dev(0u), &h).code == OS_INVALID_CONTEXT);
   g_host_in_isr = false;
 
   /* Valid open_device + exclusivity + ISR close rejection */
-  TEST_CHECK(os_pwm_open_device(&g_devs[0], &h).code == OS_OK && h.v != 0u);
-  TEST_CHECK(os_pwm_open_device(&g_devs[0], &dup).code == OS_BUSY && dup.v == 0u);
+  TEST_CHECK(os_pwm_open_device(test_dev(0u), &h).code == OS_OK && h.v != 0u);
+  TEST_CHECK(os_pwm_open_device(test_dev(0u), &dup).code == OS_BUSY && dup.v == 0u);
 
   g_host_in_isr = true;
   TEST_CHECK(os_pwm_close(h, OS_DEADLINE_IMMEDIATE).code == OS_INVALID_CONTEXT);
@@ -1725,7 +1727,7 @@ static int test_w3_pwm_bad_context_and_domain_norm(void)
   TEST_CHECK(res.code == OS_INVALID_CONTEXT && res.domain == OS_DOMAIN_PWM);
   res = os_pwm_open_path("/dev/typed/led_pwm", &h_bad);
   TEST_CHECK(res.code == OS_INVALID_CONTEXT && res.domain == OS_DOMAIN_PWM);
-  res = os_pwm_open_device(&g_devs[0], &h_bad);
+  res = os_pwm_open_device(test_dev(0u), &h_bad);
   TEST_CHECK(res.code == OS_INVALID_CONTEXT && res.domain == OS_DOMAIN_PWM);
   res = os_pwm_close(h, OS_DEADLINE_IMMEDIATE);
   TEST_CHECK(res.code == OS_INVALID_CONTEXT && res.domain == OS_DOMAIN_PWM);
@@ -1850,7 +1852,7 @@ static int test_d1_pwm_fail_closed_close(void)
   res = os_pwm_close(h, OS_DEADLINE_MS(100));
   TEST_CHECK(res.code == OS_IO_ERROR && res.domain == OS_DOMAIN_PWM);
   TEST_CHECK(g_hw[0].close_calls == close_before);
-  TEST_CHECK(g_pwm_devs[0].running);
+  TEST_CHECK(test_pwm_dev(0u)->running);
   TEST_CHECK(os_pwm_open(&k_led, &h2).code == OS_BUSY);
   TEST_CHECK(os_pwm_get_state(h, &st).code == OS_OK && st.running);
 
@@ -1858,7 +1860,7 @@ static int test_d1_pwm_fail_closed_close(void)
   g_hw[0].fail_next_close = true;
   res = os_pwm_close(h, OS_DEADLINE_MS(100));
   TEST_CHECK(res.code == OS_IO_ERROR && res.domain == OS_DOMAIN_PWM);
-  TEST_CHECK(!g_pwm_devs[0].running);
+  TEST_CHECK(!test_pwm_dev(0u)->running);
   TEST_CHECK(g_hw[0].is_open);
   TEST_CHECK(os_pwm_open(&k_led, &h2).code == OS_BUSY);
 
@@ -1882,8 +1884,8 @@ static int test_d1_pwm_fail_closed_close(void)
   g_hw[0].fail_next_stop = true;
   os_pwm_family_reset();
   TEST_CHECK(g_hw[0].close_calls == 0u && g_hw[0].shutdown_calls == 0u);
-  TEST_CHECK(g_hw[0].base.owner == &g_pwm_devs[0]);
-  TEST_CHECK(os_pwm_register_device(&g_devs[0], &g_hw[0].base).code == OS_BUSY);
+  TEST_CHECK(g_hw[0].base.owner == test_pwm_dev(0u));
+  TEST_CHECK(os_pwm_register_device(test_dev(0u), &g_hw[0].base).code == OS_BUSY);
   os_platform_reset();
 
   /* (b) stop() succeeds, close() fails -> shutdown() is NOT called,
@@ -1897,8 +1899,8 @@ static int test_d1_pwm_fail_closed_close(void)
   g_hw[0].fail_next_close = true;
   os_pwm_family_reset();
   TEST_CHECK(g_hw[0].close_calls == 1u && g_hw[0].shutdown_calls == 0u);
-  TEST_CHECK(g_hw[0].base.owner == &g_pwm_devs[0]);
-  TEST_CHECK(os_pwm_register_device(&g_devs[0], &g_hw[0].base).code == OS_BUSY);
+  TEST_CHECK(g_hw[0].base.owner == test_pwm_dev(0u));
+  TEST_CHECK(os_pwm_register_device(test_dev(0u), &g_hw[0].base).code == OS_BUSY);
   os_platform_reset();
   return 0;
 }

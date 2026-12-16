@@ -17,29 +17,15 @@ public sealed record DtbPartition(ulong Address, ulong Size, SourceRef? Source =
 
 public sealed record DriverSupport(
     DriverRef Driver,
-    uint MaxDevices = 1,
-    IReadOnlyDictionary<string, uint>? Budgets = null,
     IReadOnlyList<string>? ExtraConfigSymbols = null,
     SourceRef? Source = null,
     IReadOnlyList<TransportMode>? RequestedTransports = null);
-
-public sealed record FamilyCapacity(
-    FamilyRef Family,
-    IReadOnlyDictionary<string, uint>? Limits = null,
-    SourceRef? Source = null);
-
-public sealed record DriverCapacity(
-    DriverRef Driver,
-    int MaxDevices,
-    SourceRef? Source = null);
 
 public sealed record FirmwareDecl
 {
     public required DtbPartition Dtb { get; init; }
     public IReadOnlyList<DriverSupport> AlsoSupport { get; init; } = [];
     public IReadOnlyList<(string Alias, FamilyRef Family)> OptionalAliases { get; init; } = [];
-    public IReadOnlyList<FamilyCapacity> Capacity { get; init; } = [];
-    public IReadOnlyList<DriverCapacity> DriverCapacity { get; init; } = [];
     public IReadOnlyList<string> ManualHeapWindows { get; init; } = [];
 }
 

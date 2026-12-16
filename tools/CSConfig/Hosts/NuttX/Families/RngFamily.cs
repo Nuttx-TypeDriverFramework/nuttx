@@ -8,10 +8,9 @@ public interface IRngNode : IDeviceNode
     uint Flags { get; }
 }
 
-public sealed class RngFamily : DeviceCountFamilyPackageBase
+public sealed class RngFamily : FamilyPackageBase
 {
     public const string FamilyKind = "rng";
-    public const string DevicesBudgetKey = "devices";
 
     private const string RngPublicHeader = "<nuttx/typed/rng.h>";
     private const string RngBackendHeader = "<nuttx/typed/backend/rng.h>";
@@ -43,8 +42,6 @@ public sealed class RngFamily : DeviceCountFamilyPackageBase
 
     public override string CFamilyEnumMacro => "OS_FAMILY_RNG";
 
-    protected override string DisplayName => "RNG";
-
     public override bool IsSessionParked => true;
 
     public override string? ResetFunction => "os_rng_family_reset";
@@ -56,7 +53,6 @@ public sealed class RngFamily : DeviceCountFamilyPackageBase
 
     public static DriverSupport Support(
         DriverRef driver,
-        uint maxDevices = 1,
         IReadOnlyList<string>? extraConfigSymbols = null,
         [CallerFilePath] string file = "",
         [CallerMemberName] string member = "")
@@ -69,31 +65,12 @@ public sealed class RngFamily : DeviceCountFamilyPackageBase
                 nameof(driver));
         }
 
-        if (maxDevices == 0u)
-        {
-            throw new ArgumentOutOfRangeException(
-                nameof(maxDevices),
-                maxDevices,
-                "OSCFG_CONFIG_MISSING: RNG DriverSupport maxDevices must be greater than 0.");
-        }
-
         return new DriverSupport(
             driver,
-            maxDevices,
-            new Dictionary<string, uint>(StringComparer.Ordinal) { [DevicesBudgetKey] = maxDevices },
             extraConfigSymbols,
             new SourceRef(file, member),
             null);
     }
-
-    public static FamilyCapacity Max(
-        uint devices,
-        [CallerFilePath] string file = "",
-        [CallerMemberName] string member = "") =>
-        new(
-            Ref,
-            new Dictionary<string, uint>(StringComparer.Ordinal) { [DevicesBudgetKey] = devices },
-            new SourceRef(file, member));
 
     public static bool IsRngFamily(FamilyRef? f) =>
         IsFamilyName(f, FamilyKind);

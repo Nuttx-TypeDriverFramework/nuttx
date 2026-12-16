@@ -93,7 +93,8 @@ var h723 = STM32H723ZGT6.Chip;
               i2c3Hw.GetProperty("fm_plus").GetProperty("value").GetUInt32() == 0u,
             "i2c3 DTB encoding mismatch.");
 
-        Check(fwC.Contains("g_os_i2c_devs[1u]", StringComparison.Ordinal) &&
+        Check(!fwC.Contains("g_os_i2c_devs", StringComparison.Ordinal) &&
+              fwC.Contains(".dev_stride = (uint32_t)sizeof(os_i2c_bus)", StringComparison.Ordinal) &&
               fwC.Contains("stm32h7_i2c_driver", StringComparison.Ordinal) &&
               fwC.Contains("OS_FAMILY_I2C", StringComparison.Ordinal) &&
               fwC.Contains("I2C3_BASE", StringComparison.Ordinal) &&
@@ -102,7 +103,7 @@ var h723 = STM32H723ZGT6.Chip;
               fwC.Contains("DMA_REQUEST_I2C3_RX", StringComparison.Ordinal) &&
               fwC.Contains("DMA_REQUEST_I2C3_TX", StringComparison.Ordinal) &&
               fwC.Contains("STM32H7_I2C1235_CLK_HSI", StringComparison.Ordinal),
-            "typed_firmware.c missing expected I2C3 driver/pool/HAL assertions/HSI clock config.");
+            "typed_firmware.c missing expected I2C3 driver/metadata/HAL assertions/HSI clock config.");
 
         Check(devH.Contains("OS_ALIAS_I2C3", StringComparison.Ordinal), "devices.h missing OS_ALIAS_I2C3.");
         Check(layoutLd.Contains("__os_dtb_size   = 0x00010000;", StringComparison.OrdinalIgnoreCase) &&
@@ -145,12 +146,13 @@ var h723 = STM32H723ZGT6.Chip;
     byte[] fp = FirmwareFingerprintEmitter.ComputeBytes(dualProfile);
     byte[] dtb = PlatformDtbWriter.Write(dualProfile.MainPlatform, fp);
     string fwC = TypedFirmwareEmitter.Emit(dualProfile, (uint)dtb.Length);
-    Check(fwC.Contains("g_os_i2c_devs[2u]", StringComparison.Ordinal) &&
+    Check(!fwC.Contains("g_os_i2c_devs", StringComparison.Ordinal) &&
+          fwC.Contains(".dev_stride = (uint32_t)sizeof(os_i2c_bus)", StringComparison.Ordinal) &&
           fwC.Contains("I2C3_EV_IRQn", StringComparison.Ordinal) &&
           fwC.Contains("I2C5_EV_IRQn", StringComparison.Ordinal) &&
           fwC.Contains("DMA_REQUEST_I2C3_RX", StringComparison.Ordinal) &&
           fwC.Contains("DMA_REQUEST_I2C5_TX", StringComparison.Ordinal),
-        "Dual I2C3+I2C5 board must emit g_os_i2c_devs[2u] and both instances' IRQ/DMA constants.");
+        "Dual I2C3+I2C5 board must register I2C family dynamically without static pools and emit both instances' IRQ/DMA constants.");
 }
 
 // 4. Negative & Positive: I2C4 + DMA1 rejected with OSCFG_DMA_DOMAIN; I2C4 + BDMA and I2C4 + Irq pass

@@ -2,16 +2,6 @@ using CSConfig.Hardware;
 
 namespace CSConfig.NuttX.Families;
 
-public sealed record FamilyStoragePool(
-    string Symbol,
-    CType ElementType,
-    uint Count,
-    uint Align = 0,
-    string? MemoryDomain = null,
-    bool IsDevicePool = false,
-    string? FamilyName = null,
-    string? CFamilyEnumMacro = null);
-
 public sealed record FamilyDmaCaps(
     TransportMode TxMode = TransportMode.Irq,
     byte TxMasterId = 0,
@@ -144,48 +134,6 @@ public interface IFamilyPackage
     int TeardownOrder => 50;
 
     string? DescribeDevice(IDeviceNode node);
-
-    IReadOnlyDictionary<string, uint> AggregateUsage(IEnumerable<IDeviceNode> devices);
-
-    IReadOnlyDictionary<string, uint> MergeCapacity(
-        IEnumerable<IDeviceNode> mainDevices,
-        IEnumerable<DriverSupport> alsoSupport,
-        IEnumerable<FamilyCapacity> explicitCapacities,
-        ValidationContext ctx,
-        SourceRef? defaultCapacitySource = null);
-
-    IReadOnlyDictionary<string, uint> MergeCapacity(
-        IEnumerable<IDeviceNode> mainDevices,
-        IEnumerable<DriverSupport> alsoSupport,
-        IEnumerable<FamilyCapacity> explicitCapacities,
-        ValidationContext ctx,
-        SourceRef? defaultCapacitySource,
-        uint cacheLineBytes) =>
-        MergeCapacity(mainDevices, alsoSupport, explicitCapacities, ctx, defaultCapacitySource);
-
-    bool CheckSubset(
-        IEnumerable<IDeviceNode> boardDevices,
-        IReadOnlyDictionary<string, uint> firmwareCapacity,
-        ValidationContext ctx,
-        SourceRef boardSource);
-
-    bool CheckSubset(
-        IEnumerable<IDeviceNode> boardDevices,
-        IReadOnlyDictionary<string, uint> firmwareCapacity,
-        ValidationContext ctx,
-        SourceRef boardSource,
-        uint cacheLineBytes) =>
-        CheckSubset(boardDevices, firmwareCapacity, ctx, boardSource);
-
-    IReadOnlyList<FamilyStoragePool> BuildStoragePools(
-        IReadOnlyDictionary<string, uint> firmwareCapacity,
-        IEnumerable<IDeviceNode> devices);
-
-    IReadOnlyList<FamilyStoragePool> BuildStoragePools(
-        IReadOnlyDictionary<string, uint> firmwareCapacity,
-        IEnumerable<IDeviceNode> devices,
-        uint cacheLineBytes) =>
-        BuildStoragePools(firmwareCapacity, devices);
 
     IReadOnlyList<IDeviceNode> CompilePlatformDevices(
         IReadOnlyList<IDeviceNode> devices,

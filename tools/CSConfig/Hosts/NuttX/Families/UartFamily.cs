@@ -71,11 +71,8 @@ public static class UartRx
     }
 }
 
-public sealed class UartFamily : StoragePoolFamilyPackageBase
+public sealed class UartFamily : FamilyPackageBase
 {
-    public const string DevicesBudgetKey = "devices";
-    public const string RxBytesBudgetKey = "rxBytes";
-
     private static readonly CType LineStructType = new("os_uart_line", "<nuttx/typed/uart.h>");
     private static readonly CType FamilyConfigStructType = new("os_uart_family_config_t", "<nuttx/typed/backend/uart.h>");
 
@@ -114,16 +111,6 @@ public sealed class UartFamily : StoragePoolFamilyPackageBase
 
     public override string CFamilyEnumMacro => "OS_FAMILY_UART";
 
-    protected override string DisplayName => "UART";
-
-    protected override string StorageBudgetKey => RxBytesBudgetKey;
-
-    protected override string StoragePoolSymbol => "g_os_uart_rx_pool";
-
-    protected override bool AlignStorageItemsInUsage => false;
-
-    protected override string SubsetStorageNoun => "UART RX ring byte(s)";
-
     public override bool IsSessionParked => true;
 
     public override bool SupportsConsole => true;
@@ -133,9 +120,6 @@ public sealed class UartFamily : StoragePoolFamilyPackageBase
     public override string? ResetFunction => "os_uart_family_reset";
 
     public override int TeardownOrder => 20;
-
-    protected override uint GetDefaultStorageBytesPerDevice(uint effectiveAlign) =>
-        UartRx.DefaultRingBytes;
 
     public override string? DescribeDevice(IDeviceNode node) => node switch
     {
@@ -157,10 +141,8 @@ public sealed class UartFamily : StoragePoolFamilyPackageBase
 
     public static DriverSupport Support(
         DriverRef driver,
-        uint maxDevices = 1,
         TransportMode txTransport = TransportMode.Irq,
         TransportMode rxTransport = TransportMode.Irq,
-        uint? rxBytes = null,
         [CallerFilePath] string file = "",
         [CallerMemberName] string member = "")
     {
@@ -168,42 +150,24 @@ public sealed class UartFamily : StoragePoolFamilyPackageBase
         if (driver.Family != Ref)
             throw new ArgumentException($"Driver '{driver.Symbol}' belongs to family '{driver.Family.Name}', expected '{Ref.Name}'.", nameof(driver));
 
-        uint effectiveRxBytes = rxBytes ?? (rxTransport == TransportMode.Poll ? 0u : checked(maxDevices * UartRx.DefaultRingBytes));
         bool usesDma = txTransport == TransportMode.Dma || rxTransport == TransportMode.Dma;
         TransportMode[] requested = txTransport == rxTransport ? [txTransport] : [txTransport, rxTransport];
         return new DriverSupport(
             driver,
-            maxDevices,
-            new Dictionary<string, uint>(StringComparer.Ordinal) { [RxBytesBudgetKey] = effectiveRxBytes },
             usesDma ? ["OS_DMA"] : null,
             new SourceRef(file, member),
             requested);
-    }
-
-    public static FamilyCapacity Max(
-        uint? devices = null,
-        uint? rxBytes = null,
-        [CallerFilePath] string file = "",
-        [CallerMemberName] string member = "")
-    {
-        var limits = new Dictionary<string, uint>(StringComparer.Ordinal);
-        if (devices is uint d)
-            limits[DevicesBudgetKey] = d;
-        if (rxBytes is uint r)
-            limits[RxBytesBudgetKey] = r;
-        return new FamilyCapacity(Ref, limits, new SourceRef(file, member));
     }
 
     internal static bool IsUartFamily(FamilyRef? f) =>
         IsFamilyName(f, "uart");
 }
 
-public abstract record UartNodeBase : DeviceNode, IBindableDeviceNode, IDmaTransportNode, IValidatedStorageNode
+public abstract record UartNodeBase : DeviceNode, IBindableDeviceNode, IDmaTransportNode
 {
     private static readonly CType LineStructType = new("os_uart_line", "<nuttx/typed/uart.h>");
     private IChip? boundChip;
     private StorageRequest? rxRingStorage;
-    private (DeviceNode Owner, StorageRequest Request)? lastValidatedStorage;
 
     protected UartNodeBase(
         string name,
@@ -264,16 +228,11 @@ public abstract record UartNodeBase : DeviceNode, IBindableDeviceNode, IDmaTrans
         }
     }
 
-    public bool IsStorageValidated(StorageRequest request) =>
-        lastValidatedStorage is { } s && ReferenceEquals(s.Owner, this) && Equals(s.Request, request);
-
     public virtual IDeviceNode Bind(NodeBindContext ctx)
     {
         var clone = this with { };
         if (ctx.Chip is not null)
             clone.boundChip = ctx.Chip;
-        if (!ctx.IsRemapOnly)
-            clone.lastValidatedStorage = null;
         return clone;
     }
 
@@ -322,7 +281,6 @@ public abstract record UartNodeBase : DeviceNode, IBindableDeviceNode, IDmaTrans
     public override void Validate(ValidationContext ctx)
     {
         ArgumentNullException.ThrowIfNull(ctx);
-        lastValidatedStorage = null;
 
         FamilyDmaValidation.ValidateStandaloneDeviceName(ctx, Source, Name);
 
@@ -474,7 +432,6 @@ public abstract record UartNodeBase : DeviceNode, IBindableDeviceNode, IDmaTrans
                     FamilyDmaValidation.ValidateDirectionMaster(ctx, Source, devLabel, "RX", Driver, MemoryWindows, rxMid, RxDmaAlignBytes);
                     if (EffectiveRxRingBytes > 0u && rxMid < 64u)
                     {
-                        lastValidatedStorage = RxRingStorage is { } req ? (this, req) : null;
                         FamilyDmaValidation.ValidateBufferPoolReachability(
                             ctx, Source, devLabel, "RX ring", Chip, MemoryWindows, RxRingMemoryDomain, 1UL << (int)rxMid, $"RX DMA master ID {rxMid}", EffectiveRxRingBytes);
                     }
@@ -489,7 +446,6 @@ public abstract record UartNodeBase : DeviceNode, IBindableDeviceNode, IDmaTrans
                 }
                 if (EffectiveRxRingBytes > 0u)
                 {
-                    lastValidatedStorage = RxRingStorage is { } req ? (this, req) : null;
                     FamilyDmaValidation.ValidateBufferPoolReachability(
                         ctx, Source, $"UART '{Name}'", "RX ring", Chip, MemoryWindows, RxRingMemoryDomain, 0UL, "CPU", EffectiveRxRingBytes);
                 }

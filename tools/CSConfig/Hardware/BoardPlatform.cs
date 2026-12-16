@@ -94,6 +94,7 @@ public sealed class BoardPlatform : IPlatform
     private readonly Dictionary<string, IProviderNode> chipProvidersBySymbol;
     private readonly List<string> chipProviderErrors = [];
     private readonly List<string> externalMemoryWindowErrors = [];
+    private readonly IReadOnlyList<MemoryWindow> onChipMemoryWindows;
     private readonly IReadOnlyDictionary<IDeviceNode, IDeviceNode> originalToBoundMap;
 
     public string BoardName { get; }
@@ -109,6 +110,7 @@ public sealed class BoardPlatform : IPlatform
     public IReadOnlyList<IDeviceNode> Devices { get; }
     public IReadOnlyList<IProviderNode> Providers { get; }
     public IReadOnlyList<MemoryWindow> MemoryWindows { get; }
+    public IReadOnlyList<MemoryWindow> OnChipMemoryWindows => onChipMemoryWindows;
     public Aliases Aliases { get; }
     public Chosen Chosen { get; }
     public IReadOnlyList<DriverRef> IncludedDrivers { get; }
@@ -155,12 +157,23 @@ public sealed class BoardPlatform : IPlatform
             }
             else
             {
-                if (string.IsNullOrWhiteSpace(chip.Name))
+                if (!CValueValidation.TryValidateSingleLineStrictUtf8(chip.Name, out string? chipNameErr))
+                {
+                    ctx.Error(chipSrc, "OSCFG_TOPOLOGY", $"Chip.Name {chipNameErr}");
+                    hasFatalError = true;
+                }
+                else if (string.IsNullOrWhiteSpace(chip.Name))
                 {
                     ctx.Error(chipSrc, "OSCFG_TOPOLOGY", "Chip.Name must not be null or empty.");
                     hasFatalError = true;
                 }
-                if (string.IsNullOrWhiteSpace(chip.Architecture))
+                if (!CValueValidation.TryValidateSingleLineStrictUtf8(chip.Architecture, out string? chipArchErr))
+                {
+                    ctx.Error(chipSrc, "OSCFG_TOPOLOGY",
+                        $"Chip '{chip.Name ?? "<null>"}' Architecture {chipArchErr}");
+                    hasFatalError = true;
+                }
+                else if (string.IsNullOrWhiteSpace(chip.Architecture))
                 {
                     ctx.Error(chipSrc, "OSCFG_TOPOLOGY",
                         $"Chip '{chip.Name ?? "<null>"}' Architecture must not be null or empty.");
@@ -248,42 +261,6 @@ public sealed class BoardPlatform : IPlatform
                 {
                     ctx.Error(firmwareSrc, "OSCFG_TOPOLOGY", "Firmware.OptionalAliases must not be null.");
                     hasFatalError = true;
-                }
-                if (firmware.Capacity is null)
-                {
-                    ctx.Error(firmwareSrc, "OSCFG_CONFIG_MISSING", "Firmware.Capacity must not be null.");
-                    hasFatalError = true;
-                }
-                else
-                {
-                    foreach (var cap in firmware.Capacity)
-                    {
-                        if (cap is null || cap.Family is null)
-                        {
-                            ctx.Error(firmwareSrc, "OSCFG_CONFIG_MISSING",
-                                "Firmware.Capacity entries and their Family must not be null.");
-                            hasFatalError = true;
-                            break;
-                        }
-                    }
-                }
-                if (firmware.DriverCapacity is null)
-                {
-                    ctx.Error(firmwareSrc, "OSCFG_CONFIG_MISSING", "Firmware.DriverCapacity must not be null.");
-                    hasFatalError = true;
-                }
-                else
-                {
-                    foreach (var dcap in firmware.DriverCapacity)
-                    {
-                        if (dcap is null || dcap.Driver is null || dcap.Driver.Family is null)
-                        {
-                            ctx.Error(firmwareSrc, "OSCFG_CONFIG_MISSING",
-                                "Firmware.DriverCapacity entries and their Driver/Family must not be null.");
-                            hasFatalError = true;
-                            break;
-                        }
-                    }
                 }
                 if (firmware.ManualHeapWindows is null)
                 {
@@ -562,7 +539,10 @@ public sealed class BoardPlatform : IPlatform
         Aliases = aliases;
         Chosen = chosen;
         this.originalToBoundMap = originalToBoundMap;
-        MemoryWindows = BuildMergedMemoryWindows(chip, externalMemoryWindows, externalMemoryWindowErrors);
+        MemoryWindows = BuildMergedMemoryWindows(chip, externalMemoryWindows, externalMemoryWindowErrors, out int onChipCount);
+        onChipMemoryWindows = onChipCount == MemoryWindows.Count
+            ? MemoryWindows
+            : MemoryWindows.Take(onChipCount).ToArray();
 
         Devices = PlatformDtbWriter.OrderDevices(rawDevices, out cyclicDevices).ToArray();
 
@@ -576,9 +556,7 @@ public sealed class BoardPlatform : IPlatform
             }
             if (string.IsNullOrEmpty(p.Symbol) ||
                 p.Symbol.Contains('/') ||
-                p.Symbol.Contains('\0') ||
-                p.Symbol.Any(static c => c < 0x20 || c == 0x7F) ||
-                !CValueValidation.TryValidateStrictUtf8String(p.Symbol, out _))
+                !CValueValidation.TryValidateSingleLineStrictUtf8(p.Symbol, out _))
             {
                 chipProviderErrors.Add($"Chip '{Chip.Name}' provider symbol '{p.Symbol}' is invalid for FDT node naming.");
                 continue;
@@ -668,10 +646,20 @@ public sealed class BoardPlatform : IPlatform
         HasAliasErrors = false;
 
         var boardSource = new SourceRef(SourceFile, nameof(BoardDefinition));
-        if (string.IsNullOrWhiteSpace(BoardName))
+        if (!CValueValidation.TryValidateSingleLineStrictUtf8(BoardName, out string? boardNameErr))
+            ctx.Error(boardSource, "OSCFG_TOPOLOGY", $"BoardDefinition.Name {boardNameErr}");
+        else if (string.IsNullOrWhiteSpace(BoardName))
             ctx.Error(boardSource, "OSCFG_TOPOLOGY", "BoardDefinition.Name must not be empty.");
 
         var chipSource = new SourceRef(SourceFile, nameof(BoardDefinition.Chip));
+        if (!CValueValidation.TryValidateSingleLineStrictUtf8(Chip.Name, out string? runtimeChipNameErr))
+            ctx.Error(chipSource, "OSCFG_TOPOLOGY", $"Chip.Name {runtimeChipNameErr}");
+        else if (string.IsNullOrWhiteSpace(Chip.Name))
+            ctx.Error(chipSource, "OSCFG_TOPOLOGY", "Chip.Name must not be empty.");
+        if (!CValueValidation.TryValidateSingleLineStrictUtf8(Chip.Architecture, out string? runtimeChipArchErr))
+            ctx.Error(chipSource, "OSCFG_TOPOLOGY", $"Chip '{Chip.Name ?? "<null>"}' Architecture {runtimeChipArchErr}");
+        else if (string.IsNullOrWhiteSpace(Chip.Architecture))
+            ctx.Error(chipSource, "OSCFG_TOPOLOGY", $"Chip '{Chip.Name ?? "<null>"}' Architecture must not be empty.");
         foreach (string err in chipProviderErrors)
             ctx.Error(chipSource, "OSCFG_TOPOLOGY", err);
 
@@ -752,7 +740,7 @@ public sealed class BoardPlatform : IPlatform
                 }
             }
 
-            ClaimDeviceResources(d, devSrc, chipProvidersBySymbol, Chip.Name, localCtx);
+            ClaimDeviceResources(d, devSrc, chipProvidersBySymbol, Chip.Name ?? "<null>", localCtx);
 
             try
             {
@@ -805,7 +793,7 @@ public sealed class BoardPlatform : IPlatform
             SourceRef devSrc = NormalizeDeviceSource(d);
             try
             {
-                ValidateDeviceValues(d, devSrc, chipProvidersBySymbol, MemoryWindows, localCtx);
+                ValidateDeviceValues(d, devSrc, chipProvidersBySymbol, MemoryWindows, localCtx, onChipMemoryWindows);
             }
             catch (Exception ex) when (ex is InvalidDataException or KeyNotFoundException or ArgumentException)
             {
@@ -919,7 +907,8 @@ public sealed class BoardPlatform : IPlatform
         SourceRef devSrc,
         IReadOnlyDictionary<string, IProviderNode> chipProvidersBySymbol,
         IReadOnlyList<MemoryWindow> memoryWindows,
-        ValidationContext ctx)
+        ValidationContext ctx,
+        IReadOnlyList<MemoryWindow>? onChipWindows = null)
     {
         ArgumentNullException.ThrowIfNull(dev);
         ArgumentNullException.ThrowIfNull(devSrc);
@@ -938,6 +927,7 @@ public sealed class BoardPlatform : IPlatform
         }
 
         var validatedRequests = new HashSet<StorageRequest>(ReferenceEqualityComparer.Instance);
+        var reportedInvalidDomains = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
         void ValidateRef(CRefStorage rs)
         {
@@ -958,16 +948,21 @@ public sealed class BoardPlatform : IPlatform
                     $"Device '{dev.Name}' CRefStorage references undeclared storage '{st.Name ?? "<empty>"}' not present in Device.Storage.");
             }
 
-            if (string.IsNullOrEmpty(st.Name) || st.Bytes == 0u)
-            {
-                ctx.Error(devSrc, "OSCFG_CONFIG_MISSING",
-                    $"Device '{dev.Name}' CRefStorage '{st.Name ?? "<empty>"}' must specify a non-empty name and non-zero byte length.");
-            }
-            if (!string.IsNullOrEmpty(st.Name) &&
-                !CValueValidation.TryValidateStrictUtf8String(st.Name, out string? storageNameErr))
+            if (st.Name is not null &&
+                !CValueValidation.TryValidateSingleLineStrictUtf8(st.Name, out string? storageNameErr))
             {
                 ctx.Error(devSrc, "OSCFG_CONFIG_MISSING",
                     $"Device '{dev.Name}' CRefStorage name {storageNameErr}");
+                if (st.Bytes == 0u)
+                {
+                    ctx.Error(devSrc, "OSCFG_CONFIG_MISSING",
+                        $"Device '{dev.Name}' CRefStorage must specify a non-zero byte length.");
+                }
+            }
+            else if (string.IsNullOrWhiteSpace(st.Name) || st.Bytes == 0u)
+            {
+                ctx.Error(devSrc, "OSCFG_CONFIG_MISSING",
+                    $"Device '{dev.Name}' CRefStorage '{st.Name ?? "<empty>"}' must specify a non-empty name and non-zero byte length.");
             }
 
             uint align = st.Align == 0u ? 1u : st.Align;
@@ -977,37 +972,42 @@ public sealed class BoardPlatform : IPlatform
                     $"Device '{dev.Name}' storage '{st.Name}' alignment ({st.Align}) must be a power of two.");
             }
 
-            if (!string.IsNullOrWhiteSpace(st.MemoryDomain))
+            if (!CValueValidation.TryNormalizeOptionalSingleLineStrictUtf8(st.MemoryDomain, out string? reqDomain, out string? storageDomainErr))
             {
-                string reqDomain = st.MemoryDomain.Trim();
-                if (!CValueValidation.TryValidateStrictUtf8String(reqDomain, out string? storageDomainErr))
+                ctx.Error(devSrc, "OSCFG_CONFIG_MISSING",
+                    $"Device '{dev.Name}' CRefStorage '{st.Name}' memory domain {storageDomainErr}");
+            }
+            else if (reqDomain is not null)
+            {
+                MemoryWindow? win = FindMemoryWindowByName(memoryWindows, reqDomain);
+                if (win is null)
                 {
-                    ctx.Error(devSrc, "OSCFG_CONFIG_MISSING",
-                        $"Device '{dev.Name}' CRefStorage '{st.Name}' memory domain {storageDomainErr}");
-                }
-                else if (memoryWindows.Count > 0 &&
-                         !(dev is IValidatedStorageNode vsn && vsn.IsStorageValidated(st)))
-                {
-                    MemoryWindow? win = null;
-                    for (int i = 0; i < memoryWindows.Count; i++)
-                    {
-                        if (string.Equals(memoryWindows[i].Name.Trim(), reqDomain, StringComparison.OrdinalIgnoreCase))
-                        {
-                            win = memoryWindows[i];
-                            break;
-                        }
-                    }
-
-                    if (win is null)
+                    if (reportedInvalidDomains.Add(reqDomain))
                     {
                         ctx.Error(devSrc, "OSCFG_DMA_DOMAIN",
                             $"Device '{dev.Name}' storage '{st.Name}' memory domain '{reqDomain}' was not found in chip/board memory windows.");
                     }
-                    else if ((win.Access & MemoryAccess.ReadWrite) != MemoryAccess.ReadWrite)
+                }
+                else if (onChipWindows is not null && FindMemoryWindowByName(onChipWindows, reqDomain) is null)
+                {
+                    if (reportedInvalidDomains.Add(win.Name.Trim()))
+                    {
+                        ctx.Error(devSrc, "OSCFG_DMA_DOMAIN",
+                            $"Device '{dev.Name}' storage '{st.Name}' memory domain '{win.Name}' references an external memory window which is not available during base/derived board initialization.");
+                    }
+                }
+                else if ((win.Access & MemoryAccess.ReadWrite) != MemoryAccess.ReadWrite)
+                {
+                    if (reportedInvalidDomains.Add(win.Name.Trim()))
                     {
                         ctx.Error(devSrc, "OSCFG_DMA_DOMAIN",
                             $"Device '{dev.Name}' storage '{st.Name}' memory domain '{win.Name}' is not read-write ({win.Access}).");
                     }
+                }
+                else if (st.Bytes > win.Size)
+                {
+                    ctx.Error(devSrc, "OSCFG_DMA_DOMAIN",
+                        $"Device '{dev.Name}' storage '{st.Name}' ({st.Bytes} bytes) exceeds memory domain '{win.Name}' size ({win.Size} bytes).");
                 }
             }
         }
@@ -1182,10 +1182,28 @@ public sealed class BoardPlatform : IPlatform
         }
     }
 
+    private static MemoryWindow? FindMemoryWindowByName(IReadOnlyList<MemoryWindow> windows, string reqDomain)
+    {
+        for (int i = 0; i < windows.Count; i++)
+        {
+            if (string.Equals(windows[i].Name.Trim(), reqDomain, StringComparison.OrdinalIgnoreCase))
+                return windows[i];
+        }
+
+        return null;
+    }
+
     public static IReadOnlyList<MemoryWindow> BuildMergedMemoryWindows(
         IChip chip,
         MemoryWindow[] externalMemoryWindows,
-        List<string> errors)
+        List<string> errors) =>
+        BuildMergedMemoryWindows(chip, externalMemoryWindows, errors, out _);
+
+    internal static IReadOnlyList<MemoryWindow> BuildMergedMemoryWindows(
+        IChip chip,
+        MemoryWindow[] externalMemoryWindows,
+        List<string> errors,
+        out int onChipCount)
     {
         ArgumentNullException.ThrowIfNull(chip);
         ArgumentNullException.ThrowIfNull(externalMemoryWindows);
@@ -1194,12 +1212,14 @@ public sealed class BoardPlatform : IPlatform
         if (chip.AddressBits is not (32 or 64))
         {
             errors.Add($"Chip AddressBits must be 32 or 64, got {chip.AddressBits}.");
+            onChipCount = 0;
             return [];
         }
 
         var merged = new List<MemoryWindow>((chip.MemoryWindows?.Count ?? 0) + externalMemoryWindows.Length);
         if (chip.MemoryWindows is not null)
             ValidateMemoryWindows(chip.MemoryWindows, chip.AddressBits, "Memory window", errors, merged);
+        onChipCount = merged.Count;
         if (externalMemoryWindows.Length > 0)
             ValidateMemoryWindows(externalMemoryWindows, chip.AddressBits, "External memory window", errors, merged);
 
@@ -1237,10 +1257,9 @@ public sealed class BoardPlatform : IPlatform
                 errors.Add($"{labelPrefix}s must not contain null entries.");
                 continue;
             }
-            if (string.IsNullOrWhiteSpace(w.Name) ||
-                !string.Equals(w.Name, w.Name.Trim(), StringComparison.Ordinal) ||
-                !CValueValidation.TryValidateStrictUtf8String(w.Name, out _) ||
-                w.Name.Any(static c => c < 0x20 || c == 0x7F))
+            if (!CValueValidation.TryValidateSingleLineStrictUtf8(w.Name, out _) ||
+                string.IsNullOrWhiteSpace(w.Name) ||
+                !string.Equals(w.Name, w.Name.Trim(), StringComparison.Ordinal))
             {
                 errors.Add($"{labelPrefix} Name must be a non-empty valid UTF-8 string without leading/trailing whitespace or control characters.");
                 continue;

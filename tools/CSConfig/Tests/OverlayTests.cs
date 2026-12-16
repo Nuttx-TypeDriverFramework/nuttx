@@ -1765,13 +1765,16 @@ static void RunWireContractTests(HardwareProfile profile, byte[] baseDtb, byte[]
             }
         }
 
-        // 7aj. [U1-2] StorageRequest.Name and MemoryDomain validate strict UTF-8 & C0 control chars in BOTH BoardPlatform and PlatformDtbWriter.
+        // 7aj. [U1-2] StorageRequest.Name and MemoryDomain validate strict UTF-8 & C0 control chars (incl. \v / \f) in BOTH BoardPlatform and PlatformDtbWriter.
         foreach (var (stLabel, badSt) in new[]
         {
             ("Name/C0Bell", new StorageRequest("ring\u0007", 64u, 4u, "MAIN_RAM")),
             ("Name/LoneSurrogate", new StorageRequest("ring\uD800", 64u, 4u, "MAIN_RAM")),
             ("MemoryDomain/C0Bell", new StorageRequest("ring_ok", 64u, 4u, "MAIN\u0007")),
-            ("MemoryDomain/LoneSurrogate", new StorageRequest("ring_ok", 64u, 4u, "MAIN\uD800"))
+            ("MemoryDomain/LoneSurrogate", new StorageRequest("ring_ok", 64u, 4u, "MAIN\uD800")),
+            ("MemoryDomain/VerticalTabOnly", new StorageRequest("ring_ok", 64u, 4u, "\v")),
+            ("MemoryDomain/FormFeedOnly", new StorageRequest("ring_ok", 64u, 4u, "\f")),
+            ("MemoryDomain/WrappedVerticalTabFormFeed", new StorageRequest("ring_ok", 64u, 4u, "\vMAIN_RAM\f"))
         })
         {
             var badStNode = new NeutralStorageNode("st_hygiene", badSt);
@@ -1788,6 +1791,124 @@ static void RunWireContractTests(HardwareProfile profile, byte[] baseDtb, byte[]
             Check(writerEx.Message.Contains("OSCFG_CONFIG_MISSING", StringComparison.Ordinal) &&
                   writerEx.Message.Contains("neutral_storage.cs:st_hygiene", StringComparison.Ordinal),
                 $"[StorageHygiene/{stLabel}] Direct PlatformDtbWriter.Write must report OSCFG_CONFIG_MISSING with source ref: {writerEx.Message}");
+        }
+
+        // 7aj-b. [F1] Explicit CRefStorage.MemoryDomain on a chip with zero MemoryWindows must fail closed with OSCFG_DMA_DOMAIN in BOTH BoardPlatform and direct PlatformDtbWriter.Write/WriteOverlay.
+        {
+            var zeroWinChip = new CustomWindowsChip([]);
+            var zeroWinNode = new NeutralStorageNode("st_zero_win", new StorageRequest("buf", 256u, 32u, "NO_SUCH_RAM"));
+            var zeroWinBoard = new CustomDeviceListBoard(zeroWinChip, [zeroWinNode]);
+            var zwCtx = new ValidationContext();
+            var zwPlat = BoardPlatform.TryCreate(zeroWinBoard, isDerived: false, "zero_win.cs", null, zwCtx);
+            Check(zwPlat is not null, "[ZeroMemoryWindows] BoardPlatform.TryCreate should construct before ValidateInto.");
+            zwPlat!.ValidateInto(zwCtx);
+            Check(zwCtx.Errors.Count == 1 && zwCtx.Errors[0].Category == "OSCFG_DMA_DOMAIN" &&
+                  zwCtx.Errors[0].Description.Contains("NO_SUCH_RAM", StringComparison.Ordinal),
+                $"[ZeroMemoryWindows] Explicit MemoryDomain with empty MemoryWindows must emit 1 OSCFG_DMA_DOMAIN; got: {string.Join("; ", zwCtx.Errors.Select(e => e.Format()))}");
+
+            var zwDirectEx = ExpectInProcessInvalidData(() =>
+                _ = PlatformDtbWriter.Write(new RawSingleDevicePlatform(zeroWinChip, zeroWinNode)));
+            Check(zwDirectEx.Message.Contains("OSCFG_DMA_DOMAIN", StringComparison.Ordinal) &&
+                  zwDirectEx.Message.Contains("neutral_storage.cs:st_zero_win", StringComparison.Ordinal),
+                $"[ZeroMemoryWindows] Direct PlatformDtbWriter.Write must fail closed with OSCFG_DMA_DOMAIN + source ref: {zwDirectEx.Message}");
+
+            var zwBasePlat = new RawSingleDevicePlatform(zeroWinChip, new NeutralStorageNode("base_no_dom", new StorageRequest("base_buf", 64u, 4u)));
+            var zwOvEx = ExpectInProcessInvalidData(() =>
+                _ = PlatformDtbWriter.WriteOverlay(zwBasePlat, [zeroWinNode], Aliases.Empty));
+            Check(zwOvEx.Message.Contains("OSCFG_DMA_DOMAIN", StringComparison.Ordinal) &&
+                  zwOvEx.Message.Contains("neutral_storage.cs:st_zero_win", StringComparison.Ordinal),
+                $"[ZeroMemoryWindows] Direct PlatformDtbWriter.WriteOverlay must fail closed with OSCFG_DMA_DOMAIN + source ref: {zwOvEx.Message}");
+        }
+
+        // 7aj-c. Direct PlatformDtbWriter.Write & WriteOverlay fail-closed MemoryDomain checks (unknown, read-only, oversized) + canonical domain casing.
+        {
+            var directBasePlat = new RawSingleDevicePlatform(
+                NeutralStorageChip.Instance,
+                new NeutralStorageNode("base_ok_dom", new StorageRequest("ok_buf", 64u, 4u, "MAIN_RAM")));
+
+            foreach (var (caseLabel, req) in new (string, StorageRequest)[]
+            {
+                ("UnknownDomain", new StorageRequest("unk_buf", 64u, 4u, "NO_SUCH_DOMAIN")),
+                ("ReadOnlyDomain", new StorageRequest("ro_buf", 64u, 4u, "ROM_RO")),
+                ("OversizedDomain", new StorageRequest("big_buf", 262_145u, 4u, "MAIN_RAM"))
+            })
+            {
+                var badNode = new NeutralStorageNode($"bad_{caseLabel.ToLowerInvariant()}", req);
+                var writeEx = ExpectInProcessInvalidData(() =>
+                    _ = PlatformDtbWriter.Write(new RawSingleDevicePlatform(NeutralStorageChip.Instance, badNode)));
+                Check(writeEx.Message.Contains("OSCFG_DMA_DOMAIN", StringComparison.Ordinal) &&
+                      writeEx.Message.Contains($"neutral_storage.cs:{badNode.Name}", StringComparison.Ordinal),
+                    $"[DirectWrite/{caseLabel}] Must fail closed with OSCFG_DMA_DOMAIN + source ref: {writeEx.Message}");
+
+                var ovEx = ExpectInProcessInvalidData(() =>
+                    _ = PlatformDtbWriter.WriteOverlay(directBasePlat, [badNode], Aliases.Empty));
+                Check(ovEx.Message.Contains("OSCFG_DMA_DOMAIN", StringComparison.Ordinal) &&
+                      ovEx.Message.Contains($"neutral_storage.cs:{badNode.Name}", StringComparison.Ordinal),
+                    $"[DirectWriteOverlay/{caseLabel}] Must fail closed with OSCFG_DMA_DOMAIN + source ref: {ovEx.Message}");
+            }
+
+            // Positive: case-insensitive MemoryDomain (" main_ram ") emits canonical "MAIN_RAM" in both Write and WriteOverlay.
+            var lowerNode = new NeutralStorageNode("lower_dom", new StorageRequest("lower_buf", 64u, 4u, " main_ram "));
+            byte[] writeCanonicalDtb = PlatformDtbWriter.Write(new RawSingleDevicePlatform(NeutralStorageChip.Instance, lowerNode));
+            using (var wDoc = JsonDocument.Parse(FdtDecoder.DecodeToJson(writeCanonicalDtb)))
+            {
+                string emittedDom = wDoc.RootElement.GetProperty("root").GetProperty("nodes")
+                    .GetProperty("devices").GetProperty("nodes").GetProperty("lower_dom")
+                    .GetProperty("nodes").GetProperty("hw-config").GetProperty("nodes").GetProperty("buf")
+                    .GetProperty("properties").GetProperty("memory-domain").GetProperty("value").GetString()!;
+                Check(emittedDom == "MAIN_RAM",
+                    $"[DirectWrite/CanonicalDomain] Expected canonical 'MAIN_RAM', got '{emittedDom}'.");
+            }
+
+            byte[] ovCanonicalDtb = PlatformDtbWriter.WriteOverlay(directBasePlat, [lowerNode], Aliases.Empty);
+            using (var oDoc = JsonDocument.Parse(FdtDecoder.DecodeToJson(ovCanonicalDtb)))
+            {
+                string emittedDom = oDoc.RootElement.GetProperty("root").GetProperty("nodes")
+                    .GetProperty("devices").GetProperty("nodes").GetProperty("lower_dom")
+                    .GetProperty("nodes").GetProperty("hw-config").GetProperty("nodes").GetProperty("buf")
+                    .GetProperty("properties").GetProperty("memory-domain").GetProperty("value").GetString()!;
+                Check(emittedDom == "MAIN_RAM",
+                    $"[DirectWriteOverlay/CanonicalDomain] Expected canonical 'MAIN_RAM', got '{emittedDom}'.");
+            }
+        }
+
+        // 7aj-d. [D1/T1] Direct PlatformDtbWriter.Write rejects external RW CRefStorage.MemoryDomain outside Chip.MemoryWindows
+        //        with OSCFG_DMA_DOMAIN + source ref, while PlatformDtbWriter.WriteOverlay accepts that exact external RW domain!
+        {
+            var extSdramWin = new MemoryWindow(
+                "FMC_SDRAM1",
+                0xC000_0000UL,
+                0xC000_0000UL,
+                32UL * 1024UL * 1024UL,
+                0x01UL,
+                MemoryAccess.ReadWrite,
+                CachePolicy.WriteBack,
+                32u);
+            var mergedWithExt = NeutralStorageChip.Instance.MemoryWindows.Concat([extSdramWin]).ToArray();
+            var extStorageDev = new NeutralStorageNode("ext_sdram_dev", new StorageRequest("ext_buf", 1024u, 32u, "FMC_SDRAM1"));
+            var baseWithExtPlat = new RawMultiDevicePlatform(
+                NeutralStorageChip.Instance,
+                [extStorageDev],
+                memoryWindowsOverride: mergedWithExt);
+
+            var extWriteEx = ExpectInProcessInvalidData(() => _ = PlatformDtbWriter.Write(baseWithExtPlat));
+            Check(extWriteEx.Message.Contains("OSCFG_DMA_DOMAIN", StringComparison.Ordinal) &&
+                  extWriteEx.Message.Contains("neutral_storage.cs:ext_sdram_dev", StringComparison.Ordinal) &&
+                  extWriteEx.Message.Contains("FMC_SDRAM1", StringComparison.Ordinal),
+                $"[DirectWrite/ExternalRWDomain] Must fail closed with OSCFG_DMA_DOMAIN + source ref: {extWriteEx.Message}");
+
+            var okBaseWithExtPlat = new RawMultiDevicePlatform(
+                NeutralStorageChip.Instance,
+                [new NeutralStorageNode("base_onchip", new StorageRequest("ok_buf", 64u, 4u, "MAIN_RAM"))],
+                memoryWindowsOverride: mergedWithExt);
+            byte[] ovExtDtb = PlatformDtbWriter.WriteOverlay(okBaseWithExtPlat, [extStorageDev], Aliases.Empty);
+            using var ovExtDoc = JsonDocument.Parse(FdtDecoder.DecodeToJson(ovExtDtb));
+            string ovExtDom = ovExtDoc.RootElement.GetProperty("root").GetProperty("nodes")
+                .GetProperty("devices").GetProperty("nodes").GetProperty("ext_sdram_dev")
+                .GetProperty("nodes").GetProperty("hw-config").GetProperty("nodes").GetProperty("buf")
+                .GetProperty("properties").GetProperty("memory-domain").GetProperty("value").GetString()!;
+            Check(ovExtDom == "FMC_SDRAM1",
+                $"[DirectWriteOverlay/ExternalRWDomain] Overlay must permit external RW domain 'FMC_SDRAM1', got '{ovExtDom}'.");
         }
 
         // 7ak. [U1-3] ClockHash.Compute rejects null clock value and CValueHasher rejects null CField.Value / CArray items (never hashing as tag 0u).
@@ -1815,6 +1936,32 @@ static void RunWireContractTests(HardwareProfile profile, byte[] baseDtb, byte[]
             });
             Check(nullArrItemEx.Message.Contains("OSCFG_CONFIG_MISSING", StringComparison.Ordinal),
                 $"CValueHasher CArray null element must fail closed with OSCFG_CONFIG_MISSING: {nullArrItemEx.Message}");
+
+            foreach (var (hLabel, badReq) in new[]
+            {
+                ("Name/C0Bell", new StorageRequest("ring\u0007", 64u, 4u, "MAIN_RAM")),
+                ("Name/Tab", new StorageRequest("rx\tring", 64u, 4u, "MAIN_RAM")),
+                ("Name/Lf", new StorageRequest("rx\nring", 64u, 4u, "MAIN_RAM")),
+                ("Name/Cr", new StorageRequest("rx\rring", 64u, 4u, "MAIN_RAM")),
+                ("Name/Del", new StorageRequest("rx\u007Fring", 64u, 4u, "MAIN_RAM")),
+                ("Name/WhitespaceOnly", new StorageRequest("   ", 64u, 4u, "MAIN_RAM")),
+                ("MemoryDomain/C0Vt", new StorageRequest("ring_ok", 64u, 4u, "\vMAIN_RAM\f")),
+                ("MemoryDomain/BareFf", new StorageRequest("ring_ok", 64u, 4u, "\f")),
+                ("MemoryDomain/Tab", new StorageRequest("ring_ok", 64u, 4u, "MAIN\tRAM")),
+                ("MemoryDomain/BareTab", new StorageRequest("ring_ok", 64u, 4u, "\t")),
+                ("MemoryDomain/Lf", new StorageRequest("ring_ok", 64u, 4u, "MAIN\nRAM")),
+                ("MemoryDomain/Cr", new StorageRequest("ring_ok", 64u, 4u, "MAIN\rRAM")),
+                ("MemoryDomain/Del", new StorageRequest("ring_ok", 64u, 4u, "MAIN_RAM\u007F"))
+            })
+            {
+                var badHashEx = ExpectInProcessInvalidData(() =>
+                {
+                    using var sha = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+                    CValueHasher.AppendCValue(sha, new CRefStorage(badReq));
+                });
+                Check(badHashEx.Message.Contains("OSCFG_CONFIG_MISSING", StringComparison.Ordinal),
+                    $"CValueHasher CRefStorage ({hLabel}) must fail closed with OSCFG_CONFIG_MISSING: {badHashEx.Message}");
+            }
         }
 
         // 7al & 7am. [U1-4 & U1-5] Unloaded non-TPA Policy.AdditionalReferencePaths collision fail-closed + ReflectionTypeLoadException wrapping.
@@ -2001,13 +2148,21 @@ static void RunWireContractTests(HardwareProfile profile, byte[] baseDtb, byte[]
             Check(!baseNullResCtx.HasErrors,
                 $"[F1/BaseNullResources] ValidateOverlay/DeriveRequirements must handle base device with Resources == null without ANE: {string.Join("; ", baseNullResCtx.Errors.Select(e => e.Format()))}");
 
-            // Public UartFamily.Package.BuildStoragePools exercises StorageLayoutBuilder.AppendMergedNamedDomainPools
-            // + CollectDeviceCRefStoragesInDtbOrder with null Resources, null Storage, and null Storage elements.
-            var uartPools = UartFamily.Package.BuildStoragePools(
-                new Dictionary<string, uint> { ["devices"] = 2u },
-                [new NullResStorageFamilyNode("uart_null_rs", UartFamily.Ref), new NullStorageItemFamilyNode("uart_null_st", UartFamily.Ref)]);
-            Check(uartPools.Count == 1 && uartPools[0].IsDevicePool,
-                "[U2-1/StorageLayoutBuilder] BuildStoragePools must handle null Resources, null Storage, and null Storage items cleanly.");
+            // StorageLayoutBuilder.ValidateBoardDomainBudgets handles null Resources, null Storage, and null Storage items cleanly.
+            var nullStorageBudgetCtx = new ValidationContext();
+            var slbType = typeof(HardwareProfile).Assembly.GetType("CSConfig.NuttX.StorageLayoutBuilder")
+                ?? throw new InvalidDataException("Missing internal type CSConfig.NuttX.StorageLayoutBuilder.");
+            var validateDomainBudgets = slbType.GetMethod("ValidateBoardDomainBudgets", System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)
+                ?? throw new InvalidDataException("Missing StorageLayoutBuilder.ValidateBoardDomainBudgets method.");
+            validateDomainBudgets.Invoke(null, [
+                new RawDevicesPlatform(STM32H723ZGT6.Chip,
+                    [new NullResStorageFamilyNode("uart_null_rs", UartFamily.Ref), new NullStorageItemFamilyNode("uart_null_st", UartFamily.Ref)]),
+                nullStorageBudgetCtx,
+                "null_storage_budget.cs",
+                null
+            ]);
+            Check(!nullStorageBudgetCtx.HasErrors,
+                "[U2-1/StorageLayoutBuilder] ValidateBoardDomainBudgets must handle null Resources, null Storage, and null Storage items cleanly.");
 
             // [U2-2] I2cFamily.ValidateBoard with II2cBus.Source == null + exceeding MaxSessions.
             var nullSrcI2cBus = new NullSourceI2cBusNode("i2c_null_src", maxSessions: 1u);
@@ -3403,7 +3558,7 @@ static void RunCliAndStandaloneTests(string workDir, string repoRoot, string pub
                 public override FirmwareDecl Firmware => new()
                 {
                     Dtb = DtbPartition.Flash(0x080E0000, 64 * 1024),
-                    AlsoSupport = [Spi.Support(maxDevices: 1, transport: TransportMode.Dma), W25qxx.Support(maxDevices: 1)],
+                    AlsoSupport = [Spi.Support(transport: TransportMode.Dma), W25qxx.Support()],
                     OptionalAliases = [("storage", MtdFamily.Ref)]
                 };
             }
@@ -3724,6 +3879,87 @@ static void RunOverlayValidationMatrix(string workDir, string publishedSdkDir, b
             "Omitted (null) MemoryDomain on overlay CRefStorage must remain omitted in FDT.");
     }
 
+    // === POSITIVE 2b: Overlay CRefStorage.MemoryDomain allows external base SDRAM & default AXI_SRAM ===
+    {
+        var extBase = new OverlayExtSdramBaseBoard(useDma: true);
+        byte[] ovExtBytes = StandaloneDtbCompiler.CompileOverlayInProcess(
+            extBase,
+            new DelegateOverlay("overlay-ext-sdram", _ =>
+            [
+                new NuttXOverlayStorageProbeNode("ov_sdram_buf", new StorageRequest("ov_sdram_buf", 4096u, 32u, "FMC_SDRAM1")),
+                new NuttXOverlayStorageProbeNode("ov_d2_buf", new StorageRequest("ov_d2_buf", 1024u, 32u, "D2_SRAM"))
+            ]),
+            policy);
+        using var extDoc = JsonDocument.Parse(FdtDecoder.DecodeToJson(ovExtBytes));
+        var extDevs = extDoc.RootElement.GetProperty("root").GetProperty("nodes").GetProperty("devices").GetProperty("nodes");
+        Check(extDevs.GetProperty("ov_sdram_buf").GetProperty("nodes").GetProperty("hw-config")
+                  .GetProperty("nodes").GetProperty("buf").GetProperty("properties")
+                  .GetProperty("memory-domain").GetProperty("value").GetString() == "FMC_SDRAM1",
+            "Runtime overlay CRefStorage must allow DMA-reachable external RW window FMC_SDRAM1.");
+
+        // Non-DMA base board still allows explicit default kernel RAM ('AXI_SRAM') on overlay CRefStorage.
+        var irqExtBase = new OverlayExtSdramBaseBoard(useDma: false);
+        byte[] ovAxiBytes = StandaloneDtbCompiler.CompileOverlayInProcess(
+            irqExtBase,
+            new DelegateOverlay("overlay-irq-axi", _ =>
+            [
+                new NuttXOverlayStorageProbeNode("ov_axi_buf", new StorageRequest("ov_axi_buf", 512u, 32u, "AXI_SRAM"))
+            ]),
+            policy);
+        Check(ovAxiBytes.Length > 0, "Overlay CRefStorage targeting default AXI_SRAM must succeed even without OS_DMA.");
+    }
+
+    // === NEGATIVE 1b: Overlay CRefStorage rejects CPU-only DTCM/ITCM (MasterMask == 0) & non-default domain without OS_DMA ===
+    {
+        var extBaseDma = new OverlayExtSdramBaseBoard(useDma: true);
+        foreach (string cpuOnlyDom in new[] { "DTCM", "ITCM" })
+        {
+            InvalidDataException? caught = null;
+            try
+            {
+                _ = StandaloneDtbCompiler.CompileOverlayInProcess(
+                    extBaseDma,
+                    new DelegateOverlay($"overlay-bad-{cpuOnlyDom}", _ =>
+                    [
+                        new NuttXOverlayStorageProbeNode("ov_cpu_only", new StorageRequest("ov_cpu_only", 256u, 32u, cpuOnlyDom))
+                    ]),
+                    policy);
+            }
+            catch (InvalidDataException ex)
+            {
+                caught = ex;
+            }
+            Check(caught is not null, $"Overlay CRefStorage targeting {cpuOnlyDom} must fail.");
+            int count = caught!.Message.Split("OSCFG_DMA_DOMAIN", StringSplitOptions.None).Length - 1;
+            Check(count == 1 && caught.Message.Contains("MasterMask=0x0", StringComparison.Ordinal),
+                $"Overlay CRefStorage targeting {cpuOnlyDom} must emit exactly 1 OSCFG_DMA_DOMAIN (MasterMask=0x0), got {count}:\n{caught.Message}");
+        }
+
+        var extBaseNoDma = new OverlayExtSdramBaseBoard(useDma: false);
+        foreach (string nonDefaultDom in new[] { "D2_SRAM", "FMC_SDRAM1" })
+        {
+            InvalidDataException? caught = null;
+            try
+            {
+                _ = StandaloneDtbCompiler.CompileOverlayInProcess(
+                    extBaseNoDma,
+                    new DelegateOverlay($"overlay-nodma-{nonDefaultDom}", _ =>
+                    [
+                        new NuttXOverlayStorageProbeNode("ov_nodma_dom", new StorageRequest("ov_nodma_dom", 256u, 32u, nonDefaultDom))
+                    ]),
+                    policy);
+            }
+            catch (InvalidDataException ex)
+            {
+                caught = ex;
+            }
+            Check(caught is not null, $"Overlay CRefStorage targeting {nonDefaultDom} without OS_DMA must fail.");
+            int count = caught!.Message.Split("OSCFG_DMA_DOMAIN", StringSplitOptions.None).Length - 1;
+            Check(count == 1 && caught.Message.Contains("requires OS_DMA", StringComparison.Ordinal),
+                $"Overlay CRefStorage targeting {nonDefaultDom} without OS_DMA must emit exactly 1 OSCFG_DMA_DOMAIN (requires OS_DMA), got {count}:\n{caught.Message}");
+        }
+    }
+
     // === POSITIVE 3: Overlay FDCAN placed after base Message RAM without mutating base offsets ===
     {
         var baseBoard = new OverlayMatrixBaseBoard();
@@ -3875,6 +4111,7 @@ static void RunOverlayValidationMatrix(string workDir, string publishedSdkDir, b
         "OSCFG_DMA_DOMAIN");
 
     // === NEGATIVE 2: Combined base + overlay SRAM/DMA domain budget overflow ===
+    // (a) Auto-managed on-chip DMA window (D3_SRAM4): owned exclusively by OSCFG_MEMORY_BUDGET (zero duplicate OSCFG_DMA_DOMAIN)
     ExpectInProcessError(
         new OverlayMatrixBaseBoard(),
         new DelegateOverlay("d3-budget-overflow", _ =>
@@ -3884,6 +4121,17 @@ static void RunOverlayValidationMatrix(string workDir, string publishedSdkDir, b
             new DomainBlockProbeNode("d3_big2", h7, bounceMemoryDomain: "D3_SRAM4", dmaMasterId: h7.BDMA.MasterId, bounceSectors: 16u)
         ]),
         "CombinedDomainBudgetOverflow",
+        "OSCFG_MEMORY_BUDGET");
+
+    // (b) ManualHeapWindows-opted-out window (D3_SRAM4 in ManualHeapWindows): combined overflow still caught by StorageLayoutBuilder -> OSCFG_DMA_DOMAIN
+    ExpectInProcessError(
+        new OverlayMatrixBaseBoard(manualHeapWindows: ["D3_SRAM4"]),
+        new DelegateOverlay("d3-manual-budget-overflow", _ =>
+        [
+            new DomainBlockProbeNode("d3_man1", h7, bounceMemoryDomain: "D3_SRAM4", dmaMasterId: h7.BDMA.MasterId, bounceSectors: 24u),
+            new DomainBlockProbeNode("d3_man2", h7, bounceMemoryDomain: "D3_SRAM4", dmaMasterId: h7.BDMA.MasterId, bounceSectors: 16u)
+        ]),
+        "CombinedManualDomainBudgetOverflow",
         "OSCFG_DMA_DOMAIN");
 
     // === NEGATIVE 3: Pin conflict with base board (PE3 used by base led0 on ICS.stm32h723zg) ===
@@ -4667,6 +4915,16 @@ static void RunOverlayValidationMatrix(string workDir, string publishedSdkDir, b
         var malformedCases = new (string Label, StorageRequest Req, bool DeclareInStorage, string ExpectedCategory)[]
         {
             ("EmptyName", new StorageRequest("", 64u, 4u), true, "OSCFG_CONFIG_MISSING"),
+            ("WhitespaceName", new StorageRequest("   ", 64u, 4u), true, "OSCFG_CONFIG_MISSING"),
+            ("NameTab", new StorageRequest("rx\tring", 64u, 4u), true, "OSCFG_CONFIG_MISSING"),
+            ("NameLf", new StorageRequest("rx\nring", 64u, 4u), true, "OSCFG_CONFIG_MISSING"),
+            ("NameCr", new StorageRequest("rx\rring", 64u, 4u), true, "OSCFG_CONFIG_MISSING"),
+            ("NameDel", new StorageRequest("rx\u007Fring", 64u, 4u), true, "OSCFG_CONFIG_MISSING"),
+            ("DomainTab", new StorageRequest("ok_buf", 64u, 4u, "\tMAIN_RAM"), true, "OSCFG_CONFIG_MISSING"),
+            ("DomainBareTab", new StorageRequest("ok_buf", 64u, 4u, "\t"), true, "OSCFG_CONFIG_MISSING"),
+            ("DomainLf", new StorageRequest("ok_buf", 64u, 4u, "MAIN\nRAM"), true, "OSCFG_CONFIG_MISSING"),
+            ("DomainCr", new StorageRequest("ok_buf", 64u, 4u, "MAIN\rRAM"), true, "OSCFG_CONFIG_MISSING"),
+            ("DomainDel", new StorageRequest("ok_buf", 64u, 4u, "MAIN_RAM\u007F"), true, "OSCFG_CONFIG_MISSING"),
             ("ZeroBytes", new StorageRequest("zero_buf", 0u, 4u), true, "OSCFG_CONFIG_MISSING"),
             ("NonPow2Align", new StorageRequest("bad_align", 64u, 3u), true, "OSCFG_DMA_DOMAIN"),
             ("UnknownDomain", new StorageRequest("unk_dom", 64u, 4u, "NO_SUCH_RAM"), true, "OSCFG_DMA_DOMAIN"),
@@ -4709,6 +4967,15 @@ static void RunOverlayValidationMatrix(string workDir, string publishedSdkDir, b
         {
             ("Writer-NullStorage", null, "OSCFG_TOPOLOGY"),
             ("Writer-EmptyName", new StorageRequest("", 64u, 4u), "OSCFG_CONFIG_MISSING"),
+            ("Writer-WhitespaceName", new StorageRequest("   ", 64u, 4u), "OSCFG_CONFIG_MISSING"),
+            ("Writer-NameTab", new StorageRequest("rx\tring", 64u, 4u), "OSCFG_CONFIG_MISSING"),
+            ("Writer-NameLf", new StorageRequest("rx\nring", 64u, 4u), "OSCFG_CONFIG_MISSING"),
+            ("Writer-NameCr", new StorageRequest("rx\rring", 64u, 4u), "OSCFG_CONFIG_MISSING"),
+            ("Writer-NameDel", new StorageRequest("rx\u007Fring", 64u, 4u), "OSCFG_CONFIG_MISSING"),
+            ("Writer-DomainTab", new StorageRequest("ok_buf", 64u, 4u, "\tMAIN_RAM"), "OSCFG_CONFIG_MISSING"),
+            ("Writer-DomainLf", new StorageRequest("ok_buf", 64u, 4u, "MAIN\nRAM"), "OSCFG_CONFIG_MISSING"),
+            ("Writer-DomainCr", new StorageRequest("ok_buf", 64u, 4u, "MAIN\rRAM"), "OSCFG_CONFIG_MISSING"),
+            ("Writer-DomainDel", new StorageRequest("ok_buf", 64u, 4u, "MAIN_RAM\u007F"), "OSCFG_CONFIG_MISSING"),
             ("Writer-ZeroBytes", new StorageRequest("zero", 0u, 4u), "OSCFG_CONFIG_MISSING"),
             ("Writer-NonPow2Align", new StorageRequest("bad_align", 64u, 3u), "OSCFG_DMA_DOMAIN")
         })
@@ -4726,6 +4993,36 @@ static void RunOverlayValidationMatrix(string workDir, string publishedSdkDir, b
             Check(writerEx is not null && writerEx.Message.Contains(expectedCat, StringComparison.Ordinal),
                 $"[{label}] PlatformDtbWriter.Write must reject malformed CRefStorage with {expectedCat}, got: {writerEx?.Message ?? "<no exception>"}");
         }
+
+        // (d) Single-line strict-UTF-8 guard on BoardName across BoardPlatform.ValidateInto & direct PlatformDtbWriter.Write
+        foreach (var (label, badBoardName) in new[]
+        {
+            ("BoardName-Tab", "bad\tboard"),
+            ("BoardName-Lf", "bad\nboard"),
+            ("BoardName-Cr", "bad\rboard"),
+            ("BoardName-Del", "bad\u007Fboard")
+        })
+        {
+            var badNameBoard = new NeutralStorageBoard([], badBoardName);
+            var bnCtx = new ValidationContext();
+            var bnBp = BoardPlatform.TryCreate(badNameBoard, isDerived: false, "bad_board_name.cs", null, bnCtx)
+                ?? throw new InvalidOperationException($"[{label}] TryCreate unexpectedly returned null.");
+            bnBp.ValidateInto(bnCtx);
+            Check(bnCtx.Errors.Any(e => e.Category == "OSCFG_TOPOLOGY"),
+                $"[{label}] BoardPlatform.ValidateInto must reject control chars in BoardName with OSCFG_TOPOLOGY, got: {string.Join("; ", bnCtx.Errors.Select(e => e.Format()))}");
+
+            InvalidDataException? writerNameEx = null;
+            try
+            {
+                _ = PlatformDtbWriter.Write(new RawMultiDevicePlatform(NeutralStorageChip.Instance, [], boardNameOverride: badBoardName));
+            }
+            catch (InvalidDataException ex)
+            {
+                writerNameEx = ex;
+            }
+            Check(writerNameEx is not null && writerNameEx.Message.Contains("OSCFG_TOPOLOGY", StringComparison.Ordinal),
+                $"[{label}] PlatformDtbWriter.Write must reject control chars in BoardName with OSCFG_TOPOLOGY, got: {writerNameEx?.Message ?? "<none>"}");
+        }
     }
 }
 
@@ -4734,10 +5031,10 @@ static void RunCrossReleaseAndFdtDecoderTests()
     var h7 = STM32H723ZGT6.Chip;
     var policy = NuttXDtbCompilePolicy.Instance;
 
-    // 1. Two firmware releases sharing identical board identity & clock tree, differing in firmware capacity ->
+    // 1. Two firmware releases sharing identical board identity & clock tree, differing in AlsoSupport drivers ->
     //    DIFFERENT firmware-fingerprint, IDENTICAL clock-hash, overlay matches BOTH releases!
-    var rel1 = new CrossReleaseBaseBoard(extraUartCap: 2);
-    var rel2 = new CrossReleaseBaseBoard(extraUartCap: 4);
+    var rel1 = new CrossReleaseBaseBoard(includeExtraDriver: false);
+    var rel2 = new CrossReleaseBaseBoard(includeExtraDriver: true);
     var prof1 = HardwareProfile.From(rel1);
     var prof2 = HardwareProfile.From(rel2);
 
@@ -4746,7 +5043,7 @@ static void RunCrossReleaseAndFdtDecoderTests()
     byte[] ch1 = ClockHash.Compute(prof1.MainPlatform);
     byte[] ch2 = ClockHash.Compute(prof2.MainPlatform);
 
-    Check(!fp1.SequenceEqual(fp2), "Two firmware releases with different capacities must have distinct firmware-fingerprints.");
+    Check(!fp1.SequenceEqual(fp2), "Two firmware releases with different AlsoSupport drivers must have distinct firmware-fingerprints.");
     Check(ch1.SequenceEqual(ch2), "Two firmware releases with identical board & clock tree must share identical clock-hash.");
 
     byte[] ovDtb = StandaloneDtbCompiler.CompileOverlayInProcess(
@@ -5061,7 +5358,7 @@ sealed class TestWorkspaceSession(string workspaceDir, string sourceRoot) : IWor
     public void SaveBaseline(ConvertedConfig model, string? path = null) => throw new NotSupportedException();
 }
 
-sealed class OverlayMatrixBaseBoard(bool includeUsb = true, uint i2cMaxSessions = 4, string? extraBaseAlias = null) : BoardDefinition
+sealed class OverlayMatrixBaseBoard(bool includeUsb = true, uint i2cMaxSessions = 4, string? extraBaseAlias = null, IReadOnlyList<string>? manualHeapWindows = null) : BoardDefinition
 {
     private static readonly PartSelection H723 = STM32H723ZGT6.Chip;
     private static readonly H723ClockPlan Clk = new()
@@ -5137,21 +5434,22 @@ sealed class OverlayMatrixBaseBoard(bool includeUsb = true, uint i2cMaxSessions 
     public override FirmwareDecl Firmware => new()
     {
         Dtb = DtbPartition.Flash(0x080E0000, 64 * 1024),
+        ManualHeapWindows = manualHeapWindows ?? [],
         AlsoSupport =
         [
-            new DriverSupport(FakeI2cSlaveNode.Drv, MaxDevices: 4),
-            UsbDev.Support(maxDevices: 1),
-            UsbSerialFamily.Support(maxDevices: 2),
-            new DriverSupport(RefNodeChildDevice.Drv, MaxDevices: 2),
-            BlockFamily.Support(DomainBlockProbeNode.Drv, maxDevices: 4, transport: TransportMode.Dma, bounceSectors: 32u),
-            new DriverSupport(CustomNoneAliasNode.DrvExpected, MaxDevices: 2),
-            new DriverSupport(BadSchemaOverlayNode.Drv, MaxDevices: 1),
-            new DriverSupport(Ltdc.DriverRef, MaxDevices: 1),
-            new DriverSupport(OspiFlash.DriverRef, MaxDevices: 1),
-            CanFamily.Support(DomainCanProbeNode.Drv, maxDevices: 2),
-            new DriverSupport(NuttXOverlayStorageProbeNode.Drv, MaxDevices: 2),
-            new DriverSupport(OverlayCValueProbeNode.Drv, MaxDevices: 2),
-            new DriverSupport(OverlayProvProbeNode.Drv, MaxDevices: 2),
+            new DriverSupport(FakeI2cSlaveNode.Drv),
+            UsbDev.Support(),
+            UsbSerialFamily.Support(),
+            new DriverSupport(RefNodeChildDevice.Drv),
+            BlockFamily.Support(DomainBlockProbeNode.Drv, transport: TransportMode.Dma),
+            new DriverSupport(CustomNoneAliasNode.DrvExpected),
+            new DriverSupport(BadSchemaOverlayNode.Drv),
+            new DriverSupport(Ltdc.DriverRef),
+            new DriverSupport(OspiFlash.DriverRef),
+            CanFamily.Support(DomainCanProbeNode.Drv),
+            new DriverSupport(NuttXOverlayStorageProbeNode.Drv),
+            new DriverSupport(OverlayCValueProbeNode.Drv),
+            new DriverSupport(OverlayProvProbeNode.Drv),
         ],
         OptionalAliases =
         [
@@ -5178,7 +5476,41 @@ sealed class IrqOnlyOverlayBaseBoard : BoardDefinition
     public override FirmwareDecl Firmware => new() { Dtb = DtbPartition.Flash(0x080E0000, 16 * 1024) };
 }
 
-sealed class CrossReleaseBaseBoard(uint extraUartCap) : BoardDefinition
+sealed class OverlayExtSdramBaseBoard(bool useDma) : BoardDefinition
+{
+    private static readonly PartSelection H723 = STM32H723ZGT6.Chip;
+    private static readonly H723ClockPlan Clk = new()
+    {
+        HseCrystalHz = 8_000_000, Pll1Source = Pll1ClockSource.HseCrystal,
+        Pll1M = 4, Pll1N = 275, Pll1P = 1, SystemSource = SystemClockSource.Pll1P,
+        CpuDivider = 1, AhbDivider = 2, Apb1Divider = 2, Apb2Divider = 2, Apb3Divider = 2, Apb4Divider = 2
+    };
+    public override string Name => useDma ? "overlay-ext-sdram-dma-base" : "overlay-ext-sdram-irq-base";
+    public override IChip Chip => H723;
+    public override IClockPlan Clock => Clk;
+    public override IReadOnlyList<MemoryWindow> ExternalMemoryWindows =>
+    [
+        new("FMC_SDRAM1", 0xC0000000UL, 0xC0000000UL, 32UL * 1024UL * 1024UL,
+            PartSelection.FmcMastersMask, MemoryAccess.ReadWrite, CachePolicy.WriteBack, 32u)
+    ];
+    public override IEnumerable<IDeviceNode> Devices =>
+    [
+        new Uart("uart0", H723.USART1)
+        {
+            Tx = H723.PA9, Rx = H723.PA10,
+            TxIo = useDma ? Io.Dma(H723.DMA1.Stream1) : Io.Irq,
+            RxIo = useDma ? Io.Dma(H723.DMA1.Stream0) : Io.Irq
+        }
+    ];
+    public override Chosen Chosen => new() { Console = "uart0" };
+    public override FirmwareDecl Firmware => new()
+    {
+        Dtb = DtbPartition.Flash(0x080E0000, 16 * 1024),
+        AlsoSupport = [new DriverSupport(NuttXOverlayStorageProbeNode.Drv)]
+    };
+}
+
+sealed class CrossReleaseBaseBoard(bool includeExtraDriver) : BoardDefinition
 {
     private static readonly PartSelection H723 = STM32H723ZGT6.Chip;
     private static readonly H723ClockPlan Clk = new()
@@ -5199,7 +5531,7 @@ sealed class CrossReleaseBaseBoard(uint extraUartCap) : BoardDefinition
     public override FirmwareDecl Firmware => new()
     {
         Dtb = DtbPartition.Flash(0x080E0000, 16 * 1024),
-        Capacity = [UartFamily.Max(devices: extraUartCap)]
+        AlsoSupport = includeExtraDriver ? [Spi.Support()] : []
     };
 }
 
@@ -5726,9 +6058,9 @@ sealed record NeutralStorageNode : DeviceNode
     public override int GetHashCode() => RuntimeHelpers.GetHashCode(this);
 }
 
-sealed class NeutralStorageBoard(IReadOnlyList<IDeviceNode> devices) : BoardDefinition
+sealed class NeutralStorageBoard(IReadOnlyList<IDeviceNode> devices, string boardName = "neutral-storage-board") : BoardDefinition
 {
-    public override string Name => "neutral-storage-board";
+    public override string Name => boardName;
     public override IChip Chip => NeutralStorageChip.Instance;
     public override IClockPlan Clock { get; } = new NeutralStorageClock();
     public override IEnumerable<IDeviceNode> Devices => devices;
@@ -5907,9 +6239,11 @@ sealed record LevelGraphNode : DeviceNode
 sealed class RawMultiDevicePlatform(
     IChip chip,
     IReadOnlyList<IDeviceNode> devices,
-    IReadOnlyList<IProviderNode>? providersOverride = null) : IPlatform
+    IReadOnlyList<IProviderNode>? providersOverride = null,
+    IReadOnlyList<MemoryWindow>? memoryWindowsOverride = null,
+    string boardNameOverride = "raw-multi-dev") : IPlatform
 {
-    public string BoardName => "raw-multi-dev";
+    public string BoardName => boardNameOverride;
     public bool IsDerived => false;
     public bool IsCompiled => true;
     public SourceRef? Source => new("raw_multi.cs", nameof(RawMultiDevicePlatform));
@@ -5918,7 +6252,7 @@ sealed class RawMultiDevicePlatform(
     public FirmwareDecl Firmware => new() { Dtb = DtbPartition.Flash(0x08000000, 16 * 1024) };
     public IReadOnlyList<IDeviceNode> Devices => devices;
     public IReadOnlyList<IProviderNode> Providers => providersOverride ?? chip.Providers;
-    public IReadOnlyList<MemoryWindow> MemoryWindows => chip.MemoryWindows;
+    public IReadOnlyList<MemoryWindow> MemoryWindows => memoryWindowsOverride ?? chip.MemoryWindows;
     public Aliases Aliases => Aliases.Empty;
     public Chosen Chosen { get; } = new();
     public IReadOnlyList<DriverRef> IncludedDrivers => devices.Where(static d => d is not null).Select(d => d.Driver).Distinct().ToArray();
@@ -6223,7 +6557,7 @@ sealed class Pll3LockedMismatchBaseBoard : BoardDefinition
     public override FirmwareDecl Firmware => new()
     {
         Dtb = DtbPartition.Flash(0x080E0000, 16 * 1024),
-        AlsoSupport = [new DriverSupport(Ltdc.DriverRef, MaxDevices: 1)]
+        AlsoSupport = [new DriverSupport(Ltdc.DriverRef)]
     };
 }
 

@@ -14,7 +14,7 @@ internal static class DecodeTableEmitter
 {
     public static DecodeTableRefs Emit(CSourceWriter w, FirmwareEmitContext ctx)
     {
-        w.Line("/* File-local array length helper (#undef'd at EOF after Section 10). */");
+        w.Line("/* File-local array length helper (#undef'd at EOF after Section 9). */");
         w.Line("#define OS_ARRAY_LEN(a) (sizeof(a) / sizeof((a)[0]))");
         w.Line();
         w.SectionBanner(3, "DTB Decode Tables");

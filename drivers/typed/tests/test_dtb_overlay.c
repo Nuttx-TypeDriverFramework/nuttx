@@ -535,15 +535,6 @@ static const os_dtb_field_desc k_drv_fields[] =
   { "fail_code", OS_DTB_FIELD_U32, offsetof(struct ov_drv_cfg, fail_code), 4u, NULL, 0u, 0u, 0u, 0u }
 };
 
-/* Base boot static pools */
-static ov_drv_priv64 g_base_priv_pool[8];
-static ov_fam_rt64   g_base_spi_rt[8];
-static ov_fam_rt64   g_base_gpio_rt[8];
-static os_device_desc g_base_devs[8];
-static os_resource    g_base_res[32];
-static _Alignas(8) uint8_t g_base_arena[4096];
-static _Alignas(64) uint8_t g_base_spool[1024];
-
 /* Memory windows & DMA arenas */
 #ifdef CONFIG_OS_DMA
 static _Alignas(64) uint8_t g_axi_mem[16384];
@@ -554,7 +545,6 @@ static _Alignas(64) uint8_t g_ro_mem[4096];
 static _Alignas(64) uint8_t g_dyn_mem[4096];
 
 static os_memory_window g_mem_wins[5];
-static os_storage_pool_desc g_base_spools[1];
 
 static void fam_reset_cb(void) { g_fam_reset_calls++; }
 static void fam_post_boot_cb(void) { g_post_boot_calls++; }
@@ -568,9 +558,7 @@ static const os_family_entry k_fams[] =
     .family_config_align = 1u,
     .flags = OS_FAMILY_FLAG_SESSION_PARKED,
     .dev_align = _Alignof(ov_fam_rt64),
-    .dev_pool = (uint8_t *)g_base_spi_rt,
     .dev_stride = sizeof(ov_fam_rt64),
-    .dev_capacity = 8u,
     .reset = fam_reset_cb,
     .post_boot = fam_post_boot_cb
   },
@@ -581,9 +569,7 @@ static const os_family_entry k_fams[] =
     .family_config_align = 1u,
     .flags = 0u,
     .dev_align = _Alignof(ov_fam_rt64),
-    .dev_pool = (uint8_t *)g_base_gpio_rt,
     .dev_stride = sizeof(ov_fam_rt64),
-    .dev_capacity = 8u,
     .reset = fam_reset_cb,
     .post_boot = fam_post_boot_cb
   },
@@ -594,9 +580,7 @@ static const os_family_entry k_fams[] =
     .family_config_align = 1u,
     .flags = 0u,
     .dev_align = 0u,
-    .dev_pool = NULL,
     .dev_stride = 0u,
-    .dev_capacity = 0u,
     .reset = NULL,
     .post_boot = NULL
   },
@@ -607,9 +591,7 @@ static const os_family_entry k_fams[] =
     .family_config_align = 1u,
     .flags = 0u,
     .dev_align = 0u,
-    .dev_pool = NULL,
     .dev_stride = 0u,
-    .dev_capacity = 0u,
     .reset = NULL,
     .post_boot = NULL
   }
@@ -617,7 +599,7 @@ static const os_family_entry k_fams[] =
 
 static const os_driver_entry k_drvs[] =
 {
-  { .compatible = "test,bus",        .driver = &g_drv_bus,       .hw_fields = k_drv_fields, .hw_field_count = 5u, .priv_pool = (uint8_t *)g_base_priv_pool, .priv_pool_cap = 8u, .priv_stride = sizeof(ov_drv_priv64), .family = OS_FAMILY_SPI },
+  { .compatible = "test,bus",        .driver = &g_drv_bus,       .hw_fields = k_drv_fields, .hw_field_count = 5u, .family = OS_FAMILY_SPI },
   { .compatible = "test,gpio",       .driver = &g_drv_alt,       .hw_fields = k_drv_fields, .hw_field_count = 5u, .family = OS_FAMILY_GPIO },
   { .compatible = "test,usb_dev",    .driver = &g_drv_alt,       .hw_fields = k_drv_fields, .hw_field_count = 5u, .family = OS_FAMILY_USB_DEV },
   { .compatible = "test,usb_serial", .driver = &g_drv_shared,    .hw_fields = k_drv_fields, .hw_field_count = 5u, .family = OS_FAMILY_USB_SERIAL },
@@ -679,8 +661,6 @@ static void init_windows_and_desc(const uint8_t fp[OS_DTB_FINGERPRINT_BYTES])
   g_mem_wins[3] = (os_memory_window){ "ITCM_RO", (uintptr_t)g_ro_mem, (uintptr_t)g_ro_mem, sizeof(g_ro_mem), 0xFFu, OS_MEMORY_ACCESS_READ, OS_CACHE_POLICY_NONE, 32u };
   g_mem_wins[4] = (os_memory_window){ "D2_DYNAMIC", (uintptr_t)g_dyn_mem, (uintptr_t)g_dyn_mem, sizeof(g_dyn_mem), 0xFFu, OS_MEMORY_ACCESS_RW, OS_CACHE_POLICY_NONE, 32u };
 
-  g_base_spools[0] = (os_storage_pool_desc){ "base_sp", NULL, g_base_spool, sizeof(g_base_spool), 64u, 0xFFu, OS_FAMILY_NONE };
-
   g_base_aliases[0] = (os_alias_entry){ .alias = "base_spi",    .family = OS_FAMILY_SPI,  .optional = false, .target = NULL, .compatible = NULL };
   g_base_aliases[1] = (os_alias_entry){ .alias = "opt_gpio",    .family = OS_FAMILY_GPIO, .optional = true,  .target = NULL, .compatible = NULL };
   g_base_aliases[2] = (os_alias_entry){ .alias = "opt_custom",  .family = OS_FAMILY_NONE, .optional = true,  .target = NULL, .compatible = "test,shared" };
@@ -693,16 +673,8 @@ static void init_windows_and_desc(const uint8_t fp[OS_DTB_FINGERPRINT_BYTES])
   g_boot_desc.provider_count      = (uint32_t)(sizeof(k_provs) / sizeof(k_provs[0]));
   g_boot_desc.families            = k_fams;
   g_boot_desc.family_count        = (uint32_t)(sizeof(k_fams) / sizeof(k_fams[0]));
-  g_boot_desc.storage_pools       = g_base_spools;
-  g_boot_desc.storage_pool_count  = 1u;
   g_boot_desc.memory_windows      = g_mem_wins;
   g_boot_desc.memory_window_count = 5u;
-  g_boot_desc.devices             = g_base_devs;
-  g_boot_desc.device_capacity     = 8u;
-  g_boot_desc.resource_pool       = g_base_res;
-  g_boot_desc.resource_capacity   = 32u;
-  g_boot_desc.config_arena        = g_base_arena;
-  g_boot_desc.config_arena_bytes  = sizeof(g_base_arena);
   g_boot_desc.aliases             = g_base_aliases;
   g_boot_desc.alias_count         = 4u;
   g_boot_desc.system_clock_hz     = UINT64_C(480000000);

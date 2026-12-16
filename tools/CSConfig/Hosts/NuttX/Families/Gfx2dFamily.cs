@@ -8,10 +8,9 @@ public interface IGfx2dNode : IDeviceNode
     uint Flags { get; }
 }
 
-public sealed class Gfx2dFamily : DeviceCountFamilyPackageBase
+public sealed class Gfx2dFamily : FamilyPackageBase
 {
     public const string FamilyKind = "gfx2d";
-    public const string DevicesBudgetKey = "devices";
     internal static readonly string[] RequiredExtraConfigSymbols = ["OS_DMA"];
 
     private const string Gfx2dPublicHeader = "<nuttx/typed/gfx2d.h>";
@@ -44,8 +43,6 @@ public sealed class Gfx2dFamily : DeviceCountFamilyPackageBase
 
     public override string CFamilyEnumMacro => "OS_FAMILY_GFX2D";
 
-    protected override string DisplayName => "Gfx2d";
-
     public override bool IsSessionParked => true;
 
     public override string? ResetFunction => "os_gfx2d_family_reset";
@@ -57,7 +54,6 @@ public sealed class Gfx2dFamily : DeviceCountFamilyPackageBase
 
     public static DriverSupport Support(
         DriverRef driver,
-        uint maxDevices = 1,
         IReadOnlyList<string>? extraConfigSymbols = null,
         [CallerFilePath] string file = "",
         [CallerMemberName] string member = "")
@@ -68,14 +64,6 @@ public sealed class Gfx2dFamily : DeviceCountFamilyPackageBase
             throw new ArgumentException(
                 $"Driver '{driver.Symbol}' belongs to family '{driver.Family.Name}', expected '{Ref.Name}'.",
                 nameof(driver));
-        }
-
-        if (maxDevices == 0u)
-        {
-            throw new ArgumentOutOfRangeException(
-                nameof(maxDevices),
-                maxDevices,
-                "OSCFG_CONFIG_MISSING: Gfx2d DriverSupport maxDevices must be greater than 0.");
         }
 
         IReadOnlyList<string> resolvedExtras = RequiredExtraConfigSymbols;
@@ -89,21 +77,10 @@ public sealed class Gfx2dFamily : DeviceCountFamilyPackageBase
 
         return new DriverSupport(
             driver,
-            maxDevices,
-            new Dictionary<string, uint>(StringComparer.Ordinal) { [DevicesBudgetKey] = maxDevices },
             resolvedExtras,
             new SourceRef(file, member),
             driver.SupportsDma ? [TransportMode.Dma] : null);
     }
-
-    public static FamilyCapacity Max(
-        uint devices,
-        [CallerFilePath] string file = "",
-        [CallerMemberName] string member = "") =>
-        new(
-            Ref,
-            new Dictionary<string, uint>(StringComparer.Ordinal) { [DevicesBudgetKey] = devices },
-            new SourceRef(file, member));
 
     public static bool IsGfx2dFamily(FamilyRef? f) =>
         IsFamilyName(f, FamilyKind);

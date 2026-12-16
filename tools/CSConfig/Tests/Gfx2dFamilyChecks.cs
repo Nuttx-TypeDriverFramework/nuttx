@@ -88,7 +88,8 @@ using CSConfig.NuttX.Families;
                fwC.Contains("OS_FAMILY_GFX2D", StringComparison.Ordinal) &&
                fwC.Contains("OS_FAMILY_FLAG_SESSION_PARKED", StringComparison.Ordinal) &&
                fwC.Contains("os_gfx2d_family_reset", StringComparison.Ordinal) &&
-               fwC.Contains("g_os_gfx2d_devs[1u]", StringComparison.Ordinal) &&
+               !fwC.Contains("g_os_gfx2d_devs", StringComparison.Ordinal) &&
+               fwC.Contains(".dev_stride = (uint32_t)sizeof(os_gfx2d_dev)", StringComparison.Ordinal) &&
                fwC.Contains("<nuttx/typed/backend/gfx2d_storage.h>", StringComparison.Ordinal) &&
                fwC.Contains("OS_FIELD(os_gfx2d_family_config_t, flags, U32)", StringComparison.Ordinal),
             "typed_firmware.c missing expected OS_FAMILY_GFX2D emission.");
@@ -144,7 +145,7 @@ using CSConfig.NuttX.Families;
     }
 }
 
-// 5. Positive AlsoSupport pre-reservation (no gfx0 on main board, enabled on derived board)
+// 5. Positive AlsoSupport driver inclusion & dynamic derived scaling without static pools
 {
     var profile = HardwareProfile.From(
         new AlsoSupportGfx2dMainBoard(),
@@ -155,15 +156,22 @@ using CSConfig.NuttX.Families;
     {
         PlatformArtifacts.Write(temp.FullName, profile);
         string fwC = File.ReadAllText(Path.Combine(temp.FullName, "generated", "typed", "typed_firmware.c"));
-        Assert(fwC.Contains("g_os_gfx2d_devs[1u]", StringComparison.Ordinal) &&
+        Assert(!fwC.Contains("g_os_gfx2d_devs", StringComparison.Ordinal) &&
+               fwC.Contains("fake_gfx2d_driver", StringComparison.Ordinal) &&
                profile.ConfigRequirements.Any(r => r.Symbol == "OS_GFX2D" && r.Required) &&
                profile.ConfigRequirements.Any(r => r.Symbol == "OS_DMA" && r.Required),
-            "AlsoSupport must reserve g_os_gfx2d_devs[1u] and require OS_GFX2D + OS_DMA.");
+            "AlsoSupport must register fake_gfx2d_driver dynamically and require OS_GFX2D + OS_DMA.");
     }
     finally
     {
         temp.Delete(recursive: true);
     }
+
+    var scaledProfile = HardwareProfile.From(
+        new HeadlessGfx2dMainBoard(),
+        [(new TwoGfx2dDerivedBoard(), "devicetree/derived/two_gfx.cs")]);
+    Assert(scaledProfile.DerivedBoards.Count == 1,
+        "Derived board with more gfx2d instances than main board must succeed under dynamic allocation.");
 }
 
 // 6. Negative gates
@@ -173,46 +181,14 @@ using CSConfig.NuttX.Families;
         () => Gfx2dFamily.Support(FakeNonGfxDisplayNode.DisplayDriver),
         "SupportWrongFamily");
 
-    // 6b. Gfx2dFamily.Support rejects maxDevices == 0
-    AssertThrows<ArgumentOutOfRangeException>(
-        () => Gfx2dFamily.Support(FakeGfx2dNode.GfxDriver, maxDevices: 0),
-        "SupportZeroDevices");
-
-    // 6c. Non-zero reserved flags
+    // 6b. Non-zero reserved flags
     ExpectOscfgError(
         () => HardwareProfile.From(new CustomGfx2dBoard([new FakeGfx2dNode("gfx0", flags: 1u)])),
         "OSCFG_VALUE_RANGE",
         "reserved flags",
         "NonZeroFlags");
 
-    // 6d. Explicit capacity smaller than main board usage
-    ExpectOscfgError(
-        () => HardwareProfile.From(new CustomGfx2dBoard(
-            [new FakeGfx2dNode("gfx0"), new FakeGfx2dNode("gfx1", instanceId: 1u)],
-            capacities: [Gfx2dFamily.Max(devices: 1)])),
-        "OSCFG_CONFIG_MISSING",
-        "cannot be less than",
-        "CapacityTooSmall");
-
-    // 6e. Unknown capacity budget key
-    ExpectOscfgError(
-        () => HardwareProfile.From(new CustomGfx2dBoard(
-            [new FakeGfx2dNode("gfx0")],
-            capacities: [new FamilyCapacity(Gfx2dFamily.Ref, new Dictionary<string, uint> { ["bogus"] = 2u })])),
-        "OSCFG_CONFIG_MISSING",
-        "Unknown Gfx2d capacity budget key",
-        "UnknownBudgetKey");
-
-    // 6f. Derived board exceeding firmware capacity
-    ExpectOscfgError(
-        () => HardwareProfile.From(
-            new HeadlessGfx2dMainBoard(),
-            [(new TwoGfx2dDerivedBoard(), "devicetree/derived/two_gfx.cs")]),
-        "OSCFG_CONFIG_MISSING",
-        "exceeding firmware capacity",
-        "DerivedExceedsCapacity");
-
-    // 6g. Duplicate hardware peripheral resource conflict
+    // 6c. Duplicate hardware peripheral resource conflict
     ExpectOscfgError(
         () => HardwareProfile.From(new CustomGfx2dBoard(
             [new FakeGfx2dNode("gfx0", instanceId: 0u), new FakeGfx2dNode("gfx1", instanceId: 0u)])),
@@ -220,7 +196,7 @@ using CSConfig.NuttX.Families;
         "GFX2D_0",
         "DuplicatePeripheralResource");
 
-    // 6h. Invalid C device identifier name
+    // 6d. Invalid C device identifier name
     ExpectOscfgError(
         () => HardwareProfile.From(new CustomGfx2dBoard([new FakeGfx2dNode("0bad-gfx")])),
         "OSCFG_TOPOLOGY",
@@ -445,7 +421,7 @@ sealed class AlsoSupportGfx2dMainBoard : BoardDefinition
     public override FirmwareDecl Firmware => new()
     {
         Dtb = DtbPartition.Flash(0x080E0000UL, 0x20000UL),
-        AlsoSupport = [Gfx2dFamily.Support(FakeGfx2dNode.GfxDriver, maxDevices: 1)],
+        AlsoSupport = [Gfx2dFamily.Support(FakeGfx2dNode.GfxDriver)],
         OptionalAliases = [("gfx2d", Gfx2dFamily.Ref)]
     };
 }
@@ -456,16 +432,13 @@ sealed class AlsoSupportGfx2dDerivedBoard : DerivedBoard<AlsoSupportGfx2dMainBoa
     public override Aliases Aliases => [Alias.Bind("gfx2d", "gfx0")];
 }
 
-sealed class CustomGfx2dBoard(
-    IReadOnlyList<IDeviceNode> devices,
-    IReadOnlyList<FamilyCapacity>? capacities = null) : BoardDefinition
+sealed class CustomGfx2dBoard(IReadOnlyList<IDeviceNode> devices) : BoardDefinition
 {
     public override IChip Chip => FakeGfx2dChip.Instance;
     public override IClockPlan Clock => new FakeGfx2dClockPlan();
     public override IEnumerable<IDeviceNode> Devices => devices;
     public override FirmwareDecl Firmware => new()
     {
-        Dtb = DtbPartition.Flash(0x080E0000UL, 0x20000UL),
-        Capacity = capacities ?? []
+        Dtb = DtbPartition.Flash(0x080E0000UL, 0x20000UL)
     };
 }

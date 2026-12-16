@@ -25,9 +25,8 @@ using CSConfig.NuttX.Families;
            JpegFamily.Ref.PublicHeader == "<nuttx/typed/jpeg.h>" &&
            JpegFamily.Ref.StorageHeader == "<nuttx/typed/backend/jpeg_storage.h>" &&
            JpegFamily.Ref.DeviceType.Name == "os_jpeg_dev" &&
-           JpegFamily.Ref.FamilyConfigType.Name == "os_jpeg_family_config_t" &&
-           JpegFamily.DefaultStorageBytesPerDevice == 32_768u,
-        "JpegFamily.Ref metadata or constants mismatch.");
+           JpegFamily.Ref.FamilyConfigType.Name == "os_jpeg_family_config_t",
+        "JpegFamily.Ref metadata mismatch.");
 
     var orderedNames = NuttXFamilyRegistry.All.Select(p => p.Family.Name).ToList();
     int idxDisplay = orderedNames.IndexOf("display");
@@ -106,11 +105,12 @@ using CSConfig.NuttX.Families;
                fwC.Contains("OS_FAMILY_JPEG", StringComparison.Ordinal) &&
                fwC.Contains("OS_FAMILY_FLAG_SESSION_PARKED", StringComparison.Ordinal) &&
                fwC.Contains("os_jpeg_family_reset", StringComparison.Ordinal) &&
-               fwC.Contains("g_os_jpeg_devs[1u]", StringComparison.Ordinal) &&
-               fwC.Contains("g_os_jpeg_storage[32768u]", StringComparison.Ordinal) &&
+               !fwC.Contains("g_os_jpeg_devs", StringComparison.Ordinal) &&
+               !fwC.Contains("g_os_jpeg_storage", StringComparison.Ordinal) &&
+               fwC.Contains(".dev_stride = (uint32_t)sizeof(os_jpeg_dev)", StringComparison.Ordinal) &&
                fwC.Contains("<nuttx/typed/backend/jpeg_storage.h>", StringComparison.Ordinal) &&
                fwC.Contains("OS_FIELD(os_jpeg_family_config_t, flags, U32)", StringComparison.Ordinal),
-            "typed_firmware.c missing expected OS_FAMILY_JPEG emission or g_os_jpeg_storage pool.");
+            "typed_firmware.c missing expected OS_FAMILY_JPEG emission or emitted obsolete static pools.");
 
         Assert(devH.Contains("OS_ALIAS_JPEG", StringComparison.Ordinal) &&
                devH.Contains("os_jpeg_alias", StringComparison.Ordinal) &&
@@ -166,7 +166,7 @@ using CSConfig.NuttX.Families;
     }
 }
 
-// 5. Positive AlsoSupport pre-reservation (no jpeg0 on main board, enabled on derived board)
+// 5. Positive AlsoSupport driver inclusion & dynamic derived scaling without static pools
 {
     var profile = HardwareProfile.From(
         new AlsoSupportJpegMainBoard(),
@@ -177,203 +177,43 @@ using CSConfig.NuttX.Families;
     {
         PlatformArtifacts.Write(temp.FullName, profile);
         string fwC = File.ReadAllText(Path.Combine(temp.FullName, "generated", "typed", "typed_firmware.c"));
-        Assert(fwC.Contains("g_os_jpeg_devs[1u]", StringComparison.Ordinal) &&
-               fwC.Contains("g_os_jpeg_storage[32768u]", StringComparison.Ordinal) &&
+        Assert(!fwC.Contains("g_os_jpeg_devs", StringComparison.Ordinal) &&
+               !fwC.Contains("g_os_jpeg_storage", StringComparison.Ordinal) &&
+               fwC.Contains("fake_jpeg_driver", StringComparison.Ordinal) &&
                profile.ConfigRequirements.Any(r => r.Symbol == "OS_JPEG" && r.Required) &&
                profile.ConfigRequirements.Any(r => r.Symbol == "OS_DMA" && r.Required),
-            "AlsoSupport must reserve g_os_jpeg_devs[1u], g_os_jpeg_storage[32768u], OS_JPEG, and OS_DMA.");
+            "AlsoSupport must register fake_jpeg_driver dynamically without static pools and require OS_JPEG + OS_DMA.");
     }
     finally
     {
         temp.Delete(recursive: true);
     }
+
+    var scaledProfile = HardwareProfile.From(
+        new HeadlessJpegMainBoard(),
+        [
+            (new TwoJpegDerivedBoard(), "devicetree/derived/two_jpeg.cs"),
+            (new BiggerStorageJpegDerivedBoard(), "devicetree/derived/big_jpeg.cs")
+        ]);
+    Assert(scaledProfile.DerivedBoards.Count == 2,
+        "Derived boards scaling JPEG instances or MCU buffer sizes must succeed dynamically.");
 }
 
-// 6. Positive Firmware.Capacity auto-scaling and explicit storageBytes
+// 6. Positive DIRECT_RGB zero-storage JPEG node
 {
-    var autoScaledProfile = HardwareProfile.From(new CustomJpegBoard(
-        [new FakeJpegNode("jpeg0")],
-        capacities: [JpegFamily.Max(devices: 3u)]));
-    var autoCap = autoScaledProfile.GetFamilyCapacity(JpegFamily.Ref);
-    Assert(autoCap[JpegFamily.DevicesBudgetKey] == 3u &&
-           autoCap[JpegFamily.StorageBytesBudgetKey] == 3u * JpegFamily.DefaultStorageBytesPerDevice,
-        $"Expected auto-scaled JPEG capacity {{devices:3, storageBytes:{3u * JpegFamily.DefaultStorageBytesPerDevice}}}, got {autoCap[JpegFamily.StorageBytesBudgetKey]}.");
-
-    var explicitProfile = HardwareProfile.From(new CustomJpegBoard(
-        [new FakeJpegNode("jpeg0", mcuBufBytes: 6_144u, bsBufBytes: 2_048u)],
-        capacities: [JpegFamily.Max(devices: 2u, storageBytes: 49_152u)]));
-    var expCap = explicitProfile.GetFamilyCapacity(JpegFamily.Ref);
-    Assert(expCap[JpegFamily.DevicesBudgetKey] == 2u &&
-           expCap[JpegFamily.StorageBytesBudgetKey] == 49_152u,
-        $"Expected explicit JPEG capacity {{devices:2, storageBytes:49152}}, got {expCap[JpegFamily.StorageBytesBudgetKey]}.");
-
-    var directRgbProfile = HardwareProfile.From(new CustomJpegBoard(
-        [new FakeDirectRgbJpegNode("jpeg0")],
-        capacities: [JpegFamily.Max(devices: 2u, storageBytes: 0u)]));
-    var directCap = directRgbProfile.GetFamilyCapacity(JpegFamily.Ref);
-    Assert(directCap[JpegFamily.DevicesBudgetKey] == 2u &&
-           directCap[JpegFamily.StorageBytesBudgetKey] == 0u,
-        "DIRECT_RGB zero-storage JPEG capacity override must preserve storageBytes == 0.");
+    var directRgbProfile = HardwareProfile.From(new CustomJpegBoard([new FakeDirectRgbJpegNode("jpeg0")]));
+    Assert(!directRgbProfile.MainPlatform.Devices.Single().Storage.Any(),
+        "DIRECT_RGB zero-storage JPEG node must emit zero StorageRequest entries.");
 }
 
-// 7. Negative gates (Support, MergeCapacity 64-bit overflow & orphan pool, CheckSubset, Validate)
+// 7. Negative gates (Support, Validate)
 {
-    // 7a. JpegFamily.Support argument guards
+    // 7a. JpegFamily.Support rejects wrong family driver
     AssertThrows<ArgumentException>(
         () => JpegFamily.Support(FakeNonJpegDisplayNode.DisplayDriver),
         "SupportWrongFamily");
-    AssertThrows<ArgumentOutOfRangeException>(
-        () => JpegFamily.Support(FakeJpegNode.JpegDriver, maxDevices: 0u),
-        "SupportZeroDevices");
-    AssertThrows<ArgumentOutOfRangeException>(
-        () => JpegFamily.Support(FakeJpegNode.JpegDriver, maxDevices: 200_000u),
-        "SupportDefaultStorageBytesOverflow");
 
-    // 7b. MergeCapacity 64-bit overflow -> structured OSCFG_* (NEVER raw OverflowException!)
-    ExpectOscfgError(
-        () => HardwareProfile.From(new CustomJpegBoard(
-            [],
-            alsoSupport:
-            [
-                new DriverSupport(FakeJpegNode.JpegDriver, MaxDevices: uint.MaxValue,
-                    Budgets: new Dictionary<string, uint> { ["devices"] = uint.MaxValue, ["storageBytes"] = 32_768u }),
-                new DriverSupport(FakeJpegNode.JpegDriver, MaxDevices: 10u,
-                    Budgets: new Dictionary<string, uint> { ["devices"] = 10u, ["storageBytes"] = 32_768u })
-            ])),
-        "OSCFG_CONFIG_MISSING",
-        "exceeds 32-bit firmware capacity limit",
-        "MergeCapacity-DevicesSumOverflow");
-
-    ExpectOscfgError(
-        () => HardwareProfile.From(new CustomJpegBoard(
-            [],
-            alsoSupport:
-            [
-                new DriverSupport(FakeJpegNode.JpegDriver, MaxDevices: 1u,
-                    Budgets: new Dictionary<string, uint> { ["devices"] = 1u, ["storageBytes"] = 0xFFFF8000u }),
-                new DriverSupport(FakeJpegNode.JpegDriver, MaxDevices: 1u,
-                    Budgets: new Dictionary<string, uint> { ["devices"] = 1u, ["storageBytes"] = 65_536u })
-            ])),
-        "OSCFG_DMA_DOMAIN",
-        "exceeds 32-bit firmware pool limit",
-        "MergeCapacity-StorageBytesSumOverflow");
-
-    ExpectOscfgError(
-        () => HardwareProfile.From(new CustomJpegBoard(
-            [],
-            alsoSupport: [new DriverSupport(FakeJpegNode.JpegDriver, MaxDevices: 200_000u)])),
-        "OSCFG_DMA_DOMAIN",
-        "exceeds 32-bit pool limit",
-        "MergeCapacity-AlsoSupportDefaultStorageOverflow");
-
-    ExpectOscfgError(
-        () => HardwareProfile.From(new CustomJpegBoard(
-            [new FakeJpegNode("jpeg0")],
-            capacities: [JpegFamily.Max(devices: 200_000u)])),
-        "OSCFG_DMA_DOMAIN",
-        "exceeds 32-bit firmware pool limit",
-        "MergeCapacity-AutoScaleStorageOverflow");
-
-    // 7c. Orphan storage pool with 0 devices + BuildStoragePools 0-device safety
-    ExpectOscfgError(
-        () => HardwareProfile.From(new CustomJpegBoard(
-            [],
-            capacities: [JpegFamily.Max(devices: 0u, storageBytes: 32_768u)])),
-        "OSCFG_CONFIG_MISSING",
-        "0 JPEG devices",
-        "MergeCapacity-OrphanStorageWithZeroDevices");
-
-    Assert(
-        JpegFamily.Package.BuildStoragePools(
-            new Dictionary<string, uint> { ["devices"] = 0u, ["storageBytes"] = 32_768u },
-            []).Count == 0,
-        "BuildStoragePools must emit 0 pools when maxDevices == 0.");
-
-    // 7d. AlsoSupport & Capacity validation negatives
-    ExpectOscfgError(
-        () => HardwareProfile.From(new CustomJpegBoard(
-            [],
-            alsoSupport: [new DriverSupport(FakeJpegNode.JpegDriver, MaxDevices: 0u)])),
-        "OSCFG_CONFIG_MISSING",
-        "MaxDevices",
-        "AlsoSupport-RawZeroMaxDevices");
-
-    ExpectOscfgError(
-        () => HardwareProfile.From(new CustomJpegBoard(
-            [],
-            alsoSupport: [new DriverSupport(FakeJpegNode.JpegDriver, MaxDevices: 1u,
-                Budgets: new Dictionary<string, uint> { ["devices"] = 2u, ["storageBytes"] = 32_768u })])),
-        "OSCFG_CONFIG_MISSING",
-        "must match MaxDevices",
-        "AlsoSupport-MismatchedDevicesBudget");
-
-    ExpectOscfgError(
-        () => HardwareProfile.From(new CustomJpegBoard(
-            [],
-            alsoSupport: [JpegFamily.Support(FakeJpegNode.JpegDriver, maxDevices: 1u, storageBytes: 1000u)])),
-        "OSCFG_DMA_DOMAIN",
-        "multiple of 32",
-        "AlsoSupport-UnalignedStorageBytes");
-
-    ExpectOscfgError(
-        () => HardwareProfile.From(new CustomJpegBoard(
-            [],
-            alsoSupport: [new DriverSupport(FakeJpegNode.JpegDriver, MaxDevices: 1u,
-                Budgets: new Dictionary<string, uint> { ["devices"] = 1u, ["storageBytes"] = 32_768u, ["bogus"] = 1u })])),
-        "OSCFG_CONFIG_MISSING",
-        "Unknown JPEG AlsoSupport budget key",
-        "AlsoSupport-UnknownBudgetKey");
-
-    ExpectOscfgError(
-        () => HardwareProfile.From(new CustomJpegBoard(
-            [new FakeJpegNode("jpeg0"), new FakeJpegNode("jpeg1", instanceId: 1u)],
-            capacities: [JpegFamily.Max(devices: 1u)])),
-        "OSCFG_CONFIG_MISSING",
-        "cannot be less than",
-        "Capacity-DevicesTooSmall");
-
-    ExpectOscfgError(
-        () => HardwareProfile.From(new CustomJpegBoard(
-            [new FakeJpegNode("jpeg0")],
-            capacities: [JpegFamily.Max(devices: 1u, storageBytes: 16_384u)])),
-        "OSCFG_CONFIG_MISSING",
-        "cannot be less than",
-        "Capacity-StorageBytesTooSmall");
-
-    ExpectOscfgError(
-        () => HardwareProfile.From(new CustomJpegBoard(
-            [new FakeJpegNode("jpeg0")],
-            capacities: [JpegFamily.Max(devices: 1u, storageBytes: 32_770u)])),
-        "OSCFG_DMA_DOMAIN",
-        "multiple of 32",
-        "Capacity-StorageBytesUnaligned");
-
-    ExpectOscfgError(
-        () => HardwareProfile.From(new CustomJpegBoard(
-            [new FakeJpegNode("jpeg0")],
-            capacities: [new FamilyCapacity(JpegFamily.Ref, new Dictionary<string, uint> { ["bogus"] = 1u })])),
-        "OSCFG_CONFIG_MISSING",
-        "Unknown JPEG capacity budget key",
-        "Capacity-UnknownKey");
-
-    // 7e. Derived board exceeding firmware devices or storageBytes capacity
-    ExpectOscfgError(
-        () => HardwareProfile.From(
-            new HeadlessJpegMainBoard(),
-            [(new TwoJpegDerivedBoard(), "devicetree/derived/two_jpeg.cs")]),
-        "OSCFG_CONFIG_MISSING",
-        "JPEG device(s)",
-        "Derived-ExceedDevices");
-
-    ExpectOscfgError(
-        () => HardwareProfile.From(
-            new HeadlessJpegMainBoard(),
-            [(new BiggerStorageJpegDerivedBoard(), "devicetree/derived/big_jpeg.cs")]),
-        "OSCFG_CONFIG_MISSING",
-        "JPEG storage byte(s)",
-        "Derived-ExceedStorageBytes");
-
-    // 7f. JpegNodeBase.Validate negatives (non-zero flags, invalid name standalone + no duplicate in HardwareProfile, duplicate peripheral)
+    // 7b. JpegNodeBase.Validate negatives (non-zero flags, invalid name standalone + no duplicate in HardwareProfile, duplicate peripheral)
     ExpectOscfgError(
         () => HardwareProfile.From(new CustomJpegBoard([new FakeJpegNode("jpeg0", flags: 1u)])),
         "OSCFG_VALUE_RANGE",
@@ -741,7 +581,7 @@ sealed class AlsoSupportJpegMainBoard : BoardDefinition
     public override FirmwareDecl Firmware => new()
     {
         Dtb = DtbPartition.Flash(0x080E0000UL, 0x20000UL),
-        AlsoSupport = [JpegFamily.Support(FakeJpegNode.JpegDriver, maxDevices: 1)],
+        AlsoSupport = [JpegFamily.Support(FakeJpegNode.JpegDriver)],
         OptionalAliases = [("jpeg", JpegFamily.Ref)]
     };
 }
@@ -754,8 +594,7 @@ sealed class AlsoSupportJpegDerivedBoard : DerivedBoard<AlsoSupportJpegMainBoard
 
 sealed class CustomJpegBoard(
     IReadOnlyList<IDeviceNode> devices,
-    IReadOnlyList<DriverSupport>? alsoSupport = null,
-    IReadOnlyList<FamilyCapacity>? capacities = null) : BoardDefinition
+    IReadOnlyList<DriverSupport>? alsoSupport = null) : BoardDefinition
 {
     public override IChip Chip => FakeJpegChip.Instance;
     public override IClockPlan Clock => new FakeJpegClockPlan();
@@ -763,7 +602,6 @@ sealed class CustomJpegBoard(
     public override FirmwareDecl Firmware => new()
     {
         Dtb = DtbPartition.Flash(0x080E0000UL, 0x20000UL),
-        AlsoSupport = alsoSupport ?? [],
-        Capacity = capacities ?? []
+        AlsoSupport = alsoSupport ?? []
     };
 }

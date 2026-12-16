@@ -25,9 +25,8 @@ public interface II2cDeviceNode : IDeviceNode
     uint RequiredI2cSessions => 1u;
 }
 
-public sealed class I2cFamily : DeviceCountFamilyPackageBase
+public sealed class I2cFamily : FamilyPackageBase
 {
-    public const string DevicesBudgetKey = "devices";
     public const uint DefaultMaxSessions = 8u;
     public const uint MaxSupportedSessions = 16u;
     public const ushort Min7BitAddress = 0x08;
@@ -69,10 +68,6 @@ public sealed class I2cFamily : DeviceCountFamilyPackageBase
 
     public override string CFamilyEnumMacro => "OS_FAMILY_I2C";
 
-    protected override string DisplayName => "I2C";
-
-    protected override string SubsetDeviceNoun => "I2C bus device(s)";
-
     public override bool IsSessionParked => true;
 
     public override string? ResetFunction => "os_i2c_family_reset";
@@ -89,7 +84,6 @@ public sealed class I2cFamily : DeviceCountFamilyPackageBase
 
     public static DriverSupport Support(
         DriverRef driver,
-        uint maxDevices = 1,
         TransportMode transport = TransportMode.Irq,
         [CallerFilePath] string file = "",
         [CallerMemberName] string member = "")
@@ -104,21 +98,10 @@ public sealed class I2cFamily : DeviceCountFamilyPackageBase
 
         return new DriverSupport(
             driver,
-            maxDevices,
-            null,
             transport == TransportMode.Dma ? ["OS_DMA"] : null,
             new SourceRef(file, member),
             [transport]);
     }
-
-    public static FamilyCapacity Max(
-        uint devices,
-        [CallerFilePath] string file = "",
-        [CallerMemberName] string member = "") =>
-        new(
-            Ref,
-            new Dictionary<string, uint>(StringComparer.Ordinal) { [DevicesBudgetKey] = devices },
-            new SourceRef(file, member));
 
     public override void ValidateBoard(IPlatform platform, ValidationContext ctx)
     {

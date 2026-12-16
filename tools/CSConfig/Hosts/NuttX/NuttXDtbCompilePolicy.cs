@@ -25,8 +25,7 @@ public sealed class NuttXDtbCompilePolicy : IDtbCompilePolicy
         ArgumentNullException.ThrowIfNull(platform);
         return FamilyDmaValidation.UsePlatformValidationScope(
             platform.Chip,
-            platform.MemoryWindows,
-            allowDynamicStorageDomains: isOverlay);
+            platform.MemoryWindows);
     }
 
     public IPlatform? CreateBasePlatform(
@@ -312,17 +311,30 @@ public sealed class NuttXDtbCompilePolicy : IDtbCompilePolicy
                 ctx);
         }
 
+        NuttXPlatform.ValidateStorageDomainHeapBacking(
+            basePlatform,
+            overlayDevices,
+            firmwareRequiresDma,
+            isOverlay: true,
+            basePlatform.Firmware.ManualHeapWindows,
+            ctx,
+            sourceFile,
+            sourceRootDirectory);
+
         NuttXPlatform.ValidateDmaRegionBudgets(
             combinedView,
             ctx,
             new SourceRef(sourceFile, nameof(BoardDefinition.Chip)).Normalize(sourceRootDirectory),
             sourceRootDirectory);
 
-        StorageLayoutBuilder.ValidateBoardDomainBudgets(
+        StorageLayoutBuilder.ValidateBoardDomainBudgetsWithManualWindows(
             combinedView,
             ctx,
             sourceRootDirectory,
-            sourceFile);
+            sourceFile,
+            basePlatform.Firmware.ManualHeapWindows,
+            isOverlay: true,
+            firmwareRequiresDmaOverride: firmwareRequiresDma);
 
         ValidateOverlayAliasesNuttX(
             basePlatform,

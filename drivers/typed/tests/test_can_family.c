@@ -560,11 +560,20 @@ static void mock_can_complete_tx(mock_can_hw *hw, uint32_t n)
  * Mock platform & DTB setup (3 CAN devices: can0 FD+BRS, can1 Classic, can2 Poll)
  * ========================================================================= */
 
-static os_can_dev             g_can_devs[MOCK_CAN_COUNT];
 static mock_can_hw            g_can_hw[MOCK_CAN_COUNT];
 static os_can_family_config_t g_can_fcfg[MOCK_CAN_COUNT];
-static os_device_desc         g_devs[MOCK_CAN_COUNT];
 static os_alias_entry         g_aliases[4];
+
+static const os_device_desc *test_dev(uint32_t i)
+{
+  return os_platform_device_at(i);
+}
+
+static os_can_dev *test_can_dev(uint32_t i)
+{
+  const os_device_desc *d = os_platform_device_at(i);
+  return d != NULL ? (os_can_dev *)(uintptr_t)d->runtime : NULL;
+}
 
 static const char *const k_can_names[MOCK_CAN_COUNT] =
 {
@@ -630,10 +639,8 @@ static const os_family_entry g_fam_entries[1] =
     .family_fields = NULL,
     .family_field_count = 0u,
     .flags = OS_FAMILY_FLAG_SESSION_PARKED,
-    .dev_pool = (uint8_t *)g_can_devs,
     .dev_align = _Alignof(os_can_dev),
     .dev_stride = sizeof(os_can_dev),
-    .dev_capacity = MOCK_CAN_COUNT,
     .reset = os_can_family_reset
   }
 };
@@ -641,7 +648,6 @@ static const os_family_entry g_fam_entries[1] =
 static int setup_mock_can_platform(void)
 {
   static uint8_t blob[4096];
-  static _Alignas(8) uint8_t arena[1024];
   static os_platform_boot_desc bd;
   uint8_t sblk[2048];
   size_t slen = 0u;
@@ -826,10 +832,6 @@ static int setup_mock_can_platform(void)
     bd.driver_count       = 1u;
     bd.families           = g_fam_entries;
     bd.family_count       = 1u;
-    bd.devices            = g_devs;
-    bd.device_capacity    = MOCK_CAN_COUNT;
-    bd.config_arena       = arena;
-    bd.config_arena_bytes = sizeof(arena);
     bd.aliases            = g_aliases;
     bd.alias_count        = 4u;
     bd.system_clock_hz    = UINT64_C(550000000);
@@ -952,7 +954,7 @@ static int test_lifecycle_and_startup_window(void)
   {
     os_can_frame *saved_ring = g_can_fcfg[0].rx_ring_buf;
     g_can_fcfg[0].rx_ring_buf = NULL;
-    TEST_CHECK(os_can_register_device(&g_devs[0], &g_can_hw[0].base).code ==
+    TEST_CHECK(os_can_register_device(test_dev(0u), &g_can_hw[0].base).code ==
                OS_INVALID_ARGUMENT);
     g_can_fcfg[0].rx_ring_buf = saved_ring;
   }
@@ -1737,7 +1739,7 @@ static int test_open_device_detail_and_ev_all(void)
   os_result other_res;
 
   TEST_CHECK(setup_mock_can_platform() == 0);
-  can0_dev = &g_devs[0];
+  can0_dev = test_dev(0u);
   TEST_CHECK(can0_dev != NULL);
 
   /* os_can_result_detail: extracts detail only for OS_DOMAIN_CAN */
@@ -2229,7 +2231,7 @@ static int test_w3_can3_start_isolation_and_tx_priority(void)
   test_thread_t t_open;
 
   TEST_CHECK(setup_mock_can_platform() == 0);
-  can0_dev = &g_devs[0];
+  can0_dev = test_dev(0u);
   TEST_CHECK(can0_dev != NULL);
 
   /* Hold open inside ops->start(): external ops MUST NOT observe handle,
@@ -2462,7 +2464,7 @@ static int test_w3_can4_mask0_drain_reregister_and_guards(void)
   /* Part B: Active re-registration rejected; idle re-registration succeeds */
   TEST_CHECK(setup_mock_can_platform() == 0);
   {
-    const os_device_desc *can0_dev = &g_devs[0];
+    const os_device_desc *can0_dev = test_dev(0u);
     TEST_CHECK(os_can_open_device(can0_dev, &h).code == OS_OK);
     TEST_CHECK(test_can_reg(can0_dev, &g_can_hw[0].base) == NULL);
 
@@ -2853,7 +2855,7 @@ static int test_c9_can_open_rollback_quarantine(void)
 
   /* Quarantined device rejects reopen and re-registration with OS_BUSY */
   TEST_CHECK(os_can_open(&k_fd, &h).code == OS_BUSY);
-  TEST_CHECK(os_can_register_device(&g_devs[0],
+  TEST_CHECK(os_can_register_device(test_dev(0u),
                                     &g_can_hw[0].base).code == OS_BUSY);
 
   /* Family reset retries close(); once it succeeds, quarantine & owner clear */
@@ -2862,7 +2864,7 @@ static int test_c9_can_open_rollback_quarantine(void)
   TEST_CHECK(g_can_hw[0].base.owner == NULL);
 
   /* Clean re-registration + open + close works again */
-  TEST_CHECK(os_can_register_device(&g_devs[0],
+  TEST_CHECK(os_can_register_device(test_dev(0u),
                                     &g_can_hw[0].base).code == OS_OK);
   TEST_CHECK(os_can_open(&k_fd, &h).code == OS_OK);
   TEST_CHECK(os_can_close(h, OS_DEADLINE_MS(200)).code == OS_OK);
@@ -2890,19 +2892,19 @@ static int test_d1_can_reset_skip_shutdown_on_close_fail(void)
   os_can_family_reset();
   TEST_CHECK(g_can_hw[0].close_calls == close_before + 1u);
   TEST_CHECK(g_can_hw[0].shutdown_calls == shutdown_before);
-  TEST_CHECK(g_can_hw[0].base.owner == &g_can_devs[0]);
-  TEST_CHECK(os_can_register_device(&g_devs[0],
+  TEST_CHECK(g_can_hw[0].base.owner == test_can_dev(0u));
+  TEST_CHECK(os_can_register_device(test_dev(0u),
                                     &g_can_hw[0].base).code == OS_BUSY);
 
   memset(&alt_dev, 0, sizeof(alt_dev));
-  alt_desc = g_devs[0];
+  alt_desc = *test_dev(0u);
   alt_desc.runtime = (uint8_t *)&alt_dev;
   TEST_CHECK(os_can_register_device(&alt_desc,
                                     &g_can_hw[0].base).code == OS_BUSY);
 
   /* Clear mock quarantine state for clean teardown */
   g_can_hw[0].base.owner = NULL;
-  memset(&g_can_devs[0], 0, sizeof(g_can_devs[0]));
+  memset(test_can_dev(0u), 0, sizeof(os_can_dev));
   os_platform_reset();
   return 0;
 }

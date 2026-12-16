@@ -72,12 +72,12 @@ os_result modbus_task(void)
 **一份固件只有一个主板文件 `board.cs`**，同时描述两件事：
 
 - **主板硬件**：外设实例与引脚、可用的 DMA stream、晶振与时钟方案、片外器件及其总线挂接、设备级参数（波特率、接收模式、缓冲区大小、是否使用 DMA）、别名（`aliases`）和控制台（`chosen`）。它生成内嵌在固件中的默认 DTB。
-- **固件级声明**（`Firmware` 段）：只写**主板设备隐含需要之外**的内容，包括 DTB 分区地址、预留驱动 `AlsoSupport`（例如主板没有 SPI，但要让以后的板子可以用 SPI 和 W25Qxx）、容量上调、只在部分板子上存在的可选别名。主板上用到的驱动自动编入固件，不需要重复声明。
+- **固件级声明**（`Firmware` 段）：只写**主板设备隐含需要之外**的内容，包括 DTB 分区地址、预留驱动 `AlsoSupport`（例如主板没有 SPI，但要让以后的板子可以用 SPI 和 W25Qxx）、只在部分板子上存在的可选别名。主板上用到的驱动自动编入固件，不需要重复声明。
 
 另一块板子要用同一份固件时，为它写一个**衍生板文件**：继承主板文件（共享主板的固件级声明与系统时钟方案），只写设备拓扑、别名与控制台差异，生成自己的纯标准 FDT（`.dtb`）；它不能修改固件级声明或系统时钟方案。
 
 - IDE 补全即数据手册：`chip.USART1`、`chip.PA9`、`chip.DMA1.Stream0`，不存在的引脚和外设在类型层面写不出来。
-- 以下错误在 Host 构建时报错，并指向具体文件和字段：引脚未引出或不支持该复用、PLL/VCO/总线频率越界、波特率误差超限、引脚/外设/DMA/IRQ 争用、衍生板用到了未收录的驱动、超出容量上限、缺少必需的别名。
+- 以下错误在 Host 构建时报错，并指向具体文件和字段：引脚未引出或不支持该复用、PLL/VCO/总线频率越界、波特率误差超限、引脚/外设/DMA/IRQ 争用、衍生板用到了未收录的驱动、缺少必需的别名。
 - 禁止在 `board.cs` 中写会话数量或任何按配置名的分支。
 
 ### 3.3 芯片与驱动工程师
@@ -120,7 +120,7 @@ flowchart TB
     FAM --> CG
     MB -->|"芯片事实 + 驱动符号（OS_UART、OS_SPI、W25QXX ...）"| CS
   end
-  CG -->|"驱动表 / 解码表 / 时钟与早期串口 C 结构体 / 静态池 / 别名表 / Flash 布局 / 内嵌默认 DTB"| FW["固件（一份）"]
+  CG -->|"驱动表 / 解码表 / 时钟与早期串口 C 结构体 / 别名表 / Flash 布局 / 内嵌默认 DTB"| FW["固件（一份）"]
   CS -->|"config.h：决定编译哪些驱动"| FW
   CG -->|"每块板一份纯标准 FDT"| DTB["*.dtb、*-dtb.hex"]
   subgraph MCU["上电"]
@@ -158,7 +158,7 @@ flowchart TB
 6. **句柄**。所有对外句柄都是带代际号的值类型，旧句柄必定被拒绝。
 7. **全可缓存内存、内核全托管 DMA 与 `Poll / Irq / Dma` 三态传输契约（[ADR-005](adr/ADR-005-framework-managed-dma-ioc-and-split-backend-ops.md)）**。全片保持标准可缓存内存布局，**不在链接脚本中强制划分 Non-Cacheable 专区**，统一通过 32B Cache Line 独占对齐与显式 D-Cache `Clean` / `Invalidate` 保证一致性；传输模式（`Poll` 线程态开中断轮询、`Irq` 硬件中断、`Dma` 总线搬运）**一律在 `board.cs` 设备树中静态声明**（流式外设支持收发独立选择），应用层 `open / send / read / transfer` 保持硬件无关，严禁在应用 API 中暴露轮询/中断切换开关。`Dma` 模式下由内核外设族层全权托管可达性、对齐检查与 `_Alignas(cache_line)` Bounce 兜底（主控外设极短微包允许自动借道 `Poll` 快径），数据面在显式禁 Bounce 时严禁静默降级；选用 `Poll`（尤其是异步 `UART RX Poll`）时须向开发者明确披露无后台蓄水池与等待期占用当前线程 CPU 的物理边界。
 8. **配置归属**。设备级参数（波特率、接收模式、缓冲区大小、是否使用 DMA）写在 `board.cs` 的设备声明上，随 DTB 下发；内核软件配置属于 CSConfig。设备树只向 CSConfig 推导客观物理事实（`ARCH_*`、`*_HAVE_*`、频率、Flash/RAM 边界）和驱动符号，绝不锁死编译 ABI、勘误开关或硬件单元启用策略。
-9. **I/O 热路径零堆分配、有界元数据动态化与跨族池隔离**。外设族 I/O 数据热路径与 ISR 上下文严禁使用堆分配；仅在启动解码、设备/堆/内存窗口注册及共享总线多会话 `open` 等低频控制面路径允许使用有界、纯元数据的动态分配（`os_typed_zalloc` / `os_typed_malloc`），以彻底消除 C 代码中硬编码的 `MAX_N` 静态数组上限（遵循“资源树 + CSConfig 优先”原则）；驱动私有对象池与大块数据缓冲静态池仍按固件级声明推导精确容量，并通过 `os_storage_pool_desc.family`（`<nuttx/typed/platform.h>`）按外设族正交隔离，杜绝跨族切片混用或对齐污染。
+9. **I/O 热路径零堆分配与统一动态 `os_dtb_bundle` 控制面分配**。外设族 I/O 数据热路径与 ISR 上下文严禁使用堆分配；基础启动 DTB（`os_dtb_decode_boot`）与运行期叠加 DTB（`os_dtb_decode_overlay`）共享唯一的动态分配单元 `os_dtb_bundle`（零 `.bss` 静态设备池、私有状态池、配置 Arena 或存储池）：设备描述符、资源数组、配置 Arena、外设族运行时实例（`fam->dev_stride`/`dev_align`）与驱动私有状态（`driver->priv_size`/`priv_align`）均按 DTB 实际内容由有界动态内存分配并由 `os_dtb_bundle_free()` 统一释放；声明了显式 `memory-domain` 的 `CRefStorage` 缓冲区在 `pre_alloc_mem_sync` 同步完实时内存拓扑与片上 DMA 堆后，严格从对应片上 DMA 堆动态分配（缺省 `memory-domain` 时优先从一级片上快堆 `OS_DMA_HEAP_ONCHIP_FAST` 分配，无 DMA 拓扑时回落主 RAM），彻底消除编译期写死容量上限与静态池内存浪费。
 10. **单一驱动框架与强类型多路等待**。全系统只有强类型驱动框架；上游旧的物理驱动框架及其示例由 `convert.py` 剔除。除 `/dev/console` 字符终端适配器及 `OS_FAMILY_BLOCK` 为对接标准文件系统（如 `fs/fat`）按 `vfs_path` 可选导出的标准块设备节点（如 `/dev/sd0`）外，不提供任何 POSIX 字符设备 `ioctl` 形式的硬件外设访问，也禁止为物理外设引入 POSIX VFS `poll`/`select` 与 `fd` 多路等待；多事件源汇聚统一由零 VFS、零堆、强类型 $O(1)$ 侵入式 `os_waitset`（`<nuttx/typed/waitset.h>`、`<nuttx/typed/waitset_adapters.h>`、`drivers/typed/core/waitset.c`）提供。
 
 ---

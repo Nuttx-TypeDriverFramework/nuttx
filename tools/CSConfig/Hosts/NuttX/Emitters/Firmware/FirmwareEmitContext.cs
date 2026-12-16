@@ -12,10 +12,6 @@ internal sealed class FirmwareEmitContext
     public required IReadOnlyDictionary<DriverRef, StructSchema?> DriverSchemas { get; init; }
     public required IReadOnlyDictionary<FamilyRef, StructSchema?> FamilySchemas { get; init; }
     public required IReadOnlyDictionary<string, StructSchema?> ProviderSchemas { get; init; }
-    public required uint DeviceCapacity { get; init; }
-    public required uint ResourceCapacity { get; init; }
-    public required uint ConfigArenaBytes { get; init; }
-    public required FirmwareStorageLayout StorageLayout { get; init; }
     public required IReadOnlyList<FirmwareAliasSpec> Aliases { get; init; }
     public required IReadOnlyList<DriverRef> SortedDrivers { get; init; }
     public required IReadOnlyList<FamilyRef> OrderedFamilies { get; init; }
@@ -52,19 +48,6 @@ internal sealed class FirmwareEmitContext
         var driverSchemas = SchemaExtractor.BuildFirmwareDriverSchemas(main);
         var familySchemas = SchemaExtractor.BuildFirmwareFamilySchemas(main);
         var providerSchemas = SchemaExtractor.BuildFirmwareProviderSchemas(main);
-
-        uint deviceCapacity = ArenaBudgetEstimator.ComputeFirmwareDeviceCapacity(main, profile.GetFamilyCapacity);
-        uint resourceCapacity = ArenaBudgetEstimator.ComputeFirmwareResourceCapacity(main, deviceCapacity);
-        uint configArenaBytes = ArenaBudgetEstimator.ComputeFirmwareConfigArenaBytes(
-            main,
-            deviceCapacity,
-            resourceCapacity,
-            profile.GetFamilyCapacity,
-            driverSchemas,
-            familySchemas,
-            providerSchemas);
-
-        var storageLayout = StorageLayoutBuilder.BuildFirmwareStorageLayout(main, profile.GetFamilyCapacity);
         var aliases = AliasCollector.CollectFirmwareAliases(main);
 
         var sortedDrivers = main.IncludedDrivers
@@ -100,10 +83,6 @@ internal sealed class FirmwareEmitContext
             DriverSchemas = driverSchemas,
             FamilySchemas = familySchemas,
             ProviderSchemas = providerSchemas,
-            DeviceCapacity = deviceCapacity,
-            ResourceCapacity = resourceCapacity,
-            ConfigArenaBytes = configArenaBytes,
-            StorageLayout = storageLayout,
             Aliases = aliases,
             SortedDrivers = sortedDrivers,
             OrderedFamilies = orderedFamilies,

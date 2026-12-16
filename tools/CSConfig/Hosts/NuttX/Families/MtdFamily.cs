@@ -18,10 +18,8 @@ public sealed record QuadNorSpec(
     bool VolatileQeWrite,
     uint MaxHz);
 
-public sealed class MtdFamily : DeviceCountFamilyPackageBase
+public sealed class MtdFamily : FamilyPackageBase
 {
-    public const string DevicesBudgetKey = "devices";
-
     private static readonly CType FamilyConfigStructType =
         new("os_mtd_family_config_t", "<nuttx/typed/backend/mtd.h>");
 
@@ -48,8 +46,6 @@ public sealed class MtdFamily : DeviceCountFamilyPackageBase
 
     public override string CFamilyEnumMacro => "OS_FAMILY_MTD";
 
-    protected override string DisplayName => "MTD";
-
     public override string? ResetFunction => "os_mtd_family_reset";
 
     public override int TeardownOrder => 30;
@@ -60,7 +56,6 @@ public sealed class MtdFamily : DeviceCountFamilyPackageBase
 
     public static DriverSupport Support(
         DriverRef driver,
-        uint maxDevices = 1,
         IReadOnlyList<string>? extraConfigSymbols = null,
         [CallerFilePath] string file = "",
         [CallerMemberName] string member = "")
@@ -73,17 +68,8 @@ public sealed class MtdFamily : DeviceCountFamilyPackageBase
                 nameof(driver));
         }
 
-        return new DriverSupport(driver, maxDevices, null, extraConfigSymbols, new SourceRef(file, member));
+        return new DriverSupport(driver, extraConfigSymbols, new SourceRef(file, member));
     }
-
-    public static FamilyCapacity Max(
-        uint devices,
-        [CallerFilePath] string file = "",
-        [CallerMemberName] string member = "") =>
-        new(
-            Ref,
-            new Dictionary<string, uint>(StringComparer.Ordinal) { [DevicesBudgetKey] = devices },
-            new SourceRef(file, member));
 
     internal static bool IsMtdFamily(FamilyRef? f) =>
         IsFamilyName(f, "mtd");

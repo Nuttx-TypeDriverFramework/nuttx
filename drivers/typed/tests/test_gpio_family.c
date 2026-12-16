@@ -181,11 +181,20 @@ static const os_gpio_backend_ops g_mock_ops_no_toggle =
 
 #define MOCK_GPIO_COUNT 6u
 
-static os_gpio_dev             g_gpio_devs[MOCK_GPIO_COUNT];
 static mock_gpio_hw            g_hw[MOCK_GPIO_COUNT];
 static os_gpio_family_config_t g_fcfg[MOCK_GPIO_COUNT];
-static os_device_desc          g_devs[MOCK_GPIO_COUNT];
 static os_alias_entry          g_aliases[7];
+
+static const os_device_desc *test_dev(uint32_t i)
+{
+  return os_platform_device_at(i);
+}
+
+static os_gpio_dev *test_gpio_dev(uint32_t i)
+{
+  const os_device_desc *d = os_platform_device_at(i);
+  return d != NULL ? (os_gpio_dev *)(uintptr_t)d->runtime : NULL;
+}
 
 static const char *const k_dev_names[MOCK_GPIO_COUNT] =
 {
@@ -254,10 +263,8 @@ static const os_family_entry g_fam_entries[1] =
     .family_fields = NULL,
     .family_field_count = 0u,
     .flags = 0u,
-    .dev_pool = (uint8_t *)g_gpio_devs,
     .dev_align = _Alignof(os_gpio_dev),
     .dev_stride = sizeof(os_gpio_dev),
-    .dev_capacity = MOCK_GPIO_COUNT,
     .reset = os_gpio_family_reset
   }
 };
@@ -265,7 +272,6 @@ static const os_family_entry g_fam_entries[1] =
 static int setup_mock_gpio_platform(void)
 {
   static uint8_t blob[4096];
-  static _Alignas(8) uint8_t arena[1024];
   static os_platform_boot_desc bd;
   uint8_t sblk[2048];
   size_t slen = 0u;
@@ -481,10 +487,6 @@ static int setup_mock_gpio_platform(void)
     bd.driver_count       = 1u;
     bd.families           = g_fam_entries;
     bd.family_count       = 1u;
-    bd.devices            = g_devs;
-    bd.device_capacity    = MOCK_GPIO_COUNT;
-    bd.config_arena       = arena;
-    bd.config_arena_bytes = sizeof(arena);
     bd.aliases            = g_aliases;
     bd.alias_count        = 7u;
     bd.system_clock_hz    = UINT64_C(550000000);
@@ -530,7 +532,7 @@ static int test_lifecycle_and_handles(void)
   TEST_CHECK(h2.v == 0u);
   TEST_CHECK(os_gpio_open_path("/dev/typed/led0", &h2).code == OS_BUSY);
   TEST_CHECK(os_gpio_open_path("/dev/typed/gpio_led", &h2).code == OS_BUSY);
-  TEST_CHECK(os_gpio_open_device(&g_devs[0], &h2).code == OS_BUSY);
+  TEST_CHECK(os_gpio_open_device(test_dev(0u), &h2).code == OS_BUSY);
 
   /* Close and verify stale generation rejection */
   TEST_CHECK(os_gpio_close(h1, OS_DEADLINE_MS(1000)).code == OS_OK);
@@ -553,7 +555,7 @@ static int test_lifecycle_and_handles(void)
   TEST_CHECK(os_gpio_close(h2, OS_DEADLINE_MS(1000)).code == OS_OK);
 
   /* Open via open_device directly */
-  TEST_CHECK(os_gpio_open_device(&g_devs[0], &h2).code == OS_OK);
+  TEST_CHECK(os_gpio_open_device(test_dev(0u), &h2).code == OS_OK);
   TEST_CHECK(os_gpio_close(h2, OS_DEADLINE_MS(1000)).code == OS_OK);
 
   return 0;
@@ -1890,7 +1892,7 @@ static int test_w3_gpio_2_debounce_reset_no_late_callback(void)
       CloseHandle(bt);
 
       TEST_CHECK(atomic_load(&al.late_calls) == 0u);
-      TEST_CHECK(!g_gpio_devs[3].debounce_pending);
+      TEST_CHECK(!test_gpio_dev(3u)->debounce_pending);
       TEST_CHECK(g_hw[3].irq_edge_mask == OS_GPIO_PHYS_EDGE_NONE);
     }
 
@@ -2351,17 +2353,17 @@ static int test_f7_gpio_shutdown_quarantine(void)
   TEST_CHECK(os_gpio_open(&k_irq_ah, &h).code == OS_OK);
   g_hw[4].fail_next_shutdown = true;
   os_gpio_family_reset();
-  TEST_CHECK(g_hw[4].base.owner == &g_gpio_devs[4]);
-  TEST_CHECK(os_gpio_register_device(&g_devs[4], &g_hw[4].base).code == OS_BUSY);
+  TEST_CHECK(g_hw[4].base.owner == test_gpio_dev(4u));
+  TEST_CHECK(os_gpio_register_device(test_dev(4u), &g_hw[4].base).code == OS_BUSY);
 
   memset(&alt_dev, 0, sizeof(alt_dev));
-  alt_desc = g_devs[4];
+  alt_desc = *test_dev(4u);
   alt_desc.runtime = (uint8_t *)&alt_dev;
   TEST_CHECK(os_gpio_register_device(&alt_desc, &g_hw[4].base).code == OS_BUSY);
 
   /* Clear mock quarantine state for clean fixture reuse */
   g_hw[4].base.owner = NULL;
-  memset(&g_gpio_devs[4], 0, sizeof(g_gpio_devs[4]));
+  memset(test_gpio_dev(4u), 0, sizeof(os_gpio_dev));
 
   /* 2. Failed set_irq_edge(NONE) during family_reset must skip shutdown(),
    *    latch hw_quarantined, and retain hw->owner.
@@ -2375,16 +2377,16 @@ static int test_f7_gpio_shutdown_quarantine(void)
     g_hw[4].fail_next_set_irq_none = true;
     os_gpio_family_reset();
     TEST_CHECK(g_hw[4].shutdown_calls == shutdown_before);
-    TEST_CHECK(g_hw[4].base.owner == &g_gpio_devs[4]);
-    TEST_CHECK(os_gpio_register_device(&g_devs[4], &g_hw[4].base).code == OS_BUSY);
+    TEST_CHECK(g_hw[4].base.owner == test_gpio_dev(4u));
+    TEST_CHECK(os_gpio_register_device(test_dev(4u), &g_hw[4].base).code == OS_BUSY);
 
     memset(&alt_dev, 0, sizeof(alt_dev));
-    alt_desc = g_devs[4];
+    alt_desc = *test_dev(4u);
     alt_desc.runtime = (uint8_t *)&alt_dev;
     TEST_CHECK(os_gpio_register_device(&alt_desc, &g_hw[4].base).code == OS_BUSY);
 
     g_hw[4].base.owner = NULL;
-    memset(&g_gpio_devs[4], 0, sizeof(g_gpio_devs[4]));
+    memset(test_gpio_dev(4u), 0, sizeof(os_gpio_dev));
   }
   os_platform_reset();
   return 0;

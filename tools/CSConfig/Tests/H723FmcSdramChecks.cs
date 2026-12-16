@@ -27,7 +27,7 @@ TestPureHardwareWindowPermissionsAndZeroHeapPolicy(chip);
 TestDualBankParentTopologyAndConsistency(chip);
 TestHeavyMainBoardAlsoSupportWithSdramDerivedBoard(chip);
 TestStandaloneNoneFamilyOnlyBoard(chip);
-TestDriverCapacityForNoneFamily(chip);
+TestDynamicDualBankDerivedScalingForNoneFamily(chip);
 TestNegativeValidationGates(chip);
 
 Console.WriteLine("All H723FmcSdramChecks passed.");
@@ -300,7 +300,8 @@ static void TestValid16BitBank1AndCodegen(PartSelection chip, string nuttxRoot)
     string fwC = TypedFirmwareEmitter.Emit(profile, (uint)dtb.Length);
     Assert(!fwC.Contains("sizeof(void)", StringComparison.Ordinal) &&
            !fwC.Contains("_Alignof(void)", StringComparison.Ordinal) &&
-           !fwC.Contains(".family = OS_FAMILY_NONE", StringComparison.Ordinal),
+           !fwC.Contains(".name = \"none\"", StringComparison.Ordinal) &&
+           !fwC.Contains(".family = OS_FAMILY_NONE,", StringComparison.Ordinal),
         "typed_firmware.c must skip OS_FAMILY_NONE in g_os_families[] and never emit sizeof(void).");
     Assert(fwC.Contains("stm32h7_fmc_sdram_driver", StringComparison.Ordinal) &&
            fwC.Contains("st,stm32h7-fmc-sdram", StringComparison.Ordinal) &&
@@ -681,15 +682,15 @@ static void TestHeavyMainBoardAlsoSupportWithSdramDerivedBoard(PartSelection chi
     string fwC = TypedFirmwareEmitter.Emit(profile, (uint)mainDtb.Length);
     Assert(derivedDtb.Length > mainDtb.Length &&
            fwC.Contains("stm32h7_fmc_sdram_driver", StringComparison.Ordinal) &&
-           fwC.Contains("g_os_config_arena[", StringComparison.Ordinal),
-        "Heavy AlsoSupport firmware must emit stm32h7_fmc_sdram_driver and fit derived 39-pin SDRAM in config_arena.");
+           !fwC.Contains("g_os_config_arena", StringComparison.Ordinal),
+        "Heavy AlsoSupport firmware must emit stm32h7_fmc_sdram_driver without static config arena.");
 
     // [ARCH-P2-3] Negative: AlsoSupport STM32H7_FMC_SDRAM with 0 Hz FMC kernel clock must fail OSCFG_CLOCK_CONFLICT
     var zeroFmcClk = new SyntheticHighFmcClockPlan(fmcKerHz: 0u);
     ExpectProfileError("AlsoSupport STM32H7_FMC_SDRAM with 0 Hz FmcKerHz", new FmcTestBoard(
         chip, zeroFmcClk,
         () => [new Uart("uart0", chip.USART1) { Tx = chip.PA9, Rx = chip.PA10 }],
-        alsoSupport: [FmcSdram.Support(maxDevices: 1)]),
+        alsoSupport: [FmcSdram.Support()]),
         "OSCFG_CLOCK_CONFLICT");
 }
 
@@ -839,98 +840,30 @@ static void TestNegativeValidationGates(PartSelection chip)
     ]), "OSCFG_VALUE_RANGE");
 }
 
-static void TestDriverCapacityForNoneFamily(PartSelection chip)
+static void TestDynamicDualBankDerivedScalingForNoneFamily(PartSelection chip)
 {
-    // Positive: Main board has 1 SDRAM Bank 1 + DriverCapacity(FmcSdram.Max(2)) -> Derived board with 2 banks passes!
-    var mainWithCap2 = new SingleSdramMainBoardWithDriverCap2();
-    var derivedDualBank = new DualSdramDerivedBoardWithCap();
-    var profileCap2 = HardwareProfile.From(
-        mainWithCap2,
+    // Main board has 1 SDRAM Bank 1; derived board scales dynamically to 2 banks with identical firmware fingerprint!
+    var mainSingle = new SingleSdramMainBoard();
+    var derivedDualBank = new DualSdramDerivedBoard();
+    var profile = HardwareProfile.From(
+        mainSingle,
         derivedBoards: [(derivedDualBank, "devicetree/derived/dual_sdram.cs")]);
-    Assert(profileCap2.DriverCapacities.TryGetValue("stm32h7_fmc_sdram_driver", out uint sdramCap) && sdramCap == 2u,
-        "DriverCapacities must expose effective limit 2 for stm32h7_fmc_sdram_driver.");
+    profile.Validate();
 
-    // Fingerprint changes when DriverCapacity changes
-    var mainNoCap = new SingleSdramMainBoardNoDriverCap();
-    var profileNoCap = HardwareProfile.From(mainNoCap);
-    Assert(FirmwareFingerprintEmitter.ComputeHex(profileCap2) != FirmwareFingerprintEmitter.ComputeHex(profileNoCap),
-        "Adding Firmware.DriverCapacity must change firmware fingerprint.");
+    Assert(profile.DerivedBoards.Count == 1 &&
+           profile.DerivedBoards[0].Platform.Devices.OfType<FmcSdramSecondary>().Count() == 1,
+        "Derived board with 2 SDRAM banks must succeed dynamically when main board includes stm32h7_fmc_sdram_driver.");
 
-    // Negative 1: Main board has 1 SDRAM Bank 1 WITHOUT DriverCapacity -> Derived board with 2 banks MUST fail OSCFG_CONFIG_MISSING!
-    var derivedExceeding = new DualSdramDerivedBoardNoCap();
-    ExpectProfileError(
-        "OS_FAMILY_NONE derived exceeds default main count without DriverCapacity",
-        mainNoCap,
-        "exceeding firmware capacity (1)",
-        [(derivedExceeding, "devicetree/derived/dual_sdram_exceed.cs")]);
-
-    // Negative 2: DriverCapacity references driver not included in firmware -> OSCFG_CONFIG_MISSING
-    var clk = SingleSdramMainBoardBase.Clk;
-    ExpectProfileError(
-        "DriverCapacity driver not included",
-        new FmcTestBoard(
-            chip, clk,
-            () => [new Uart("uart0", chip.USART1) { Tx = chip.PA9, Rx = chip.PA10 }],
-            driverCapacity: [FmcSdram.Max(2)]),
-        "is not included in main board");
-
-    // Negative 3: DriverCapacity MaxDevices < main board instance count -> OSCFG_CONFIG_MISSING
-    ExpectProfileError(
-        "DriverCapacity < main board count",
-        new FmcTestBoard(
-            chip, clk,
-            () =>
-            {
-                var bank1 = SingleSdramMainBoardBase.CreateBank1();
-                var bank2 = new FmcSdramSecondary("sdram1", FmcSdramBank.Bank2)
-                {
-                    Parent = bank1,
-                    BusWidth = 16,
-                    Sdcke = chip.PB5,
-                    Sdne = chip.PB6,
-                    ColumnBits = 9,
-                    RowBits = 13,
-                    InternalBanks = 4,
-                    Timing = new FmcSdramTiming(2, 8, 5, 7, 3, 2, 2),
-                    SdClockDivider = 2,
-                    CasLatency = 2,
-                    ReadBurst = true,
-                    ReadPipeDelay = 1
-                };
-                return
-                [
-                    bank1, bank2,
-                    new Uart("uart0", chip.USART1) { Tx = chip.PA9, Rx = chip.PA10 }
-                ];
-            },
-            driverCapacity: [FmcSdram.Max(1)]),
-        "cannot be less than main board instance count (2)");
-
-    // Negative 4: DriverCapacity MaxDevices <= 0 -> OSCFG_CONFIG_MISSING
-    ExpectProfileError(
-        "DriverCapacity MaxDevices == 0",
-        new FmcTestBoard(
-            chip, clk,
-            () =>
-            [
-                SingleSdramMainBoardBase.CreateBank1(),
-                new Uart("uart0", chip.USART1) { Tx = chip.PA9, Rx = chip.PA10 }
-            ],
-            driverCapacity: [FmcSdram.Max(0)]),
-        "must be greater than 0");
-
-    // Negative 5 [P2-3]: DriverCapacity targeting a packaged family (UART) -> OSCFG_TOPOLOGY directing to Firmware.Capacity
-    ExpectProfileError(
-        "DriverCapacity rejects packaged family driver",
-        new FmcTestBoard(
-            chip, clk,
-            () =>
-            [
-                SingleSdramMainBoardBase.CreateBank1(),
-                new Uart("uart0", chip.USART1) { Tx = chip.PA9, Rx = chip.PA10 }
-            ],
-            driverCapacity: [new DriverCapacity(Uart.DriverRef, 2)]),
-        "use Firmware.Capacity instead");
+    byte[] fp = FirmwareFingerprintEmitter.ComputeBytes(profile);
+    byte[] mainDtb = PlatformDtbWriter.Write(profile.MainPlatform, fp);
+    byte[] derivedDtb = PlatformDtbWriter.Write(profile.DerivedBoards[0].Platform, fp);
+    using var mainDoc = JsonDocument.Parse(FdtDecoder.DecodeToJson(mainDtb));
+    using var derivedDoc = JsonDocument.Parse(FdtDecoder.DecodeToJson(derivedDtb));
+    string mainFp = mainDoc.RootElement.GetProperty("root").GetProperty("properties")
+        .GetProperty("firmware-fingerprint").GetProperty("hex").GetString()!;
+    string derivedFp = derivedDoc.RootElement.GetProperty("root").GetProperty("properties")
+        .GetProperty("firmware-fingerprint").GetProperty("hex").GetString()!;
+    Assert(mainFp == derivedFp, "Single-bank main and dual-bank derived SDRAM boards must share firmware-fingerprint.");
 }
 
 sealed class SyntheticHighFmcClockPlan(uint fmcKerHz) : Stm32H7ClockPlan
@@ -956,8 +889,7 @@ sealed class FmcTestBoard(
     string? console = "uart0",
     IReadOnlyList<(string Alias, FamilyRef Family)>? optionalAliases = null,
     IReadOnlyList<MemoryWindow>? extWindows = null,
-    IReadOnlyList<DriverSupport>? alsoSupport = null,
-    IReadOnlyList<DriverCapacity>? driverCapacity = null) : BoardDefinition
+    IReadOnlyList<DriverSupport>? alsoSupport = null) : BoardDefinition
 {
     public override string Name => "ics-stm32h723zg";
     public override IChip Chip => chip;
@@ -970,8 +902,7 @@ sealed class FmcTestBoard(
     {
         Dtb = DtbPartition.Flash(0x080E0000, 32 * 1024),
         AlsoSupport = alsoSupport ?? [],
-        OptionalAliases = optionalAliases ?? [],
-        DriverCapacity = driverCapacity ?? []
+        OptionalAliases = optionalAliases ?? []
     };
 }
 
@@ -1051,7 +982,7 @@ sealed class HeavyMainBoardReservingSdram : BoardDefinition
     public override FirmwareDecl Firmware => new()
     {
         Dtb = DtbPartition.Flash(0x080E0000, 32 * 1024),
-        AlsoSupport = [FmcSdram.Support(maxDevices: 1)]
+        AlsoSupport = [FmcSdram.Support()]
     };
 }
 
@@ -1092,7 +1023,7 @@ sealed class HeavyDerivedBoardWithSdram : DerivedBoard<HeavyMainBoardReservingSd
     }
 }
 
-class SingleSdramMainBoardBase : BoardDefinition
+sealed class SingleSdramMainBoard : BoardDefinition
 {
     internal static readonly PartSelection H723 = STM32H723ZGT6.Chip;
     internal static readonly H723ClockPlan Clk = new()
@@ -1143,61 +1074,20 @@ class SingleSdramMainBoardBase : BoardDefinition
     public override FirmwareDecl Firmware => new() { Dtb = DtbPartition.Flash(0x080E0000, 32 * 1024) };
 }
 
-sealed class SingleSdramMainBoardNoDriverCap : SingleSdramMainBoardBase
-{
-}
-
-sealed class SingleSdramMainBoardWithDriverCap2 : SingleSdramMainBoardBase
-{
-    public override FirmwareDecl Firmware => new()
-    {
-        Dtb = DtbPartition.Flash(0x080E0000, 32 * 1024),
-        DriverCapacity = [FmcSdram.Max(2)]
-    };
-}
-
-sealed class DualSdramDerivedBoardWithCap : DerivedBoard<SingleSdramMainBoardWithDriverCap2>
+sealed class DualSdramDerivedBoard : DerivedBoard<SingleSdramMainBoard>
 {
     public override string Name => "sdram-derived-dual-ok";
     public override IEnumerable<IDeviceNode> Devices
     {
         get
         {
-            var bank1 = SingleSdramMainBoardBase.CreateBank1();
+            var bank1 = SingleSdramMainBoard.CreateBank1();
             var bank2 = new FmcSdramSecondary("sdram1", FmcSdramBank.Bank2)
             {
                 Parent = bank1,
                 BusWidth = 16,
-                Sdcke = SingleSdramMainBoardBase.H723.PB5,
-                Sdne = SingleSdramMainBoardBase.H723.PB6,
-                ColumnBits = 9,
-                RowBits = 13,
-                InternalBanks = 4,
-                Timing = new FmcSdramTiming(2, 8, 5, 7, 3, 2, 2),
-                SdClockDivider = 2,
-                CasLatency = 2,
-                ReadBurst = true,
-                ReadPipeDelay = 1
-            };
-            return [bank1, bank2, Base.Device("uart0")];
-        }
-    }
-}
-
-sealed class DualSdramDerivedBoardNoCap : DerivedBoard<SingleSdramMainBoardNoDriverCap>
-{
-    public override string Name => "sdram-derived-dual-exceed";
-    public override IEnumerable<IDeviceNode> Devices
-    {
-        get
-        {
-            var bank1 = SingleSdramMainBoardBase.CreateBank1();
-            var bank2 = new FmcSdramSecondary("sdram1", FmcSdramBank.Bank2)
-            {
-                Parent = bank1,
-                BusWidth = 16,
-                Sdcke = SingleSdramMainBoardBase.H723.PB5,
-                Sdne = SingleSdramMainBoardBase.H723.PB6,
+                Sdcke = SingleSdramMainBoard.H723.PB5,
+                Sdne = SingleSdramMainBoard.H723.PB6,
                 ColumnBits = 9,
                 RowBits = 13,
                 InternalBanks = 4,

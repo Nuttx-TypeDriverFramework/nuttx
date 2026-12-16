@@ -68,10 +68,8 @@ public interface IGpioNode : IDeviceNode
     uint DebounceMs { get; }
 }
 
-public sealed class GpioFamily : DeviceCountFamilyPackageBase
+public sealed class GpioFamily : FamilyPackageBase
 {
-    public const string DevicesBudgetKey = "devices";
-
     public const uint CapInput = 1u << 0;
     public const uint CapOutput = 1u << 1;
     public const uint CapIrq = 1u << 2;
@@ -113,8 +111,6 @@ public sealed class GpioFamily : DeviceCountFamilyPackageBase
 
     public override string CFamilyEnumMacro => "OS_FAMILY_GPIO";
 
-    protected override string DisplayName => "GPIO";
-
     public override string? ResetFunction => "os_gpio_family_reset";
 
     public override int TeardownOrder => 10;
@@ -139,7 +135,6 @@ public sealed class GpioFamily : DeviceCountFamilyPackageBase
 
     public static DriverSupport Support(
         DriverRef driver,
-        uint maxDevices = 1,
         [CallerFilePath] string file = "",
         [CallerMemberName] string member = "")
     {
@@ -151,17 +146,8 @@ public sealed class GpioFamily : DeviceCountFamilyPackageBase
                 nameof(driver));
         }
 
-        return new DriverSupport(driver, maxDevices, null, null, new SourceRef(file, member));
+        return new DriverSupport(driver, null, new SourceRef(file, member));
     }
-
-    public static FamilyCapacity Max(
-        uint devices,
-        [CallerFilePath] string file = "",
-        [CallerMemberName] string member = "") =>
-        new(
-            Ref,
-            new Dictionary<string, uint>(StringComparer.Ordinal) { [DevicesBudgetKey] = devices },
-            new SourceRef(file, member));
 
     public static bool IsGpioFamily(FamilyRef? f) =>
         IsFamilyName(f, "gpio");

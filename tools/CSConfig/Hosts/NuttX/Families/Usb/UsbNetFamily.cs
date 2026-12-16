@@ -4,11 +4,8 @@ using CSConfig.Hardware;
 
 namespace CSConfig.NuttX.Families.Usb;
 
-public sealed class UsbNetFamily : StoragePoolFamilyPackageBase
+public sealed class UsbNetFamily : FamilyPackageBase
 {
-    public const string DevicesBudgetKey = "devices";
-    public const string StorageBytesBudgetKey = "storageBytes";
-
     public const uint MinNtbBytes = 2048u;
     public const uint MaxNtbBytes = 65535u;
     public const uint DefaultNtbInMaxBytes = 2048u;
@@ -19,9 +16,6 @@ public sealed class UsbNetFamily : StoragePoolFamilyPackageBase
 
     public static uint ComputeNotifyBufBytes(uint cacheLineBytes) =>
         Math.Max(MinNotifyBufBytes, Math.Max(ChipCacheGeometry.MinDmaAlignBytes, cacheLineBytes));
-
-    public static uint ComputeDefaultStorageBytesPerDevice(uint cacheLineBytes) =>
-        checked(DefaultNtbInMaxBytes + DefaultNtbOutMaxBytes + ComputeNotifyBufBytes(cacheLineBytes));
 
     private static readonly CType FamilyConfigStructType =
         new("os_usb_net_family_config_t", "<nuttx/typed/backend/usb_net_storage.h>");
@@ -73,20 +67,9 @@ public sealed class UsbNetFamily : StoragePoolFamilyPackageBase
 
     public override string CFamilyEnumMacro => "OS_FAMILY_USB_NET";
 
-    protected override string DisplayName => "USB NET";
-
-    protected override string StorageBudgetKey => StorageBytesBudgetKey;
-
-    protected override string StoragePoolSymbol => "g_os_usb_net_storage_pool";
-
-    protected override string SubsetDeviceNoun => "usb_net function(s)";
-
     public override string? ResetFunction => "os_usb_net_family_reset";
 
     public override int TeardownOrder => 44;
-
-    protected override uint GetDefaultStorageBytesPerDevice(uint effectiveAlign) =>
-        ComputeDefaultStorageBytesPerDevice(effectiveAlign);
 
     public override string? DescribeDevice(IDeviceNode node)
     {
@@ -104,17 +87,13 @@ public sealed class UsbNetFamily : StoragePoolFamilyPackageBase
     }
 
     public static DriverSupport Support(
-        uint maxDevices = 1,
-        uint? storageBytes = null,
         IReadOnlyList<string>? extraConfigSymbols = null,
         [CallerFilePath] string file = "",
         [CallerMemberName] string member = "") =>
-        Support(BuiltInDriver, maxDevices, storageBytes, extraConfigSymbols, file, member);
+        Support(BuiltInDriver, extraConfigSymbols, file, member);
 
     public static DriverSupport Support(
         DriverRef driver,
-        uint maxDevices = 1,
-        uint? storageBytes = null,
         IReadOnlyList<string>? extraConfigSymbols = null,
         [CallerFilePath] string file = "",
         [CallerMemberName] string member = "")
@@ -127,41 +106,10 @@ public sealed class UsbNetFamily : StoragePoolFamilyPackageBase
                 nameof(driver));
         }
 
-        if (maxDevices == 0u)
-        {
-            throw new ArgumentOutOfRangeException(
-                nameof(maxDevices),
-                maxDevices,
-                "OSCFG_CONFIG_MISSING: maxDevices must be greater than 0.");
-        }
-
-        var budgets = new Dictionary<string, uint>(StringComparer.Ordinal)
-        {
-            [DevicesBudgetKey] = maxDevices
-        };
-        if (storageBytes is uint sb)
-            budgets[StorageBytesBudgetKey] = sb;
-
         return new DriverSupport(
             driver,
-            maxDevices,
-            budgets,
             extraConfigSymbols,
             new SourceRef(file, member));
-    }
-
-    public static FamilyCapacity Max(
-        uint? devices = null,
-        uint? storageBytes = null,
-        [CallerFilePath] string file = "",
-        [CallerMemberName] string member = "")
-    {
-        var limits = new Dictionary<string, uint>(StringComparer.Ordinal);
-        if (devices is uint d)
-            limits[DevicesBudgetKey] = d;
-        if (storageBytes is uint sb)
-            limits[StorageBytesBudgetKey] = sb;
-        return new FamilyCapacity(Ref, limits, new SourceRef(file, member));
     }
 
     public static bool IsUsbNetFamily(FamilyRef? f) =>

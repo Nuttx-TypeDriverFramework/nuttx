@@ -78,7 +78,8 @@ using CSConfig.NuttX.Families;
                fwC.Contains("OS_FAMILY_WDT", StringComparison.Ordinal) &&
                fwC.Contains("OS_FAMILY_FLAG_SESSION_PARKED", StringComparison.Ordinal) &&
                fwC.Contains("os_wdt_family_reset", StringComparison.Ordinal) &&
-               fwC.Contains("g_os_wdt_devs[2u]", StringComparison.Ordinal) &&
+               !fwC.Contains("g_os_wdt_devs", StringComparison.Ordinal) &&
+               fwC.Contains(".dev_stride = (uint32_t)sizeof(os_wdt_dev)", StringComparison.Ordinal) &&
                fwC.Contains("<nuttx/typed/backend/wdt_storage.h>", StringComparison.Ordinal) &&
                fwC.Contains("OS_FIELD(os_wdt_family_config_t, flags, U32)", StringComparison.Ordinal),
             "typed_firmware.c missing expected OS_FAMILY_WDT emission.");
@@ -114,20 +115,22 @@ using CSConfig.NuttX.Families;
     }
 }
 
-// 4. Positive AlsoSupport pre-reservation (no wdt on main board, enabled on derived board)
+// 4. Positive AlsoSupport driver inclusion & dynamic derived scaling without static pools
 {
     var profile = HardwareProfile.From(
         new AlsoSupportWdtMainBoard(),
-        [(new AlsoSupportWdtDerivedBoard(), "devicetree/derived/with_wdt.cs")]);
+        [(new AlsoSupportWdtDerivedBoard(), "devicetree/derived/with_wdt.cs"),
+         (new TwoWdtDerivedFromAlsoSupportBoard(), "devicetree/derived/two_wdt.cs")]);
 
     var temp = Directory.CreateTempSubdirectory("csconfig-wdt-alsosupport-");
     try
     {
         PlatformArtifacts.Write(temp.FullName, profile);
         string fwC = File.ReadAllText(Path.Combine(temp.FullName, "generated", "typed", "typed_firmware.c"));
-        Assert(fwC.Contains("g_os_wdt_devs[1u]", StringComparison.Ordinal) &&
+        Assert(!fwC.Contains("g_os_wdt_devs", StringComparison.Ordinal) &&
+               fwC.Contains("fake_wdt_driver", StringComparison.Ordinal) &&
                profile.ConfigRequirements.Any(r => r.Symbol == "OS_WDT" && r.Required),
-            "AlsoSupport must reserve g_os_wdt_devs[1u] and require OS_WDT.");
+            "AlsoSupport must register fake_wdt_driver dynamically without static pools and require OS_WDT.");
     }
     finally
     {
@@ -142,63 +145,14 @@ using CSConfig.NuttX.Families;
         () => WdtFamily.Support(FakeNonWdtNode.PwmDriver),
         "SupportWrongFamily");
 
-    // 5b. WdtFamily.Support rejects maxDevices == 0
-    AssertThrows<ArgumentOutOfRangeException>(
-        () => WdtFamily.Support(FakeWdtNode.WdtDriver, maxDevices: 0),
-        "SupportZeroDevices");
-
-    // 5c. MergeCapacity rejects AlsoSupport MaxDevices == 0 and uint32 overflow
-    {
-        var ctx = new ValidationContext();
-        var zeroSup = new DriverSupport(FakeWdtNode.WdtDriver, 0u);
-        WdtFamily.Package.MergeCapacity([], [zeroSup], [], ctx);
-        Assert(ctx.Errors.Any(e => e.Category == "OSCFG_CONFIG_MISSING"),
-            "MergeCapacity must reject AlsoSupport with MaxDevices == 0.");
-    }
-    {
-        var ctx = new ValidationContext();
-        var hugeSup1 = new DriverSupport(FakeWdtNode.WdtDriver, uint.MaxValue);
-        var hugeSup2 = new DriverSupport(FakeWdtNode.WdtDriver, 1u);
-        WdtFamily.Package.MergeCapacity([], [hugeSup1, hugeSup2], [], ctx);
-        Assert(ctx.Errors.Any(e => e.Category == "OSCFG_VALUE_RANGE"),
-            "MergeCapacity must guard uint32 overflow.");
-    }
-
-    // 5d. Non-zero reserved flags
+    // 5b. Non-zero reserved flags
     ExpectOscfgError(
         () => HardwareProfile.From(new CustomWdtBoard([new FakeWdtNode("wdt0", flags: 1u)])),
         "OSCFG_VALUE_RANGE",
         "reserved flags",
         "NonZeroFlags");
 
-    // 5e. Explicit capacity smaller than main board usage
-    ExpectOscfgError(
-        () => HardwareProfile.From(new CustomWdtBoard(
-            [new FakeWdtNode("wdt0", instanceId: 0u), new FakeWdtNode("wdt1", instanceId: 1u)],
-            capacities: [WdtFamily.Max(devices: 1)])),
-        "OSCFG_CONFIG_MISSING",
-        "cannot be less than",
-        "CapacityTooSmall");
-
-    // 5f. Unknown capacity budget key
-    ExpectOscfgError(
-        () => HardwareProfile.From(new CustomWdtBoard(
-            [new FakeWdtNode("wdt0")],
-            capacities: [new FamilyCapacity(WdtFamily.Ref, new Dictionary<string, uint> { ["bogus"] = 2u })])),
-        "OSCFG_CONFIG_MISSING",
-        "Unknown Wdt capacity budget key",
-        "UnknownBudgetKey");
-
-    // 5g. Derived board exceeding firmware capacity
-    ExpectOscfgError(
-        () => HardwareProfile.From(
-            new AlsoSupportWdtMainBoard(),
-            [(new TwoWdtDerivedFromAlsoSupportBoard(), "devicetree/derived/two_wdt.cs")]),
-        "OSCFG_CONFIG_MISSING",
-        "exceeding firmware capacity",
-        "DerivedExceedsCapacity");
-
-    // 5h. Duplicate hardware peripheral resource conflict
+    // 5c. Duplicate hardware peripheral resource conflict
     ExpectOscfgError(
         () => HardwareProfile.From(new CustomWdtBoard(
             [new FakeWdtNode("wdt0", instanceId: 0u), new FakeWdtNode("wdt1", instanceId: 0u)])),
@@ -206,7 +160,7 @@ using CSConfig.NuttX.Families;
         "WDT_0",
         "DuplicatePeripheralResource");
 
-    // 5i. Invalid C device identifier name
+    // 5d. Invalid C device identifier name
     ExpectOscfgError(
         () => HardwareProfile.From(new CustomWdtBoard([new FakeWdtNode("0bad-wdt")])),
         "OSCFG_TOPOLOGY",
@@ -410,7 +364,7 @@ sealed class AlsoSupportWdtMainBoard : BoardDefinition
     public override FirmwareDecl Firmware => new()
     {
         Dtb = DtbPartition.Flash(0x080E0000UL, 0x20000UL),
-        AlsoSupport = [WdtFamily.Support(FakeWdtNode.WdtDriver, maxDevices: 1)],
+        AlsoSupport = [WdtFamily.Support(FakeWdtNode.WdtDriver)],
         OptionalAliases = [("wdt", WdtFamily.Ref)]
     };
 }
@@ -431,16 +385,13 @@ sealed class TwoWdtDerivedFromAlsoSupportBoard : DerivedBoard<AlsoSupportWdtMain
     public override Aliases Aliases => [Alias.Bind("wdt", "wdt0")];
 }
 
-sealed class CustomWdtBoard(
-    IReadOnlyList<IDeviceNode> devices,
-    IReadOnlyList<FamilyCapacity>? capacities = null) : BoardDefinition
+sealed class CustomWdtBoard(IReadOnlyList<IDeviceNode> devices) : BoardDefinition
 {
     public override IChip Chip => FakeWdtChip.Instance;
     public override IClockPlan Clock => new FakeWdtClockPlan();
     public override IEnumerable<IDeviceNode> Devices => devices;
     public override FirmwareDecl Firmware => new()
     {
-        Dtb = DtbPartition.Flash(0x080E0000UL, 0x20000UL),
-        Capacity = capacities ?? []
+        Dtb = DtbPartition.Flash(0x080E0000UL, 0x20000UL)
     };
 }

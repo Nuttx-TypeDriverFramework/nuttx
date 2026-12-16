@@ -24,10 +24,8 @@ public interface ISpiDeviceNode : IDeviceNode
 {
 }
 
-public sealed class SpiFamily : DeviceCountFamilyPackageBase
+public sealed class SpiFamily : FamilyPackageBase
 {
-    public const string DevicesBudgetKey = "devices";
-
     private static readonly CType FamilyConfigStructType =
         new("os_spi_family_config_t", "<nuttx/typed/backend/spi.h>");
 
@@ -56,10 +54,6 @@ public sealed class SpiFamily : DeviceCountFamilyPackageBase
 
     public override string CFamilyEnumMacro => "OS_FAMILY_SPI";
 
-    protected override string DisplayName => "SPI";
-
-    protected override string SubsetDeviceNoun => "SPI bus device(s)";
-
     public override bool IsSessionParked => true;
 
     public override string? ResetFunction => "os_spi_family_reset";
@@ -73,7 +67,6 @@ public sealed class SpiFamily : DeviceCountFamilyPackageBase
 
     public static DriverSupport Support(
         DriverRef driver,
-        uint maxDevices = 1,
         TransportMode transport = TransportMode.Irq,
         [CallerFilePath] string file = "",
         [CallerMemberName] string member = "")
@@ -88,21 +81,10 @@ public sealed class SpiFamily : DeviceCountFamilyPackageBase
 
         return new DriverSupport(
             driver,
-            maxDevices,
-            null,
             transport == TransportMode.Dma ? ["OS_DMA"] : null,
             new SourceRef(file, member),
             [transport]);
     }
-
-    public static FamilyCapacity Max(
-        uint devices,
-        [CallerFilePath] string file = "",
-        [CallerMemberName] string member = "") =>
-        new(
-            Ref,
-            new Dictionary<string, uint>(StringComparer.Ordinal) { [DevicesBudgetKey] = devices },
-            new SourceRef(file, member));
 
     internal static bool IsSpiFamily(FamilyRef? f) =>
         IsFamilyName(f, "spi");

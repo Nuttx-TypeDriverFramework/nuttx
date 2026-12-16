@@ -251,8 +251,6 @@ typedef struct am_mock_hw
 
 static am_mock_hw g_hw0;
 static am_mock_hw g_hw1;
-static os_block_dev g_bdevs[2];
-static os_device_desc g_devs[2];
 static os_alias_entry g_aliases[2];
 static os_platform_boot_desc g_boot_desc;
 
@@ -439,15 +437,12 @@ static const os_family_entry k_fam_tbl[] =
     .family_fields = k_fam_fields,
     .family_field_count = 3u,
     .flags = OS_FAMILY_FLAG_SESSION_PARKED,
-    .dev_pool = (uint8_t *)g_bdevs,
     .dev_stride = (uint32_t)sizeof(os_block_dev),
     .dev_align = (uint32_t)_Alignof(os_block_dev),
-    .dev_capacity = 2u,
     .reset = os_block_family_reset
   }
 };
 
-static _Alignas(8) uint8_t g_cfg_arena[2048];
 static uint8_t g_dtb_buf[4096];
 
 typedef struct fdt_b
@@ -1186,10 +1181,6 @@ int main(void)
   g_boot_desc.driver_count = 1u;
   g_boot_desc.families = k_fam_tbl;
   g_boot_desc.family_count = 1u;
-  g_boot_desc.devices = g_devs;
-  g_boot_desc.device_capacity = 2u;
-  g_boot_desc.config_arena = g_cfg_arena;
-  g_boot_desc.config_arena_bytes = sizeof(g_cfg_arena);
   g_boot_desc.aliases = g_aliases;
   g_boot_desc.alias_count = 2u;
 

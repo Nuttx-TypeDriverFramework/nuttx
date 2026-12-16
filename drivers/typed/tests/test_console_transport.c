@@ -329,17 +329,13 @@ struct dummy_hw_cfg
   uint8_t reserved;
 };
 
-static os_device_desc g_devs[6];
-static os_resource g_res_pool[16];
 static os_alias_entry g_aliases[6];
-static _Alignas(8) uint8_t g_cfg_arena[2048];
 
 /* =========================================================================
  * Test 1: Real console.c + Real g_os_uart_console_ops
  * ========================================================================= */
 
 static _Alignas(32) uint8_t g_uart_rx_ring[256];
-static os_uart_dev g_uart_devs[1];
 static os_uart_family_config_t g_uart_fcfg;
 
 typedef struct mock_uart_hw
@@ -521,10 +517,8 @@ static const os_family_entry g_mock_uart_fams[] =
     .family_fields = NULL,
     .family_field_count = 0u,
     .flags = OS_FAMILY_FLAG_SESSION_PARKED | OS_FAMILY_FLAG_CONSOLE_CAPABLE,
-    .dev_pool = (uint8_t *)g_uart_devs,
     .dev_stride = (uint32_t)sizeof(os_uart_dev),
     .dev_align = (uint32_t)_Alignof(os_uart_dev),
-    .dev_capacity = 1u,
     .reset = os_uart_family_reset,
     .console_ops = &g_os_uart_console_ops
   }
@@ -615,8 +609,6 @@ static int boot_mock_uart_console(const char *board_name,
   dtb_len = fb_finish(&g_fb, g_fdt_blob, (uint32_t)sizeof(g_fdt_blob));
   TEST_CHECK(dtb_len > 0u);
 
-  memset(g_devs, 0, sizeof(g_devs));
-  memset(g_res_pool, 0, sizeof(g_res_pool));
   memset(&bd, 0, sizeof(bd));
   bd.drivers = drvs;
   bd.driver_count = 1u;
@@ -624,10 +616,6 @@ static int boot_mock_uart_console(const char *board_name,
   bd.provider_count = 1u;
   bd.families = g_mock_uart_fams;
   bd.family_count = 1u;
-  bd.devices = g_devs;
-  bd.device_capacity = 6u;
-  bd.resource_pool = g_res_pool;
-  bd.resource_capacity = 16u;
   if (with_debug_alias)
     {
       memset(g_aliases, 0, sizeof(g_aliases));
@@ -636,8 +624,6 @@ static int boot_mock_uart_console(const char *board_name,
       bd.aliases = g_aliases;
       bd.alias_count = 1u;
     }
-  bd.config_arena = g_cfg_arena;
-  bd.config_arena_bytes = sizeof(g_cfg_arena);
 
   os_platform_set_console_boot_clock_hold(true);
   res = os_platform_boot(g_fdt_blob, dtb_len, &bd);
@@ -956,7 +942,6 @@ static DWORD WINAPI delayed_rx_push_thread(LPVOID param)
 
 static int test_console_over_mock_non_uart_ops(void)
 {
-  static uint32_t s_fake_usb_serial_inst[1];
   static const os_driver_entry drvs[] =
   {
     { .compatible = "test,mock-cdc", .driver = &g_mock_noop_drv, .family = OS_FAMILY_USB_SERIAL }
@@ -975,10 +960,8 @@ static int test_console_over_mock_non_uart_ops(void)
       .family_fields = NULL,
       .family_field_count = 0u,
       .flags = OS_FAMILY_FLAG_SESSION_PARKED | OS_FAMILY_FLAG_CONSOLE_CAPABLE,
-      .dev_pool = (uint8_t *)s_fake_usb_serial_inst,
       .dev_stride = (uint32_t)sizeof(uint32_t),
       .dev_align = (uint32_t)_Alignof(uint32_t),
-      .dev_capacity = 1u,
       .console_ops = &g_mock_non_uart_ops
     }
   };
@@ -1039,8 +1022,6 @@ static int test_console_over_mock_non_uart_ops(void)
   dtb_len = fb_finish(&g_fb, g_fdt_blob, (uint32_t)sizeof(g_fdt_blob));
   TEST_CHECK(dtb_len > 0u);
 
-  memset(g_devs, 0, sizeof(g_devs));
-  memset(g_res_pool, 0, sizeof(g_res_pool));
   memset(&bd, 0, sizeof(bd));
   bd.drivers = drvs;
   bd.driver_count = 1u;
@@ -1048,12 +1029,6 @@ static int test_console_over_mock_non_uart_ops(void)
   bd.provider_count = 1u;
   bd.families = fams;
   bd.family_count = 1u;
-  bd.devices = g_devs;
-  bd.device_capacity = 6u;
-  bd.resource_pool = g_res_pool;
-  bd.resource_capacity = 16u;
-  bd.config_arena = g_cfg_arena;
-  bd.config_arena_bytes = sizeof(g_cfg_arena);
 
   /* Boot clock hold must work for ANY session-parked chosen.console (no UART!) */
   os_platform_set_console_boot_clock_hold(true);
@@ -1151,8 +1126,6 @@ static _Alignas(32) uint8_t g_usb_ser_rx_pkt[64];
 static _Alignas(32) uint8_t g_usb_ser_tx_buf[256];
 static os_usb_dev_family_config_t g_usb_dev_fcfg;
 static os_usb_serial_family_config_t g_usb_ser_fcfg;
-static os_usb_dev_instance g_usb_dev_inst[1];
-static os_usb_serial_instance g_usb_ser_inst[1];
 
 static const uint8_t k_usb_dev_desc[18] =
 {
@@ -1400,10 +1373,8 @@ static int test_console_over_real_usb_serial_ops(void)
       .family_fields = NULL,
       .family_field_count = 0u,
       .flags = 0u,
-      .dev_pool = (uint8_t *)g_usb_dev_inst,
       .dev_stride = (uint32_t)sizeof(os_usb_dev_instance),
       .dev_align = (uint32_t)_Alignof(os_usb_dev_instance),
-      .dev_capacity = 1u,
       .reset = os_usb_dev_family_reset,
       .console_ops = NULL
     },
@@ -1415,10 +1386,8 @@ static int test_console_over_real_usb_serial_ops(void)
       .family_fields = NULL,
       .family_field_count = 0u,
       .flags = OS_FAMILY_FLAG_CONSOLE_CAPABLE,
-      .dev_pool = (uint8_t *)g_usb_ser_inst,
       .dev_stride = (uint32_t)sizeof(os_usb_serial_instance),
       .dev_align = (uint32_t)_Alignof(os_usb_serial_instance),
-      .dev_capacity = 1u,
       .reset = os_usb_serial_family_reset,
       .console_ops = &g_os_usb_serial_console_ops
     }
@@ -1523,19 +1492,11 @@ static int test_console_over_real_usb_serial_ops(void)
   dtb_len = fb_finish(&g_fb, g_fdt_blob, (uint32_t)sizeof(g_fdt_blob));
   TEST_CHECK(dtb_len > 0u);
 
-  memset(g_devs, 0, sizeof(g_devs));
-  memset(g_res_pool, 0, sizeof(g_res_pool));
   memset(&bd, 0, sizeof(bd));
   bd.drivers = drvs;
   bd.driver_count = 2u;
   bd.families = fams;
   bd.family_count = 2u;
-  bd.devices = g_devs;
-  bd.device_capacity = 6u;
-  bd.resource_pool = g_res_pool;
-  bd.resource_capacity = 16u;
-  bd.config_arena = g_cfg_arena;
-  bd.config_arena_bytes = sizeof(g_cfg_arena);
 
   res = os_platform_boot(g_fdt_blob, dtb_len, &bd);
   TEST_CHECK(res.code == OS_OK);
@@ -1643,7 +1604,6 @@ static int test_console_over_real_usb_serial_ops(void)
 
 static int test_dtb_decode_console_capability_gate(void)
 {
-  static uint32_t s_spi_inst[1];
   static const os_driver_entry drvs[] =
   {
     { .compatible = "test,spi", .driver = &g_mock_noop_drv, .family = OS_FAMILY_SPI }
@@ -1656,10 +1616,8 @@ static int test_dtb_decode_console_capability_gate(void)
       .family_config_size = 0u,
       .family_config_align = 1u,
       .flags = OS_FAMILY_FLAG_SESSION_PARKED,
-      .dev_pool = (uint8_t *)s_spi_inst,
       .dev_stride = (uint32_t)sizeof(uint32_t),
       .dev_align = (uint32_t)_Alignof(uint32_t),
-      .dev_capacity = 1u,
       .console_ops = NULL
     }
   };
@@ -1671,10 +1629,8 @@ static int test_dtb_decode_console_capability_gate(void)
       .family_config_size = 0u,
       .family_config_align = 1u,
       .flags = OS_FAMILY_FLAG_SESSION_PARKED | OS_FAMILY_FLAG_CONSOLE_CAPABLE,
-      .dev_pool = (uint8_t *)s_spi_inst,
       .dev_stride = (uint32_t)sizeof(uint32_t),
       .dev_align = (uint32_t)_Alignof(uint32_t),
-      .dev_capacity = 1u,
       .console_ops = NULL
     }
   };
@@ -1711,26 +1667,17 @@ static int test_dtb_decode_console_capability_gate(void)
 
   /* Case A: family without OS_FAMILY_FLAG_CONSOLE_CAPABLE */
   os_platform_reset();
-  memset(g_devs, 0, sizeof(g_devs));
-  memset(g_res_pool, 0, sizeof(g_res_pool));
   memset(&bd, 0, sizeof(bd));
   bd.drivers = drvs;
   bd.driver_count = 1u;
   bd.families = fam_no_flag;
   bd.family_count = 1u;
-  bd.devices = g_devs;
-  bd.device_capacity = 6u;
-  bd.resource_pool = g_res_pool;
-  bd.resource_capacity = 16u;
-  bd.config_arena = g_cfg_arena;
-  bd.config_arena_bytes = sizeof(g_cfg_arena);
 
   res = os_platform_boot(g_fdt_blob, dtb_len, &bd);
   TEST_CHECK(res.code == OS_TYPE_MISMATCH);
 
   /* Case B: flag set, but console_ops is NULL */
   os_platform_reset();
-  memset(g_devs, 0, sizeof(g_devs));
   bd.families = fam_null_ops;
   res = os_platform_boot(g_fdt_blob, dtb_len, &bd);
   TEST_CHECK(res.code == OS_TYPE_MISMATCH);
@@ -1841,8 +1788,6 @@ static int test_external_device_alias_resolution(void)
   dtb_len = fb_finish(&g_fb, g_fdt_blob, (uint32_t)sizeof(g_fdt_blob));
   TEST_CHECK(dtb_len > 0u);
 
-  memset(g_devs, 0, sizeof(g_devs));
-  memset(g_res_pool, 0, sizeof(g_res_pool));
   memset(g_aliases, 0, sizeof(g_aliases));
   g_aliases[0].alias = "touch0";
   g_aliases[0].family = OS_FAMILY_NONE;
@@ -1860,14 +1805,8 @@ static int test_external_device_alias_resolution(void)
   memset(&bd, 0, sizeof(bd));
   bd.drivers = drvs;
   bd.driver_count = 3u;
-  bd.devices = g_devs;
-  bd.device_capacity = 6u;
-  bd.resource_pool = g_res_pool;
-  bd.resource_capacity = 16u;
   bd.aliases = g_aliases;
   bd.alias_count = 4u;
-  bd.config_arena = g_cfg_arena;
-  bd.config_arena_bytes = sizeof(g_cfg_arena);
 
   res = os_platform_boot(g_fdt_blob, dtb_len, &bd);
   TEST_CHECK(res.code == OS_OK);
@@ -2660,7 +2599,6 @@ static const os_console_transport_ops g_w6_ops =
 
 static int w6_boot_console(bool hold_clk, bool do_late_init)
 {
-  static uint32_t s_w6_inst[1];
   static const os_driver_entry drvs[] =
   {
     { .compatible = "test,w6-con", .driver = &g_mock_noop_drv, .family = OS_FAMILY_USB_SERIAL }
@@ -2677,10 +2615,8 @@ static int w6_boot_console(bool hold_clk, bool do_late_init)
       .family_config_size = 0u,
       .family_config_align = 1u,
       .flags = OS_FAMILY_FLAG_SESSION_PARKED | OS_FAMILY_FLAG_CONSOLE_CAPABLE,
-      .dev_pool = (uint8_t *)s_w6_inst,
       .dev_stride = (uint32_t)sizeof(uint32_t),
       .dev_align = (uint32_t)_Alignof(uint32_t),
-      .dev_capacity = 1u,
       .console_ops = &g_w6_ops
     }
   };
@@ -2736,8 +2672,6 @@ static int w6_boot_console(bool hold_clk, bool do_late_init)
   dtb_len = fb_finish(&g_fb, g_fdt_blob, (uint32_t)sizeof(g_fdt_blob));
   TEST_CHECK(dtb_len > 0u);
 
-  memset(g_devs, 0, sizeof(g_devs));
-  memset(g_res_pool, 0, sizeof(g_res_pool));
   memset(&bd, 0, sizeof(bd));
   bd.drivers = drvs;
   bd.driver_count = 1u;
@@ -2745,12 +2679,6 @@ static int w6_boot_console(bool hold_clk, bool do_late_init)
   bd.provider_count = 1u;
   bd.families = fams;
   bd.family_count = 1u;
-  bd.devices = g_devs;
-  bd.device_capacity = 6u;
-  bd.resource_pool = g_res_pool;
-  bd.resource_capacity = 16u;
-  bd.config_arena = g_cfg_arena;
-  bd.config_arena_bytes = sizeof(g_cfg_arena);
 
   os_platform_set_console_boot_clock_hold(hold_clk);
   res = os_platform_boot(g_fdt_blob, dtb_len, &bd);

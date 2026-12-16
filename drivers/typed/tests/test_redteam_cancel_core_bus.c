@@ -2397,7 +2397,6 @@ static uint32_t rt_fb_finish(rt_fdt_builder *fb, uint8_t *out, uint32_t cap)
 }
 
 static rt_blk_hw g_msc_blk_hw;
-static os_block_dev g_msc_blk_dev;
 static os_block_family_config_t g_msc_blk_fcfg;
 
 static os_result rt_msc_blk_probe(const os_device_desc *dev)
@@ -2719,14 +2718,10 @@ static int test_usb_families_reset_and_msc_cancel(void)
         .family_config_align = 1u,
         .flags = OS_FAMILY_FLAG_SESSION_PARKED,
         .dev_align = (uint32_t)_Alignof(os_block_dev),
-        .dev_pool = (uint8_t *)&g_msc_blk_dev,
         .dev_stride = (uint32_t)sizeof(os_block_dev),
-        .dev_capacity = 1u,
         .reset = os_block_family_reset
       }
     };
-    static os_device_desc plat_devs[2];
-    static _Alignas(8) uint8_t cfg_arena[512];
     static uint8_t dtb_buf[1536];
     rt_fdt_builder fb;
     os_platform_boot_desc bd;
@@ -2738,7 +2733,6 @@ static int test_usb_families_reset_and_msc_cancel(void)
     os_block_family_reset();
     host_fs_reset_blockdrivers();
     memset(&g_msc_blk_hw, 0, sizeof(g_msc_blk_hw));
-    memset(&g_msc_blk_dev, 0, sizeof(g_msc_blk_dev));
     memset(&g_msc_blk_fcfg, 0, sizeof(g_msc_blk_fcfg));
     g_msc_blk_fcfg.vfs_path = "/dev/mscblk0";
     g_msc_blk_fcfg.max_hz = 25000000u;
@@ -2778,16 +2772,11 @@ static int test_usb_families_reset_and_msc_cancel(void)
     dtb_len = rt_fb_finish(&fb, dtb_buf, (uint32_t)sizeof(dtb_buf));
     TEST_CHECK(dtb_len > 0u);
 
-    memset(plat_devs, 0, sizeof(plat_devs));
     memset(&bd, 0, sizeof(bd));
     bd.drivers = drvs;
     bd.driver_count = 1u;
     bd.families = fams;
     bd.family_count = 1u;
-    bd.devices = plat_devs;
-    bd.device_capacity = 2u;
-    bd.config_arena = cfg_arena;
-    bd.config_arena_bytes = sizeof(cfg_arena);
     TEST_CHECK(os_platform_boot(dtb_buf, dtb_len, &bd).code == OS_OK);
 
     memset(&msc_inst, 0, sizeof(msc_inst));

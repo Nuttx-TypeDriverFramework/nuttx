@@ -187,7 +187,7 @@ var h723 = STM32H723ZGT6.Chip;
         Check(qspiRes.EnumerateObject().Count() == 3,
             "qspi0 IRQ mode must emit 3 resources (QUADSPI RCC + 10-pin GPIO + IRQ92).");
 
-        Check(fwC.Contains("static stm32h7_qspi_flash_priv_storage g_os_drv_priv_stm32h7_qspi_flash_driver[1u];", StringComparison.Ordinal) &&
+        Check(!fwC.Contains("g_os_drv_priv_", StringComparison.Ordinal) &&
               fwC.Contains("&stm32h7_qspi_flash_driver", StringComparison.Ordinal) &&
               fwC.Contains(".ospi_source = STM32H7_OSPI_CLK_PLL2R", StringComparison.Ordinal) &&
               fwC.Contains("QSPI_R_BASE", StringComparison.Ordinal) &&

@@ -8,25 +8,17 @@ internal static class RegistryTableEmitter
 {
     public static void EmitFamilies(CSourceWriter w, FirmwareEmitContext ctx, DecodeTableRefs tableRefs)
     {
-        w.SectionBanner(5, "Peripheral Family Registry");
+        w.SectionBanner(4, "Peripheral Family Registry");
         if (ctx.OrderedFamilies.Count == 0)
             return;
 
-        var devicePoolByFamily = ctx.StorageLayout.DevicePoolsByFamily;
         w.Line("static const os_family_entry g_os_families[] =");
         w.Line("{");
         for (int i = 0; i < ctx.OrderedFamilies.Count; i++)
         {
             var fam = ctx.OrderedFamilies[i];
             var (famTbl, famCount) = tableRefs.FamilyTableRefs[fam];
-            string devPoolExpr = "NULL";
             string devStrideExpr = $"(uint32_t)sizeof({fam.DeviceType.Name})";
-            string devCapExpr = "0u";
-            if (devicePoolByFamily.TryGetValue(fam, out var devPool))
-            {
-                devPoolExpr = $"(uint8_t *){devPool.Symbol}";
-                devCapExpr = $"{devPool.Count}u";
-            }
 
             var flagList = new List<string>(2);
             if (NuttXFamilyRegistry.IsSessionParked(fam.Name))
@@ -44,9 +36,7 @@ internal static class RegistryTableEmitter
             w.Line($"    .family_field_count = {famCount},");
             w.Line($"    .flags = {flagsExpr},");
             w.Line($"    .dev_align = (uint32_t)_Alignof({fam.DeviceType.Name}),");
-            w.Line($"    .dev_pool = {devPoolExpr},");
             w.Line($"    .dev_stride = {devStrideExpr},");
-            w.Line($"    .dev_capacity = {devCapExpr},");
             w.Line($"    .reset = {NuttXFamilyRegistry.MapResetFunction(fam.Name)},");
             w.Line($"    .post_boot = {NuttXFamilyRegistry.MapPostBootFunction(fam.Name)},");
             w.Line($"    .console_ops = {NuttXFamilyRegistry.MapConsoleOps(fam.Name)},");
@@ -59,7 +49,7 @@ internal static class RegistryTableEmitter
 
     public static void EmitMemoryWindowsAndOnChipHeaps(CSourceWriter w, FirmwareEmitContext ctx)
     {
-        w.SectionBanner(6, "Memory Windows & Post-Link On-Chip Heap Table");
+        w.SectionBanner(5, "Memory Windows & Post-Link On-Chip Heap Table");
 
         if (ctx.OrderedMemoryWindows.Count > 0)
         {
@@ -117,11 +107,10 @@ internal static class RegistryTableEmitter
 
     public static void EmitDriversAndProviders(CSourceWriter w, FirmwareEmitContext ctx, DecodeTableRefs tableRefs)
     {
-        w.SectionBanner(7, "Driver Private Pools, Driver & Provider Registries");
+        w.SectionBanner(6, "Driver & Provider Registries");
 
         if (ctx.SortedDrivers.Count > 0)
         {
-            var emittedPrivPools = StaticPoolEmitter.EmitDriverPrivatePools(w, ctx);
             w.Line("static const os_driver_entry g_os_drivers[] =");
             w.Line("{");
             for (int i = 0; i < ctx.SortedDrivers.Count; i++)
@@ -134,18 +123,6 @@ internal static class RegistryTableEmitter
                 w.Line($"    .driver = &{drv.Symbol},");
                 w.Line($"    .hw_fields = {hwTbl},");
                 w.Line($"    .hw_field_count = {hwCount},");
-                if (emittedPrivPools.TryGetValue(drv, out var privPool))
-                {
-                    w.Line($"    .priv_pool = (uint8_t *){privPool.PoolSymbol},");
-                    w.Line($"    .priv_pool_cap = {privPool.Cap}u,");
-                    w.Line($"    .priv_stride = (uint32_t)sizeof({privPool.PrivType.Name}),");
-                }
-                else
-                {
-                    w.Line("    .priv_pool = NULL,");
-                    w.Line("    .priv_pool_cap = 0u,");
-                    w.Line("    .priv_stride = 0u,");
-                }
                 w.Line($"    .family = {famMacro}");
                 w.Line(i + 1 < ctx.SortedDrivers.Count ? "  }," : "  }");
             }
@@ -175,7 +152,7 @@ internal static class RegistryTableEmitter
 
     public static void EmitAliases(CSourceWriter w, FirmwareEmitContext ctx)
     {
-        w.SectionBanner(8, "Public Alias Objects & Binding Table");
+        w.SectionBanner(7, "Public Alias Objects & Binding Table");
         if (ctx.Aliases.Count == 0)
             return;
 
@@ -248,7 +225,7 @@ internal static class RegistryTableEmitter
 
     public static void EmitFirmwareObjects(CSourceWriter w, FirmwareEmitContext ctx)
     {
-        w.SectionBanner(9, "Compiled SoC Firmware Objects");
+        w.SectionBanner(8, "Compiled SoC Firmware Objects");
         foreach (var obj in ctx.FirmwareObjects)
         {
             w.Line($"const {obj.Value.Type.Name} {obj.Symbol} =");
@@ -260,7 +237,7 @@ internal static class RegistryTableEmitter
 
     public static void EmitBootDescriptor(CSourceWriter w, FirmwareEmitContext ctx, uint mainDtbSize)
     {
-        w.SectionBanner(10, "Root Platform Boot Descriptor");
+        w.SectionBanner(9, "Root Platform Boot Descriptor");
         w.Line($"extern const uint8_t g_os_default_dtb[{mainDtbSize}u];");
         w.Line();
         w.Line("const os_platform_boot_desc g_os_platform_boot_desc =");
@@ -268,12 +245,8 @@ internal static class RegistryTableEmitter
         EmitTablePtrAndCount(w, "drivers", "driver_count", "g_os_drivers", ctx.SortedDrivers.Count > 0);
         EmitTablePtrAndCount(w, "providers", "provider_count", "g_os_providers", ctx.SortedProviders.Count > 0);
         EmitTablePtrAndCount(w, "families", "family_count", "g_os_families", ctx.OrderedFamilies.Count > 0);
-        EmitTablePtrAndCount(w, "storage_pools", "storage_pool_count", "g_os_storage_pools", ctx.StorageLayout.GlobalStoragePools.Count > 0);
         EmitTablePtrAndCount(w, "memory_windows", "memory_window_count", "g_os_memory_windows", ctx.OrderedMemoryWindows.Count > 0);
         w.Line("  .onchip_heaps = &g_os_onchip_heaps.hdr,");
-        EmitCapacityPool(w, "devices", "device_capacity", "g_os_device_descs", ctx.DeviceCapacity);
-        EmitCapacityPool(w, "resource_pool", "resource_capacity", "g_os_resource_pool", ctx.ResourceCapacity);
-        EmitCapacityPool(w, "config_arena", "config_arena_bytes", "g_os_config_arena", ctx.ConfigArenaBytes);
         EmitTablePtrAndCount(w, "aliases", "alias_count", "g_os_aliases", ctx.Aliases.Count > 0);
         w.Line($"  .system_clock_hz = {CValueEmitter.EmitInitializer(new CInt(ctx.Main.Clock.SystemClockHz, CIntKind.U64))},");
         w.Line("  .default_dtb = g_os_default_dtb,");
@@ -295,20 +268,6 @@ internal static class RegistryTableEmitter
         {
             w.Line($"  .{ptrField} = NULL,");
             w.Line($"  .{countField} = 0u,");
-        }
-    }
-
-    private static void EmitCapacityPool(CSourceWriter w, string ptrField, string capField, string sym, uint cap)
-    {
-        if (cap > 0u)
-        {
-            w.Line($"  .{ptrField} = {sym},");
-            w.Line($"  .{capField} = {cap}u,");
-        }
-        else
-        {
-            w.Line($"  .{ptrField} = NULL,");
-            w.Line($"  .{capField} = 0u,");
         }
     }
 

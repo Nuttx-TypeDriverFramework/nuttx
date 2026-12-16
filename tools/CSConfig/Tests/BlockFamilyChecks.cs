@@ -124,7 +124,7 @@ static void ExpectOscfgError(Action action, string expectedCategory, string expe
     Assert(((IExtraConfigNode)irqSlot).ExtraConfigSymbols.SequenceEqual(["OS_SDMMC"], StringComparer.Ordinal) &&
            !((IDmaTransportNode)irqSlot).UsesDmaTransport,
         "FakeSdmmcSlotNode(Irq) must expose [OS_SDMMC] and UsesDmaTransport=false.");
-    // D7 & D8: 128-byte D-cache-line BlockFamily bounce pool alignment & DeviceCount/StoragePool base consistency
+    // D7 & D8: 128-byte D-cache-line BlockFamily bounce storage alignment & FamilyPackageBase uniformity
     {
         var chip128 = Fake128BCacheBlockChip.Instance;
         var sd128 = new FakeSdmmcSlotNode("sd128", chip128, transport: TransportMode.Dma, bounceSectors: 8u);
@@ -132,42 +132,24 @@ static void ExpectOscfgError(Action action, string expectedCategory, string expe
                sd128.Storage.Single().Align == 128u,
             $"128B D-cache BlockNodeBase must resolve EffectiveCacheLineBytes=128 and Storage.Align=128 (got {sd128.EffectiveCacheLineBytes}, {sd128.Storage.Single().Align}).");
 
-        var cap128 = new Dictionary<string, uint> { [BlockFamily.DevicesBudgetKey] = 1u, [BlockFamily.BounceBytesBudgetKey] = 4096u };
-        var pools128 = BlockFamily.Package.BuildStoragePools(cap128, [sd128], cacheLineBytes: 128u);
-        Assert(pools128.Count == 2 &&
-               pools128[1].Symbol == "g_os_block_bounce_pool" &&
-               pools128[1].Align == 128u,
-            $"128B D-cache BlockFamily.BuildStoragePools must emit Align==128u (got {pools128[1].Align}).");
-
         var profile128 = HardwareProfile.From(new SingleDeviceTestBoard(chip128, sd128));
         string fw128 = TypedFirmwareEmitter.Emit(profile128, 1024u);
-        Assert(fw128.Contains("_Alignas(128u) static uint8_t g_os_block_bounce_pool[4096u];", StringComparison.Ordinal),
-            $"128B D-cache firmware must emit _Alignas(128u) g_os_block_bounce_pool[4096u]:\n{fw128}");
+        Assert(!fw128.Contains("g_os_block_bounce_pool", StringComparison.Ordinal) &&
+               !fw128.Contains("g_os_block_devs", StringComparison.Ordinal) &&
+               fw128.Contains(".dev_stride = (uint32_t)sizeof(os_block_dev)", StringComparison.Ordinal),
+            $"128B D-cache firmware must register block family dynamically without static pools:\n{fw128}");
+        string spec128 = OnChipHeapSpecEmitter.Emit(profile128);
+        Assert(spec128.Contains("\"align_bytes\": 128", StringComparison.Ordinal),
+            $"128B D-cache onchip_heap_spec.json must carry align_bytes=128:\n{spec128}");
 
-        // D8: Verify every package in NuttXFamilyRegistry.All derives cleanly from the two shared bases
-        int deviceOnlyCount = 0;
-        int storagePoolCount = 0;
+        // D8: Verify every package in NuttXFamilyRegistry.All derives cleanly from FamilyPackageBase
         foreach (var pkg in NuttXFamilyRegistry.All)
         {
-            Assert(pkg is DeviceCountFamilyPackageBase,
-                $"Package '{pkg.Family.Name}' must derive from DeviceCountFamilyPackageBase.");
-            if (pkg is StoragePoolFamilyPackageBase)
-                storagePoolCount++;
-            else
-                deviceOnlyCount++;
-
-            Assert(pkg.BuildStoragePools(new Dictionary<string, uint> { ["devices"] = 0u }, []).Count == 0,
-                $"Package '{pkg.Family.Name}' must emit 0 pools when devices == 0.");
-            var oneDevPools = pkg.BuildStoragePools(new Dictionary<string, uint> { ["devices"] = 1u }, []);
-            Assert(oneDevPools.Count == 1 &&
-                   oneDevPools[0].IsDevicePool &&
-                   oneDevPools[0].Symbol == $"g_os_{pkg.Family.Name}_devs" &&
-                   oneDevPools[0].FamilyName == pkg.Family.Name &&
-                   oneDevPools[0].CFamilyEnumMacro == pkg.CFamilyEnumMacro,
-                $"Package '{pkg.Family.Name}' device pool metadata mismatch.");
+            Assert(pkg is FamilyPackageBase,
+                $"Package '{pkg.Family.Name}' must derive from FamilyPackageBase.");
         }
-        Assert(deviceOnlyCount == 15 && storagePoolCount == 11,
-            $"Expected 15 device-only and 11 storage-pool family packages, got {deviceOnlyCount} and {storagePoolCount}.");
+        Assert(NuttXFamilyRegistry.All.Count == 26,
+            $"Expected 26 family packages, got {NuttXFamilyRegistry.All.Count}.");
     }
 }
 
@@ -478,13 +460,14 @@ static void ExpectOscfgError(Action action, string expectedCategory, string expe
         "DTCM",
         "Idma-UnreachableBounceDomain");
 
-    // Reachable RW window "SRAM2", but differs from chip's default .bss ram_base ("AXI_SRAM")!
-    ExpectOscfgError(
-        () => HardwareProfile.From(new SingleDeviceTestBoard(chip, new FakeSdmmcSlotNode(
-            "sd_sram2_mismatch", chip, idmaMasterId: 7u, transport: TransportMode.Dma, bounceSectors: 8u, bounceMemoryDomain: "SRAM2"))),
-        "OSCFG_DMA_DOMAIN",
-        "default .bss RAM window 'AXI_SRAM'",
-        "Idma-BounceDomainMismatchesDefaultBss");
+    // Reachable RW on-chip window "SRAM2" with DMA enabled now SUCCEEDS dynamically and emits window-pinned budget!
+    {
+        var sram2Prof = HardwareProfile.From(new SingleDeviceTestBoard(chip, new FakeSdmmcSlotNode(
+            "sd_sram2_ok", chip, idmaMasterId: 7u, transport: TransportMode.Dma, bounceSectors: 8u, bounceMemoryDomain: "SRAM2")));
+        string sram2Spec = OnChipHeapSpecEmitter.Emit(sram2Prof);
+        Assert(sram2Spec.Contains("\"window\": \"SRAM2\"", StringComparison.Ordinal),
+            "Reachable RW on-chip SRAM2 bounce domain must succeed dynamically and emit window-pinned budget.");
+    }
 
     // Unpinned bounce pool on a chip whose ram_base points to a read-only window!
     ExpectOscfgError(
@@ -494,221 +477,12 @@ static void ExpectOscfgError(Action action, string expectedCategory, string expe
         "is not read-write",
         "Idma-DefaultRamNotReadWrite");
 
-    // 2.11 [B3-2].2 & [B3-3].2: Support / Max / MergeCapacity all branches & 64-bit overflow protection
+    // 2.11 BlockFamily.Support family check
     AssertThrows<ArgumentException>(
         () => BlockFamily.Support(new DriverRef("u_drv", "test,u", "<u.h>", "OS_UART", UartFamily.Ref)),
         "BlockSupport-WrongFamily");
-    AssertThrows<ArgumentOutOfRangeException>(
-        () => SdmmcSlotNodeBase.Support(FakeSdmmcSlotNode.DriverDef, maxDevices: 0u),
-        "SdmmcSupport-ZeroMaxDevices");
-    AssertThrows<ArgumentOutOfRangeException>(
-        () => SdmmcSlotNodeBase.Support(FakeSdmmcSlotNode.DriverDef, maxDevices: 1u, bounceSectors: 10_000_000u),
-        "SdmmcSupport-OverflowBounceSectors");
-    AssertThrows<ArgumentOutOfRangeException>(
-        () => BlockFamily.Max(bounceSectors: 10_000_000u),
-        "BlockMax-OverflowBounceSectors");
-    AssertThrows<ArgumentException>(
-        () => BlockFamily.Max(bounceBytes: 4096u, bounceSectors: 4u),
-        "BlockMax-ConflictingBytesAndSectors");
 
-    // Huge maxDevices: 100_000u via Support must NOT throw System.OverflowException in MergeCapacity!
-    {
-        var largeSupProfile = HardwareProfile.From(new CustomFirmwareBoard(new FirmwareDecl
-        {
-            Dtb = DtbPartition.Flash(0x080E0000, 16 * 1024),
-            AlsoSupport = [SdmmcSlotNodeBase.Support(FakeSdmmcSlotNode.DriverDef, maxDevices: 100_000u, transport: TransportMode.Dma)]
-        }));
-        var largeSupCap = largeSupProfile.GetFamilyCapacity(BlockFamily.Ref);
-        Assert(largeSupCap[BlockFamily.DevicesBudgetKey] == 100_000u &&
-               largeSupCap[BlockFamily.BounceBytesBudgetKey] == 100_000u * 4096u,
-            "maxDevices=100_000u Support must validate without OverflowException.");
-    }
-
-    // Huge bounceSectors inside BoardDefinition.Firmware produces structured OSCFG_DMA_DOMAIN (never OverflowException)
-    ExpectOscfgError(
-        () => HardwareProfile.From(new LazyFirmwareBoard(() => new FirmwareDecl
-        {
-            Dtb = DtbPartition.Flash(0x080E0000, 16 * 1024),
-            AlsoSupport = [SdmmcSlotNodeBase.Support(FakeSdmmcSlotNode.DriverDef, maxDevices: 1u, bounceSectors: 10_000_000u)]
-        })),
-        "OSCFG_DMA_DOMAIN",
-        "exceeds 32-bit pool limit",
-        "Firmware-SupportOverflowStructuredDiag");
-
-    // Raw DriverSupport with MaxDevices=0, mismatched devices budget, non-DMA bounceBytes>0, <1024, unaligned, >128 sectors/dev, unknown key, and 64-bit sum overflow
-    ExpectOscfgError(
-        () => HardwareProfile.From(new CustomFirmwareBoard(new FirmwareDecl
-        {
-            Dtb = DtbPartition.Flash(0x080E0000, 16 * 1024),
-            AlsoSupport = [new DriverSupport(FakeSdmmcSlotNode.DriverDef, MaxDevices: 0u, ExtraConfigSymbols: ["OS_SDMMC"], RequestedTransports: [TransportMode.Irq])]
-        })),
-        "OSCFG_CONFIG_MISSING",
-        "MaxDevices",
-        "AlsoSupport-RawZeroMaxDevices");
-
-    ExpectOscfgError(
-        () => HardwareProfile.From(new CustomFirmwareBoard(new FirmwareDecl
-        {
-            Dtb = DtbPartition.Flash(0x080E0000, 16 * 1024),
-            AlsoSupport = [new DriverSupport(FakeSdmmcSlotNode.DriverDef, MaxDevices: 1u,
-                Budgets: new Dictionary<string, uint> { ["devices"] = 2u, ["bounceBytes"] = 4096u },
-                ExtraConfigSymbols: ["OS_SDMMC", "OS_DMA"], RequestedTransports: [TransportMode.Dma])]
-        })),
-        "OSCFG_CONFIG_MISSING",
-        "must match MaxDevices",
-        "AlsoSupport-MismatchedDevicesBudget");
-
-    ExpectOscfgError(
-        () => HardwareProfile.From(new CustomFirmwareBoard(new FirmwareDecl
-        {
-            Dtb = DtbPartition.Flash(0x080E0000, 16 * 1024),
-            AlsoSupport = [SdmmcSlotNodeBase.Support(FakeSdmmcSlotNode.DriverDef, maxDevices: 1u, transport: TransportMode.Poll, bounceSectors: 8u)]
-        })),
-        "OSCFG_DMA_DOMAIN",
-        "must be 0 when DMA transport is not requested",
-        "AlsoSupport-PollNonZeroBounce");
-
-    ExpectOscfgError(
-        () => HardwareProfile.From(new CustomFirmwareBoard(new FirmwareDecl
-        {
-            Dtb = DtbPartition.Flash(0x080E0000, 16 * 1024),
-            AlsoSupport = [SdmmcSlotNodeBase.Support(FakeSdmmcSlotNode.DriverDef, maxDevices: 1u, transport: TransportMode.Dma, bounceSectors: 1u)]
-        })),
-        "OSCFG_DMA_DOMAIN",
-        ">= 1024 bytes",
-        "AlsoSupport-BounceUnder1024");
-
-    ExpectOscfgError(
-        () => HardwareProfile.From(new CustomFirmwareBoard(new FirmwareDecl
-        {
-            Dtb = DtbPartition.Flash(0x080E0000, 16 * 1024),
-            AlsoSupport = [new DriverSupport(FakeSdmmcSlotNode.DriverDef, MaxDevices: 1u,
-                Budgets: new Dictionary<string, uint> { ["devices"] = 1u, ["bounceBytes"] = 1500u },
-                ExtraConfigSymbols: ["OS_SDMMC", "OS_DMA"], RequestedTransports: [TransportMode.Dma])]
-        })),
-        "OSCFG_DMA_DOMAIN",
-        "integer multiple of 512",
-        "AlsoSupport-BounceUnaligned");
-
-    ExpectOscfgError(
-        () => HardwareProfile.From(new CustomFirmwareBoard(new FirmwareDecl
-        {
-            Dtb = DtbPartition.Flash(0x080E0000, 16 * 1024),
-            AlsoSupport = [SdmmcSlotNodeBase.Support(FakeSdmmcSlotNode.DriverDef, maxDevices: 1u, transport: TransportMode.Dma, bounceSectors: 129u)]
-        })),
-        "OSCFG_DMA_DOMAIN",
-        "exceeds 128 sectors",
-        "AlsoSupport-BounceOver128SectorsPerDev");
-
-    ExpectOscfgError(
-        () => HardwareProfile.From(new CustomFirmwareBoard(new FirmwareDecl
-        {
-            Dtb = DtbPartition.Flash(0x080E0000, 16 * 1024),
-            AlsoSupport = [new DriverSupport(FakeSdmmcSlotNode.DriverDef, MaxDevices: 1u,
-                Budgets: new Dictionary<string, uint> { ["devices"] = 1u, ["bounceBytes"] = 4096u, ["bogus"] = 1u },
-                ExtraConfigSymbols: ["OS_SDMMC", "OS_DMA"], RequestedTransports: [TransportMode.Dma])]
-        })),
-        "OSCFG_CONFIG_MISSING",
-        "Unknown Block AlsoSupport budget key 'bogus'",
-        "AlsoSupport-UnknownBudgetKey");
-
-    ExpectOscfgError(
-        () => HardwareProfile.From(new CustomFirmwareBoard(new FirmwareDecl
-        {
-            Dtb = DtbPartition.Flash(0x080E0000, 16 * 1024),
-            AlsoSupport = [new DriverSupport(FakeSdmmcSlotNode.DriverDef, MaxDevices: 2_000_000u,
-                ExtraConfigSymbols: ["OS_SDMMC", "OS_DMA"], RequestedTransports: [TransportMode.Dma])]
-        })),
-        "OSCFG_DMA_DOMAIN",
-        "exceeds 32-bit",
-        "AlsoSupport-DefaultBounce64BitOverflow");
-
-    ExpectOscfgError(
-        () => HardwareProfile.From(new CustomFirmwareBoard(new FirmwareDecl
-        {
-            Dtb = DtbPartition.Flash(0x080E0000, 16 * 1024),
-            AlsoSupport =
-            [
-                new DriverSupport(FakeSdmmcSlotNode.DriverDef, MaxDevices: uint.MaxValue, ExtraConfigSymbols: ["OS_SDMMC"], RequestedTransports: [TransportMode.Poll]),
-                new DriverSupport(FakeSdmmcSlotNode.DriverDef, MaxDevices: 10u, ExtraConfigSymbols: ["OS_SDMMC"], RequestedTransports: [TransportMode.Poll])
-            ]
-        })),
-        "OSCFG_CONFIG_MISSING",
-        "exceeds 32-bit firmware capacity limit",
-        "AlsoSupport-DevicesSum64BitOverflow");
-
-    // Firmware.Capacity negative branches (devices < minDevices, bounceBytes < 1024, unaligned, < minBounceBytes, unknown key)
-    ExpectOscfgError(
-        () => HardwareProfile.From(new CustomFirmwareBoard(
-            new FirmwareDecl
-            {
-                Dtb = DtbPartition.Flash(0x080E0000, 16 * 1024),
-                Capacity = [BlockFamily.Max(devices: 0u)]
-            },
-            devices: [new FakeSdmmcSlotNode("sd0", chip)])),
-        "OSCFG_CONFIG_MISSING",
-        "cannot be less than main board",
-        "Capacity-DevicesBelowMin");
-
-    ExpectOscfgError(
-        () => HardwareProfile.From(new CustomFirmwareBoard(new FirmwareDecl
-        {
-            Dtb = DtbPartition.Flash(0x080E0000, 16 * 1024),
-            Capacity = [BlockFamily.Max(devices: 1u, bounceBytes: 512u)]
-        })),
-        "OSCFG_DMA_DOMAIN",
-        ">= 1024 bytes",
-        "Capacity-BounceUnder1024");
-
-    ExpectOscfgError(
-        () => HardwareProfile.From(new CustomFirmwareBoard(new FirmwareDecl
-        {
-            Dtb = DtbPartition.Flash(0x080E0000, 16 * 1024),
-            Capacity = [BlockFamily.Max(devices: 1u, bounceBytes: 1537u)]
-        })),
-        "OSCFG_DMA_DOMAIN",
-        "integer multiple of 512",
-        "Capacity-BounceUnaligned");
-
-    ExpectOscfgError(
-        () => HardwareProfile.From(new CustomFirmwareBoard(
-            new FirmwareDecl
-            {
-                Dtb = DtbPartition.Flash(0x080E0000, 16 * 1024),
-                Capacity = [BlockFamily.Max(devices: 1u, bounceBytes: 2048u)]
-            },
-            devices: [new FakeSdmmcSlotNode("sd0", chip, bounceSectors: 8u)])),
-        "OSCFG_CONFIG_MISSING",
-        "cannot be less than main board",
-        "Capacity-BounceBelowMin");
-
-    ExpectOscfgError(
-        () => HardwareProfile.From(new CustomFirmwareBoard(new FirmwareDecl
-        {
-            Dtb = DtbPartition.Flash(0x080E0000, 16 * 1024),
-            Capacity = [new FamilyCapacity(BlockFamily.Ref, new Dictionary<string, uint> { ["badKey"] = 1u })]
-        })),
-        "OSCFG_CONFIG_MISSING",
-        "Unknown Block capacity budget key 'badKey'",
-        "Capacity-UnknownKey");
-
-    ExpectOscfgError(
-        () => HardwareProfile.From(new CustomFirmwareBoard(new FirmwareDecl
-        {
-            Dtb = DtbPartition.Flash(0x080E0000, 16 * 1024),
-            Capacity = [BlockFamily.Max(devices: 0u, bounceSectors: 8u)]
-        })),
-        "OSCFG_CONFIG_MISSING",
-        "0 block devices",
-        "Capacity-OrphanBouncePoolWithZeroDevices");
-
-    Assert(
-        BlockFamily.Package.BuildStoragePools(
-            new Dictionary<string, uint> { ["devices"] = 0u, ["bounceBytes"] = 4096u },
-            []).Count == 0,
-        "BuildStoragePools must emit 0 pools when maxDevices == 0.");
-
-    // 2.12 Derived board negative gates (including [B3-1].1 named MemoryDomain storage-slice simulation!)
+    // 2.12 Derived board negative & dynamic scaling gates
     ExpectOscfgError(
         () => HardwareProfile.From(
             new EmptyMainBoardForDerived(),
@@ -733,66 +507,23 @@ static void ExpectOscfgError(Action action, string expectedCategory, string expe
         "OS_SDMMC",
         "Derived-MissingOsSdmmc");
 
-    ExpectOscfgError(
-        () => HardwareProfile.From(
-            new SmallBounceReservedSdmmcMainBoard(),
-            [(new ExcessBounceDerivedBoard(), "devicetree/derived/excess_bounce.cs")]),
-        "OSCFG_CONFIG_MISSING",
-        "block bounce byte(s)",
-        "Derived-ExceedBounceBytes");
+    // Under dynamic allocation, derived boards scaling bounce size, device count, or named on-chip domain succeed!
+    HardwareProfile.From(
+        new SmallBounceReservedSdmmcMainBoard(),
+        [
+            (new ExcessBounceDerivedBoard(), "devicetree/derived/excess_bounce.cs"),
+            (new ExcessDevicesDerivedBoard(), "devicetree/derived/excess_devices.cs"),
+            (new NamedDomainDerivedOnUnpinnedMainBoard(), "devicetree/derived/named_on_unpinned.cs")
+        ]).Validate();
 
-    ExpectOscfgError(
-        () => HardwareProfile.From(
-            new SmallBounceReservedSdmmcMainBoard(),
-            [(new ExcessDevicesDerivedBoard(), "devicetree/derived/excess_devices.cs")]),
-        "OSCFG_CONFIG_MISSING",
-        "block device(s)",
-        "Derived-ExceedDevices");
+    HardwareProfile.From(
+        new SmallPinnedDomainMainBoard(),
+        [(new OversizedNamedDomainDerivedBoard(), "devicetree/derived/oversized_named_domain.cs")]).Validate();
 
-    // [B3-1].1a: Main board only has unpinned bounce pool, derived board requests BounceMemoryDomain="AXI_SRAM" -> OSCFG_CONFIG_MISSING!
-    ExpectOscfgError(
-        () => HardwareProfile.From(
-            new SmallBounceReservedSdmmcMainBoard(),
-            [(new NamedDomainDerivedOnUnpinnedMainBoard(), "devicetree/derived/named_on_unpinned.cs")]),
-        "OSCFG_CONFIG_MISSING",
-        "memory domain 'AXI_SRAM'",
-        "Derived-NamedDomainMissingInMainPools");
-
-    // [B3-1].1b: Main board has 2048B pinned "AXI_SRAM" pool, derived board requests 4096B pinned "AXI_SRAM" -> OSCFG_CONFIG_MISSING!
-    ExpectOscfgError(
-        () => HardwareProfile.From(
-            new SmallPinnedDomainMainBoard(),
-            [(new OversizedNamedDomainDerivedBoard(), "devicetree/derived/oversized_named_domain.cs")]),
-        "OSCFG_CONFIG_MISSING",
-        "memory domain 'AXI_SRAM'",
-        "Derived-NamedDomainExceedsMainPinnedPool");
-
-    // [B3-R1c]: align > poolAlign non-zero offset worst-case pad red probe:
-    // poolAlign = 32 (FakeBlockChip 32B D-cache), u0 consumes 192B (r = 192 % 32 == 0), u1 requests (bytes = 256, align = 256).
-    // Worst-case pad = 256 - 32 = 224B -> total needed = 192 + 224 + 256 = 672B.
-    // Pool capacity = 448B (192 + 256) or 640B passes AggregateUsage/CheckSubset, MUST be rejected by ValidateStorageSliceAllocation!
-    ExpectOscfgError(
-        () => HardwareProfile.From(new HighAlignWorstPadMainBoard(explicitRxCapBytes: null)),
-        "OSCFG_CONFIG_MISSING",
-        "align=256",
-        "MainBoard-HighAlignWorstPad448");
-
-    ExpectOscfgError(
-        () => HardwareProfile.From(new HighAlignWorstPadMainBoard(explicitRxCapBytes: 640u)),
-        "OSCFG_CONFIG_MISSING",
-        "align=256",
-        "MainBoard-HighAlignWorstPad640");
-
-    ExpectOscfgError(
-        () => HardwareProfile.From(
-            new NormalAlign448MainBoard(),
-            [(new HighAlignWorstPadDerivedBoard(), "devicetree/derived/high_align_pad.cs")]),
-        "OSCFG_CONFIG_MISSING",
-        "align=256",
-        "DerivedBoard-HighAlignWorstPad448");
-
-    // Tightness proof: 672B (192 + 224 + 256) is exact worst-case bound and succeeds!
-    _ = HardwareProfile.From(new HighAlignWorstPadMainBoard(explicitRxCapBytes: 672u));
+    // High-align CRefStorage slices succeed dynamically without static pool padding failures
+    HardwareProfile.From(
+        new NormalAlign448MainBoard(),
+        [(new HighAlignWorstPadDerivedBoard(), "devicetree/derived/high_align_pad.cs")]).Validate();
 
     // 2.13 [EXP-06], [EXP-07], [EXP-08], [EXP-18] Round-1 Expert Audit Regressions
     {
@@ -837,38 +568,10 @@ static void ExpectOscfgError(Action action, string expectedCategory, string expe
             Assert(caught, $"Expected HardwareProfile.From to reject invalid device name '0bad' for {badDev.GetType().Name}.");
         }
 
-        // [EXP-08]: BlockFamily.Max(devices: 3) without explicit bounceBytes/bounceSectors:
-        //   - Scales bounceBytes by DefaultBounceSectors*512 per extra slot when DMA is used;
-        //   - Keeps bounceBytes == 0 when firmware is Poll/Irq-only!
-        var dmaScaledProfile = HardwareProfile.From(new CustomFirmwareBoard(
-            new FirmwareDecl
-            {
-                Dtb = DtbPartition.Flash(0x080E0000, 16 * 1024),
-                Capacity = [BlockFamily.Max(devices: 3u)]
-            },
-            devices: [new FakeSdmmcSlotNode("sd0", FakeBlockChip.Instance, transport: TransportMode.Dma, bounceSectors: 8u)]));
-        var dmaScaledCap = dmaScaledProfile.GetFamilyCapacity(BlockFamily.Ref);
-        Assert(dmaScaledCap[BlockFamily.DevicesBudgetKey] == 3u &&
-               dmaScaledCap[BlockFamily.BounceBytesBudgetKey] == 12_288u,
-            $"[EXP-08] Expected DMA-scaled BlockCapacity {{devices:3, bounceBytes:12288}}, got {dmaScaledCap[BlockFamily.BounceBytesBudgetKey]}.");
-
-        var pollUnscaledProfile = HardwareProfile.From(new CustomFirmwareBoard(
-            new FirmwareDecl
-            {
-                Dtb = DtbPartition.Flash(0x080E0000, 16 * 1024),
-                Capacity = [BlockFamily.Max(devices: 3u)]
-            },
-            devices: [new FakeSdmmcSlotNode("sd0", FakeBlockChip.Instance, transport: TransportMode.Poll)]));
-        var pollUnscaledCap = pollUnscaledProfile.GetFamilyCapacity(BlockFamily.Ref);
-        Assert(pollUnscaledCap[BlockFamily.DevicesBudgetKey] == 3u &&
-               pollUnscaledCap[BlockFamily.BounceBytesBudgetKey] == 0u &&
-               !pollUnscaledProfile.RequiresDma,
-            $"[EXP-08] Expected Poll-only BlockCapacity {{devices:3, bounceBytes:0}}, got {pollUnscaledCap[BlockFamily.BounceBytesBudgetKey]}.");
-
         // [EXP-06]:
         //   1) ExternalMemoryWindows on MainBoard enables Tier-2B DMA master 15 validation AND alters fingerprint;
         //   2) DerivedBoard with ExternalMemoryWindows leaves MainBoard fingerprint & typed_firmware.c 100% invariant (I39);
-        //   3) Changing MainBoard named-domain pool size (g_os_block_storage 2048B vs 4096B) alters fingerprint!
+        //   3) Under Unified Dynamic DTB Storage, changing CRefStorage slice size does NOT alter firmware fingerprint (no static pool)!
         var baseNoExtProfile = HardwareProfile.From(new ExtWindowMainTestBoard(includeExtWindow: false, useMaster15: false));
         var mainWithExtProfile = HardwareProfile.From(new ExtWindowMainTestBoard(includeExtWindow: true, useMaster15: true));
         var mainPlusExtDerivedProfile = HardwareProfile.From(
@@ -892,25 +595,19 @@ static void ExpectOscfgError(Action action, string expectedCategory, string expe
         var named4kProfile = HardwareProfile.From(
             new SingleDeviceTestBoard(FakeBlockChip.Instance,
                 new FakeSdmmcSlotNode("sd0", FakeBlockChip.Instance, bounceSectors: 8u, bounceMemoryDomain: "AXI_SRAM")));
-        Assert(FirmwareFingerprintEmitter.ComputeHex(named2kProfile) != FirmwareFingerprintEmitter.ComputeHex(named4kProfile),
-            "[EXP-06] Changing MainBoard named-domain storage pool (g_os_block_storage 2048B vs 4096B) must alter firmware fingerprint.");
+        Assert(FirmwareFingerprintEmitter.ComputeHex(named2kProfile) == FirmwareFingerprintEmitter.ComputeHex(named4kProfile),
+            "Dynamic CRefStorage slice size change must leave firmware fingerprint invariant (no static pools).");
 
-        // [EXP-07]: ValidatePlatformFitsFirmwarePools rejects DerivedBoard exceeding g_os_resource_pool or g_os_config_arena
-        ExpectOscfgError(
-            () => HardwareProfile.From(
-                new ResourceBudgetMainBoard(),
-                [(new ExcessResourcesDerivedBoard(), "devicetree/derived/excess_res.cs")]),
-            "OSCFG_CONFIG_MISSING",
-            "g_os_resource_pool capacity",
-            "EXP07-DerivedExceedsResourcePool");
-
-        ExpectOscfgError(
-            () => HardwareProfile.From(
-                new ResourceBudgetMainBoard(),
-                [(new ExcessArenaDerivedBoard(), "devicetree/derived/excess_arena.cs")]),
-            "OSCFG_CONFIG_MISSING",
-            "g_os_config_arena",
-            "EXP07-DerivedExceedsConfigArena");
+        // Derived boards with larger resource count or longer CStr/CIdent now succeed dynamically (no static resource/arena pools)!
+        HardwareProfile.From(
+            new ResourceBudgetMainBoard(),
+            [
+                (new ExcessResourcesDerivedBoard(), "devicetree/derived/excess_res.cs"),
+                (new ExcessArenaDerivedBoard(), "devicetree/derived/excess_arena.cs")
+            ]).Validate();
+        HardwareProfile.From(
+            new NonNumericIdentArenaMainBoard(),
+            [(new NonNumericIdentArenaDerivedBoard(), "devicetree/derived/ident_arena.cs")]).Validate();
 
         // [EXP-06 Round-2]: Non-DMA UartNodeBase (Irq) & custom IDeviceNode CRefStorage domain checks
         ExpectOscfgError(
@@ -932,8 +629,8 @@ static void ExpectOscfgError(Action action, string expectedCategory, string expe
                 new SingleDeviceTestBoard(FakeBlockChip.Instance,
                     new FakeUartDomainNode("u_irq_sram2", FakeBlockChip.Instance, rxDomain: "SRAM2"))),
             "OSCFG_DMA_DOMAIN",
-            "default .bss RAM window 'AXI_SRAM'",
-            "EXP06-IrqUartNonBssDomain");
+            "requires OS_DMA",
+            "EXP06-IrqUartNonDefaultWithoutDma");
 
         ExpectOscfgError(
             () => HardwareProfile.From(
@@ -947,16 +644,16 @@ static void ExpectOscfgError(Action action, string expectedCategory, string expe
                 new SingleDeviceTestBoard(FakeBlockChip.Instance,
                     new CustomAlignedUartStorageNode("u_cust_sram2", FakeBlockChip.Instance, bytes: 256u, align: 64u, memoryDomain: "SRAM2"))),
             "OSCFG_DMA_DOMAIN",
-            "default .bss RAM window 'AXI_SRAM'",
-            "EXP06-CustomStorageNonBssDomain");
+            "requires OS_DMA",
+            "EXP06-CustomStorageNonDefaultWithoutDma");
 
-        // [EXP-06 Round-2]: Single-device storage > MemoryWindow.Size AND combined null + "AXI_SRAM" default .bss overflow
+        // [EXP-06 Round-2]: Single-device storage > kernel heap range capacity AND combined null + "AXI_SRAM" default RAM overflow
         ExpectOscfgError(
             () => HardwareProfile.From(
                 new SingleDeviceTestBoard(TinyRamChip.Instance,
                     new FakeSdmmcSlotNode("sd_over_win", TinyRamChip.Instance, bounceSectors: 16u))),
             "OSCFG_DMA_DOMAIN",
-            "exceeds window size",
+            "exceeds kernel heap range capacity",
             "EXP06-SingleDeviceExceedsWindowSize");
         ExpectOscfgError(
             () => HardwareProfile.From(
@@ -968,65 +665,33 @@ static void ExpectOscfgError(Action action, string expectedCategory, string expe
                     ],
                     chosen: new() { Policies = [PosixVfs.Block("sd_def", "/dev/sd0"), PosixVfs.Block("sd_exp", "/dev/sd1")] })),
             "OSCFG_DMA_DOMAIN",
-            "exceeds window size",
+            "exceeds kernel heap range capacity",
             "EXP06-CombinedUnpinnedAndExplicitDefaultRamOverflow");
 
-        // [EXP-07 Round-2]: EstimatePlatformConfigArenaBytes counts non-numeric CIdent (OS_DTB_FIELD_STR)
-        ExpectOscfgError(
-            () => HardwareProfile.From(
-                new NonNumericIdentArenaMainBoard(),
-                [(new NonNumericIdentArenaDerivedBoard(), "devicetree/derived/ident_arena.cs")]),
-            "OSCFG_CONFIG_MISSING",
-            "g_os_config_arena",
-            "EXP07-NonNumericCIdentArenaOverflow");
-
         // [R2-04]:
-        //   1) node.Chip == null falls back to board Chip via PlatformValidationScope (catches non-.bss SRAM2 even when SRAM2 is first window);
-        //   2) SpiBusNodeBase CRefStorage is NOT skipped by validatedByBase AND never skips !allocated pool check;
-        //   3) BlockNodeBase secondary HwConfig CRefStorage is NOT skipped by validatedByBase!
+        //   1) node.Chip == null falls back to board Chip via PlatformValidationScope (reachable RW on-chip SRAM2 succeeds);
+        //   2) SpiBusNodeBase CRefStorage missing/non-DMA domains are caught by BoardPlatform & NuttXPlatform;
+        //   3) BlockNodeBase secondary HwConfig CRefStorage read-only domain is caught even when Validate() is overridden!
         {
-            bool caughtNullChip = false;
-            try
-            {
-                _ = HardwareProfile.From(new SingleDeviceTestBoard(
-                    SecondWindowBssChip.Instance,
-                    new NullChipBlockNode("sd_null_chip", bounceMemoryDomain: "SRAM2")));
-            }
-            catch (InvalidDataException ex)
-            {
-                caughtNullChip = true;
-                string[] lines = ex.Message.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries);
-                int dmaDomCount = lines.Count(l => l.Contains("OSCFG_DMA_DOMAIN", StringComparison.Ordinal));
-                Assert(dmaDomCount == 1 && ex.Message.Contains("default .bss RAM window 'AXI_SRAM'", StringComparison.Ordinal),
-                    $"[R2-04] Expected 1 OSCFG_DMA_DOMAIN for NullChipBlockNode('SRAM2'), got {dmaDomCount}:\n{ex.Message}");
-            }
-            Assert(caughtNullChip, "[R2-04] Expected NullChipBlockNode('SRAM2') to fail with OSCFG_DMA_DOMAIN.");
+            HardwareProfile.From(new SingleDeviceTestBoard(
+                SecondWindowBssChip.Instance,
+                new NullChipBlockNode("sd_null_chip", bounceMemoryDomain: "SRAM2"))).Validate();
 
-            bool caughtSpiMissingDom = false;
-            try
-            {
-                _ = HardwareProfile.From(new SingleDeviceTestBoard(
+            ExpectOscfgError(
+                () => HardwareProfile.From(new SingleDeviceTestBoard(
                     FakeBlockChip.Instance,
-                    new SpiWithCustomStorageNode("spi_bad_dom", FakeBlockChip.Instance, memoryDomain: "NO_SUCH_RAM")));
-            }
-            catch (InvalidDataException ex)
-            {
-                caughtSpiMissingDom = true;
-                Assert(ex.Message.Contains("OSCFG_DMA_DOMAIN", StringComparison.Ordinal) &&
-                       ex.Message.Contains("was not found", StringComparison.OrdinalIgnoreCase) &&
-                       ex.Message.Contains("OSCFG_CONFIG_MISSING", StringComparison.Ordinal) &&
-                       ex.Message.Contains("spi_scratch", StringComparison.Ordinal),
-                    $"[R2-04] Expected both OSCFG_DMA_DOMAIN and OSCFG_CONFIG_MISSING for SpiWithCustomStorageNode('NO_SUCH_RAM'), got:\n{ex.Message}");
-            }
-            Assert(caughtSpiMissingDom, "[R2-04] Expected SpiWithCustomStorageNode('NO_SUCH_RAM') to fail.");
+                    new SpiWithCustomStorageNode("spi_bad_dom", FakeBlockChip.Instance, memoryDomain: "NO_SUCH_RAM"))),
+                "OSCFG_DMA_DOMAIN",
+                "was not found",
+                "R204-SpiCustomStorageMissingDomain");
 
             ExpectOscfgError(
                 () => HardwareProfile.From(new SingleDeviceTestBoard(
                     FakeBlockChip.Instance,
                     new SpiWithCustomStorageNode("spi_sram2", FakeBlockChip.Instance, memoryDomain: "SRAM2"))),
                 "OSCFG_DMA_DOMAIN",
-                "default .bss RAM window 'AXI_SRAM'",
-                "R204-SpiCustomStorageNonBssDomain");
+                "requires OS_DMA",
+                "R204-SpiCustomStorageNonDefaultWithoutDma");
 
             ExpectOscfgError(
                 () => HardwareProfile.From(new SingleDeviceTestBoard(
@@ -1036,21 +701,27 @@ static void ExpectOscfgError(Action action, string expectedCategory, string expe
                 "is not read-write",
                 "R204-BlockSecondaryStorageReadOnly");
 
-            ExpectOscfgError(
-                () => HardwareProfile.From(new SingleDeviceTestBoard(
+            {
+                var extraSram2Prof = HardwareProfile.From(new SingleDeviceTestBoard(
                     FakeBlockChip.Instance,
-                    new BlockWithExtraHwStorageNode("sd_extra_sram2", FakeBlockChip.Instance, extraDomain: "SRAM2"))),
-                "OSCFG_DMA_DOMAIN",
-                "default .bss RAM window 'AXI_SRAM'",
-                "R204-BlockSecondaryStorageNonBss");
+                    new BlockWithExtraHwStorageNode("sd_extra_sram2", FakeBlockChip.Instance, extraDomain: "SRAM2")));
+                extraSram2Prof.Validate();
+                string extraSpec = OnChipHeapSpecEmitter.Emit(extraSram2Prof);
+                Assert(extraSpec.Contains("\"window\": \"SRAM2\"", StringComparison.Ordinal),
+                    "Declared secondary SRAM2 CRefStorage with OS_DMA must succeed dynamically and emit window-pinned SRAM2 budget.");
+            }
+
+            HardwareProfile.From(new SingleDeviceTestBoard(
+                FakeBlockChip.Instance,
+                new BlockWithExtraHwStorageNode("sd_extra_default", FakeBlockChip.Instance, extraDomain: null))).Validate();
 
             ExpectOscfgError(
                 () => HardwareProfile.From(new SingleDeviceTestBoard(
                     FakeBlockChip.Instance,
-                    new BlockWithExtraHwStorageNode("sd_extra_unalloc", FakeBlockChip.Instance, extraDomain: null))),
-                "OSCFG_CONFIG_MISSING",
+                    new BlockWithExtraHwStorageNode("sd_extra_undecl", FakeBlockChip.Instance, extraDomain: null, declareExtra: false))),
+                "OSCFG_TOPOLOGY",
                 "extra_meta",
-                "R204-BlockSecondaryStorageUnallocated");
+                "R204-BlockSecondaryStorageUndeclared");
 
             ExpectOscfgError(
                 () => HardwareProfile.From(new SingleDeviceTestBoard(
@@ -1265,11 +936,6 @@ try
         [(derivedBoard, "devicetree/derived/dual_emmc.cs")],
         mainSourceFile: "devicetree/board.cs");
 
-    var fullBlockCap = fullProfile.GetFamilyCapacity(BlockFamily.Ref);
-    Assert(fullBlockCap.Count == 2 &&
-           fullBlockCap[BlockFamily.DevicesBudgetKey] == 2u &&
-           fullBlockCap[BlockFamily.BounceBytesBudgetKey] == 12_288u,
-        $"Expected BlockCapacity == {{devices:2, bounceBytes:12288}}, got [{string.Join(", ", fullBlockCap.Select(kv => $"{kv.Key}:{kv.Value}"))}].");
     Assert(fullProfile.RequiresDma, "PositiveMainSdmmcBoard must require OS_DMA via built-in IDMA.");
 
     var reqSyms = fullProfile.ConfigRequirements.Where(r => r.Required).Select(r => r.Symbol).ToHashSet(StringComparer.Ordinal);
@@ -1288,9 +954,6 @@ try
 
     Assert(FirmwareFingerprintEmitter.ComputeHex(mainOnlyProfile) == FirmwareFingerprintEmitter.ComputeHex(fullProfile),
         "Firmware fingerprint must be invariant when DerivedBoards are added (I39).");
-    var biggerCapProfile = HardwareProfile.From(new PositiveMainSdmmcBiggerBounceBoard(), mainSourceFile: "devicetree/board.cs");
-    Assert(FirmwareFingerprintEmitter.ComputeHex(fullProfile) != FirmwareFingerprintEmitter.ComputeHex(biggerCapProfile),
-        "Firmware fingerprint must change when BlockCapacity bounceBytes changes.");
 
     {
         var withOsSdmmcProfile = HardwareProfile.From(
@@ -1368,8 +1031,9 @@ try
     string derivedChecksC = File.ReadAllText(Path.Combine(genDir, "derived_constants_check.c"));
     Assert(fwC.Contains("#include <nuttx/typed/backend/block_storage.h>", StringComparison.Ordinal) &&
            fwC.Contains("#include <nuttx/typed/backend/sdmmc.h>", StringComparison.Ordinal) &&
-           fwC.Contains("static os_block_dev g_os_block_devs[2u];", StringComparison.Ordinal) &&
-           fwC.Contains("_Alignas(32u) static uint8_t g_os_block_bounce_pool[12288u];", StringComparison.Ordinal) &&
+           !fwC.Contains("g_os_block_devs", StringComparison.Ordinal) &&
+           !fwC.Contains("g_os_block_bounce_pool", StringComparison.Ordinal) &&
+           fwC.Contains(".dev_stride = (uint32_t)sizeof(os_block_dev)", StringComparison.Ordinal) &&
            fwC.Contains(".family = OS_FAMILY_BLOCK,", StringComparison.Ordinal) &&
            fwC.Contains("g_os_fields_fam_block", StringComparison.Ordinal) &&
            fwC.Contains("Constant mismatch: OS_SDMMC_BUS_WIDTH_4B", StringComparison.Ordinal) &&
@@ -1406,19 +1070,17 @@ try
         VerifyNullVfsRuntimeCDecode(nuttxRoot, stubInc, outNullVfs, work.FullName, roundtripExe);
     }
 
-    // Also test Tier-2B / Poll mode (zero bounceSectors): zero g_os_block_bounce_pool emitted, compiles cleanly
+    // Also test Tier-2B / Poll mode (zero bounceSectors): compiles cleanly with zero static pools
     var pollZeroBounceProfile = HardwareProfile.From(new PollZeroBounceBlockBoard(), mainSourceFile: "devicetree/board.cs");
-    var pollZeroBounceCap = pollZeroBounceProfile.GetFamilyCapacity(BlockFamily.Ref);
-    Assert(!pollZeroBounceProfile.RequiresDma &&
-           pollZeroBounceCap[BlockFamily.DevicesBudgetKey] == 1u &&
-           pollZeroBounceCap[BlockFamily.BounceBytesBudgetKey] == 0u,
-        "PollZeroBounceBlockBoard must have 0 bounceBytes and RequiresDma==false.");
+    Assert(!pollZeroBounceProfile.RequiresDma,
+        "PollZeroBounceBlockBoard must have RequiresDma==false.");
     string outPollDir = Path.Combine(work.FullName, "out-poll");
     PlatformArtifacts.Write(outPollDir, pollZeroBounceProfile);
     string pollFwC = File.ReadAllText(Path.Combine(outPollDir, "generated", "typed", "typed_firmware.c"));
     Assert(!pollFwC.Contains("g_os_block_bounce_pool", StringComparison.Ordinal) &&
-           pollFwC.Contains("static os_block_dev g_os_block_devs[1u];", StringComparison.Ordinal),
-        "PollZeroBounceBlockBoard must not allocate g_os_block_bounce_pool.");
+           !pollFwC.Contains("g_os_block_devs", StringComparison.Ordinal) &&
+           pollFwC.Contains(".dev_stride = (uint32_t)sizeof(os_block_dev)", StringComparison.Ordinal),
+        "PollZeroBounceBlockBoard must not allocate static pools.");
     CompileGeneratedFirmwareArmGcc(armGcc, stubInc, outPollDir, Path.Combine(work.FullName, "typed_firmware_poll.o"));
 
     // [B3-R1a] Probe #1: Cross-family ('s' < 'u') sd0(2048B) + uart0(1024B) + uart1(3072B) real boot verification
@@ -1431,18 +1093,17 @@ try
         PlatformArtifacts.Write(outCross, crossProfile);
 
         string crossFwC = File.ReadAllText(Path.Combine(outCross, "generated", "typed", "typed_firmware.c"));
-        Assert(crossFwC.Contains(".name = \"g_os_uart_rx_pool\"", StringComparison.Ordinal) &&
+        Assert(!crossFwC.Contains("g_os_storage_pools", StringComparison.Ordinal) &&
                crossFwC.Contains(".family = OS_FAMILY_UART", StringComparison.Ordinal) &&
-               crossFwC.Contains(".name = \"g_os_block_bounce_pool\"", StringComparison.Ordinal) &&
                crossFwC.Contains(".family = OS_FAMILY_BLOCK", StringComparison.Ordinal),
-            $"Cross-family typed_firmware.c must tag g_os_storage_pools entries with OS_FAMILY_UART and OS_FAMILY_BLOCK:\n{crossFwC}");
+            $"Cross-family typed_firmware.c must register OS_FAMILY_UART and OS_FAMILY_BLOCK without static storage pools:\n{crossFwC}");
 
         CompileGeneratedFirmwareArmGcc(armGcc, stubInc, outCross, Path.Combine(work.FullName, "typed_firmware_cross.o"));
         string crossDerivedDtb = Path.Combine(outCross, "generated", "typed", "derived-cross-uart-block.dtb");
         VerifyCrossFamilyRuntimeCDecode(nuttxRoot, stubInc, outCross, crossDerivedDtb, work.FullName, roundtripExe);
     }
 
-    // [B3-R1b] Probe #2: Reverse-lexicographic [sd_z(4096B, "AXI_SRAM"), sd_a(2048B, "AXI_SRAM")] merged pool + real boot
+    // [B3-R1b] Probe #2: Reverse-lexicographic [sd_z(4096B, "AXI_SRAM"), sd_a(2048B, "AXI_SRAM")] dynamic allocation + real boot
     {
         var revLexProfile = HardwareProfile.From(
             new ReverseLexNamedDomainMainBoard(),
@@ -1452,11 +1113,9 @@ try
         PlatformArtifacts.Write(outRevLex, revLexProfile);
 
         string revLexFwC = File.ReadAllText(Path.Combine(outRevLex, "generated", "typed", "typed_firmware.c"));
-        Assert(revLexFwC.Contains("_Alignas(32u) static uint8_t g_os_block_storage[6144u];", StringComparison.Ordinal) &&
-               !revLexFwC.Contains("g_os_block_storage_2", StringComparison.Ordinal) &&
-               revLexFwC.Contains(".memory_domain = \"AXI_SRAM\"", StringComparison.Ordinal) &&
+        Assert(!revLexFwC.Contains("g_os_block_storage", StringComparison.Ordinal) &&
                revLexFwC.Contains(".family = OS_FAMILY_BLOCK", StringComparison.Ordinal),
-            $"Reverse-lexicographic named-domain devices must merge into a single 6144B 'AXI_SRAM' pool:\n{revLexFwC}");
+            $"Reverse-lexicographic named-domain devices must register dynamically without static g_os_block_storage:\n{revLexFwC}");
 
         CompileGeneratedFirmwareArmGcc(armGcc, stubInc, outRevLex, Path.Combine(work.FullName, "typed_firmware_revlex.o"));
         string revLexDerivedDtb = Path.Combine(outRevLex, "generated", "typed", "derived-rev-lex.dtb");
@@ -1662,7 +1321,7 @@ static void VerifyRuntimeCDecode(
                                           OS_ALIAS_SDCARD->optional,
                                           OS_FAMILY_BLOCK,
                                           &resolved);
-          if (res.code != OS_OK || resolved != &g_os_platform_boot_desc.devices[0])
+          if (res.code != OS_OK || resolved != os_platform_device_at(0u))
             {
               fprintf(stderr, "alias sdcard resolve failed: code=%u\n", res.code);
               return 15;
@@ -1772,7 +1431,7 @@ static void VerifyNullVfsRuntimeCDecode(
               return 20;
             }
 
-          fcfg = (const os_block_family_config_t *)(uintptr_t)g_os_platform_boot_desc.devices[0].family_config;
+          fcfg = (const os_block_family_config_t *)(uintptr_t)os_platform_device_at(0u)->family_config;
           if (fcfg == NULL || fcfg->vfs_path == NULL || fcfg->vfs_path[0] != '\0')
             {
               fprintf(stderr, "expected empty vfs_path string for vfsPath:null\n");
@@ -1866,7 +1525,7 @@ static void VerifyCrossFamilyRuntimeCDecode(
 
           if (sd0 == NULL || u0 == NULL || u1 == NULL) return 31;
           /* Verify 's' < 'u' lexicographic ordering in DTB! */
-          if (strcmp(g_os_platform_boot_desc.devices[0].name, "sd0") != 0) return 32;
+          if (os_platform_device_at(0u) == NULL || strcmp(os_platform_device_at(0u)->name, "sd0") != 0) return 32;
 
           sd_cfg = (const os_block_family_config_t *)(uintptr_t)sd0->family_config;
           u0_cfg = (const os_uart_family_config_t *)(uintptr_t)u0->family_config;
@@ -1938,10 +1597,12 @@ static void VerifyReverseLexNamedDomainRuntimeCDecode(
         #include <fake_sdmmc.h>
         #include <generated/typed/devices.h>
         #include <nuttx/typed/backend/block.h>
+        #include <nuttx/typed/dma.h>
         #include <nuttx/typed/platform.h>
         #include <stdbool.h>
         #include <stdio.h>
         #include <stdlib.h>
+        #include <string.h>
 
         static os_result fake_sdmmc_probe(const os_device_desc *dev, const struct fake_sdmmc_hw_config *cfg)
         {
@@ -1953,6 +1614,8 @@ static void VerifyReverseLexNamedDomainRuntimeCDecode(
 
         extern const os_platform_boot_desc g_os_platform_boot_desc;
 
+        static _Alignas(64) uint8_t g_axi_sram_arena[32768u];
+
         static bool ranges_overlap(const void *a, size_t a_len, const void *b, size_t b_len)
         {
           uintptr_t a0 = (uintptr_t)a;
@@ -1960,6 +1623,13 @@ static void VerifyReverseLexNamedDomainRuntimeCDecode(
           uintptr_t b0 = (uintptr_t)b;
           uintptr_t b1 = b0 + b_len;
           return a0 < b1 && b0 < a1;
+        }
+
+        static bool range_inside(const void *p, size_t len, const void *base, size_t base_len)
+        {
+          uintptr_t p0 = (uintptr_t)p;
+          uintptr_t b0 = (uintptr_t)base;
+          return p0 >= b0 && len <= base_len && (p0 - b0) <= (base_len - len);
         }
 
         static uint8_t *read_blob(const char *path, size_t *out_len)
@@ -1992,17 +1662,52 @@ static void VerifyReverseLexNamedDomainRuntimeCDecode(
           if (ca == NULL || cz == NULL || ca->bounce_buf == NULL || cz->bounce_buf == NULL) return 42;
           if (ca->bounce_bytes != exp_a || cz->bounce_bytes != exp_z) return 43;
           if (ranges_overlap(ca->bounce_buf, exp_a, cz->bounce_buf, exp_z)) return 44;
+          if (!range_inside(ca->bounce_buf, exp_a, g_axi_sram_arena, sizeof(g_axi_sram_arena)) ||
+              !range_inside(cz->bounce_buf, exp_z, g_axi_sram_arena, sizeof(g_axi_sram_arena)))
+            {
+              return 47;
+            }
           return 0;
         }
 
         int main(int argc, char **argv)
         {
+          static os_memory_window s_win;
+          static os_dma_heap_desc s_heap;
+          static os_memory_topology s_topo;
           os_result res;
           size_t d_len = 0u;
           uint8_t *d_blob;
           int rc;
 
           if (argc < 2) return 2;
+
+          memset(&s_win, 0, sizeof(s_win));
+          memset(&s_heap, 0, sizeof(s_heap));
+          memset(&s_topo, 0, sizeof(s_topo));
+          s_win.name = "AXI_SRAM";
+          s_win.cpu_base = (uintptr_t)g_axi_sram_arena;
+          s_win.dma_base = (uintptr_t)g_axi_sram_arena;
+          s_win.size = sizeof(g_axi_sram_arena);
+          s_win.master_mask = (UINT64_C(1) << OS_DMA_MASTER_CPU) | (UINT64_C(1) << 7u);
+          s_win.access = OS_MEMORY_ACCESS_RW;
+          s_win.cache_policy = OS_CACHE_POLICY_NONE;
+          s_heap.name = "axi_sram_heap";
+          s_heap.cpu_base = (uintptr_t)g_axi_sram_arena;
+          s_heap.size = sizeof(g_axi_sram_arena);
+          s_heap.master_mask = s_win.master_mask;
+          s_heap.preference = OS_DMA_HEAP_ONCHIP_FAST;
+          s_heap.use_krn_heap = false;
+          s_topo.windows = &s_win;
+          s_topo.window_count = 1u;
+          s_topo.heaps = &s_heap;
+          s_topo.heap_count = 1u;
+          res = os_dma_set_memory_topology(&s_topo);
+          if (res.code != OS_OK)
+            {
+              fprintf(stderr, "os_dma_set_memory_topology failed: code=%u\n", res.code);
+              return 39;
+            }
 
           res = os_platform_boot(g_os_platform_boot_desc.default_dtb,
                                  g_os_platform_boot_desc.default_dtb_size,
@@ -2770,7 +2475,7 @@ internal class IrqReservedSdmmcMainBoard : BoardDefinition
     public override FirmwareDecl Firmware => new()
     {
         Dtb = DtbPartition.Flash(0x080E0000, 16 * 1024),
-        AlsoSupport = [SdmmcSlotNodeBase.Support(FakeSdmmcSlotNode.DriverDef, maxDevices: 1, transport: TransportMode.Irq)]
+        AlsoSupport = [SdmmcSlotNodeBase.Support(FakeSdmmcSlotNode.DriverDef, transport: TransportMode.Irq)]
     };
 }
 
@@ -2794,8 +2499,6 @@ internal class ForgedRawSupportWithoutOsSdmmcMainBoard : BoardDefinition
         [
             new DriverSupport(
                 FakeSdmmcSlotNode.DriverDef,
-                MaxDevices: 1,
-                Budgets: new Dictionary<string, uint> { ["devices"] = 1u, ["bounceBytes"] = 4096u },
                 ExtraConfigSymbols: ["OS_DMA"],
                 RequestedTransports: [TransportMode.Dma])
         ]
@@ -2818,7 +2521,7 @@ internal class SmallBounceReservedSdmmcMainBoard : BoardDefinition
     public override FirmwareDecl Firmware => new()
     {
         Dtb = DtbPartition.Flash(0x080E0000, 16 * 1024),
-        AlsoSupport = [SdmmcSlotNodeBase.Support(FakeSdmmcSlotNode.DriverDef, maxDevices: 1, transport: TransportMode.Dma, bounceSectors: 4)]
+        AlsoSupport = [SdmmcSlotNodeBase.Support(FakeSdmmcSlotNode.DriverDef, transport: TransportMode.Dma)]
     };
 }
 
@@ -2856,8 +2559,7 @@ internal class SmallPinnedDomainMainBoard : BoardDefinition
         [new FakeSdmmcSlotNode("sd0", FakeBlockChip.Instance, transport: TransportMode.Dma, bounceSectors: 4, bounceMemoryDomain: "AXI_SRAM")];
     public override FirmwareDecl Firmware => new()
     {
-        Dtb = DtbPartition.Flash(0x080E0000, 16 * 1024),
-        Capacity = [BlockFamily.Max(devices: 1, bounceSectors: 16)]
+        Dtb = DtbPartition.Flash(0x080E0000, 16 * 1024)
     };
 }
 
@@ -2904,20 +2606,12 @@ internal class PositiveMainSdmmcBoard : BoardDefinition
         Dtb = DtbPartition.Flash(0x080E0000, 16 * 1024),
         AlsoSupport =
         [
-            SdmmcSlotNodeBase.Support(FakeSdmmcSlotNode.DriverDef, maxDevices: 1, transport: TransportMode.Dma, bounceSectors: 16)
+            SdmmcSlotNodeBase.Support(FakeSdmmcSlotNode.DriverDef, transport: TransportMode.Dma)
         ],
         OptionalAliases =
         [
             ("emmc_boot", BlockFamily.Ref)
         ]
-    };
-}
-
-internal sealed class PositiveMainSdmmcBiggerBounceBoard : PositiveMainSdmmcBoard
-{
-    public override FirmwareDecl Firmware => base.Firmware with
-    {
-        Capacity = [BlockFamily.Max(devices: 2, bounceSectors: 32)]
     };
 }
 
@@ -3224,21 +2918,6 @@ internal sealed class CustomAlignedUartStorageNode(
     {
         _ = chip;
     }
-}
-
-internal sealed class HighAlignWorstPadMainBoard(uint? explicitRxCapBytes) : BoardDefinition
-{
-    public override string Name => "ics-stm32h723zg";
-    public override IChip Chip => FakeBlockChip.Instance;
-    public override IClockPlan Clock => FakeClockPlan.Instance;
-    public override IEnumerable<IDeviceNode> Devices =>
-    [
-        new CustomAlignedUartStorageNode("u0", FakeBlockChip.Instance, bytes: 192u, align: 64u),
-        new CustomAlignedUartStorageNode("u1", FakeBlockChip.Instance, bytes: 256u, align: 256u)
-    ];
-    public override FirmwareDecl Firmware => explicitRxCapBytes is uint cap
-        ? new() { Dtb = DtbPartition.Flash(0x080E0000, 16 * 1024), Capacity = [UartFamily.Max(devices: 2u, rxBytes: cap)] }
-        : new() { Dtb = DtbPartition.Flash(0x080E0000, 16 * 1024) };
 }
 
 internal class NormalAlign448MainBoard : BoardDefinition
@@ -3563,11 +3242,13 @@ internal sealed record BlockWithExtraHwStorageNode : BlockNodeBase
 
     private readonly IChip chip;
     private readonly StorageRequest extraReq;
+    private readonly bool declareExtra;
 
-    public BlockWithExtraHwStorageNode(string name, IChip chip, string? extraDomain)
+    public BlockWithExtraHwStorageNode(string name, IChip chip, string? extraDomain, bool declareExtra = true)
         : base(name)
     {
         this.chip = chip;
+        this.declareExtra = declareExtra;
         extraReq = new StorageRequest("extra_meta", 512u, 64u, extraDomain);
         MaxHz = 50_000_000u;
         BounceSectors = 8u;
@@ -3581,6 +3262,8 @@ internal sealed record BlockWithExtraHwStorageNode : BlockNodeBase
     protected override uint TxDmaMaxStepBytes => FakeSdmmcSlotNode.Max25BitSectorAlignedBytes;
     protected override uint RxDmaMaxStepBytes => FakeSdmmcSlotNode.Max25BitSectorAlignedBytes;
     public override IEnumerable<ResourceUse> Resources => [];
+    public override IEnumerable<StorageRequest> Storage =>
+        declareExtra ? base.Storage.Append(extraReq) : base.Storage;
     public override CValue HwConfig => new CStruct(ExtraCfgType, [new CField("extra", new CRefStorage(extraReq))]);
     public override int GetHashCode() => RuntimeHelpers.GetHashCode(this);
 }
@@ -3613,7 +3296,7 @@ internal sealed record OverridesValidateWithoutBaseBlockNode : BlockNodeBase
 
     public override void Validate(ValidationContext ctx)
     {
-        // Intentionally omits base.Validate(ctx): ValidateStorageSliceAllocation must still catch invalid BounceMemoryDomain!
+        // Intentionally omits base.Validate(ctx): BoardPlatform.ValidateDeviceValues + NuttXPlatform.ValidateStorageDomainHeapBacking must still catch invalid BounceMemoryDomain!
     }
 }
 

@@ -86,10 +86,10 @@ def extract_header_description(
         fam = stem.removesuffix("_storage").upper()
         if types:
             return (
-                f"Static storage definition `{types[0]}` "
+                f"Runtime device layout definition `{types[0]}` "
                 f"(restricted to generated `typed_firmware.c` and {fam} family runtime)."
             )
-        return f"Static storage definition for {fam} family runtime."
+        return f"Runtime device layout definition for {fam} family runtime."
     if rel.startswith("backend/"):
         return f"Backend contract for {stem.replace('_', ' ')}{summary_suffix}."
     return f"Public typed {stem.replace('_', ' ')} API{summary_suffix}."
@@ -108,11 +108,13 @@ def parse_header(path: pathlib.Path) -> tuple[list[str], list[str], list[str]]:
     functions: list[str] = []
 
     # 1. Public #define macros (excluding include guards and internal underscore helpers)
-    for m in re.finditer(r"^\s*#\s*define\s+([A-Za-z_][A-Za-z0-9_]*)(\([^)]*\))?", raw, flags=re.M):
+    macro_src = re.sub(r"\\\r?\n[ \t]*", " ", raw)
+    for m in re.finditer(r"^\s*#\s*define\s+([A-Za-z_][A-Za-z0-9_]*)(\([^)]*\))?", macro_src, flags=re.M):
         name = m.group(1)
         if name.startswith("__INCLUDE_") or name.startswith("_"):
             continue
-        sig = f"{name}{m.group(2) or ''}"
+        params = re.sub(r"\s+", " ", m.group(2)) if m.group(2) else ""
+        sig = f"{name}{params}"
         if sig not in macros:
             macros.append(sig)
 

@@ -2046,32 +2046,22 @@ bool os_typed_irqs_disabled(void)
   return false;
 }
 
+#ifdef __NuttX__
 void *os_typed_malloc(size_t size)
 {
-#ifdef __NuttX__
   return kmm_malloc(size);
-#else
-  return malloc(size);
-#endif
 }
 
 void *os_typed_zalloc(size_t size)
 {
-#ifdef __NuttX__
   return kmm_zalloc(size);
-#else
-  return calloc(1u, size);
-#endif
 }
 
 void os_typed_free(void *ptr)
 {
-#ifdef __NuttX__
   kmm_free(ptr);
-#else
-  free(ptr);
-#endif
 }
+#endif
 
 void *os_typed_zalloc_aligned(size_t bytes, size_t align)
 {

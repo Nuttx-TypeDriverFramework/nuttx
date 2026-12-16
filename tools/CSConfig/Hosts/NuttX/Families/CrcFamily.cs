@@ -8,10 +8,9 @@ public interface ICrcNode : IDeviceNode
     uint Flags { get; }
 }
 
-public sealed class CrcFamily : DeviceCountFamilyPackageBase
+public sealed class CrcFamily : FamilyPackageBase
 {
     public const string FamilyKind = "crc";
-    public const string DevicesBudgetKey = "devices";
 
     private const string CrcPublicHeader = "<nuttx/typed/crc.h>";
     private const string CrcBackendHeader = "<nuttx/typed/backend/crc.h>";
@@ -43,8 +42,6 @@ public sealed class CrcFamily : DeviceCountFamilyPackageBase
 
     public override string CFamilyEnumMacro => "OS_FAMILY_CRC";
 
-    protected override string DisplayName => "CRC";
-
     public override bool IsSessionParked => true;
 
     public override string? ResetFunction => "os_crc_family_reset";
@@ -56,7 +53,6 @@ public sealed class CrcFamily : DeviceCountFamilyPackageBase
 
     public static DriverSupport Support(
         DriverRef driver,
-        uint maxDevices = 1,
         IReadOnlyList<string>? extraConfigSymbols = null,
         [CallerFilePath] string file = "",
         [CallerMemberName] string member = "")
@@ -69,31 +65,12 @@ public sealed class CrcFamily : DeviceCountFamilyPackageBase
                 nameof(driver));
         }
 
-        if (maxDevices == 0u)
-        {
-            throw new ArgumentOutOfRangeException(
-                nameof(maxDevices),
-                maxDevices,
-                "OSCFG_CONFIG_MISSING: CRC DriverSupport maxDevices must be greater than 0.");
-        }
-
         return new DriverSupport(
             driver,
-            maxDevices,
-            new Dictionary<string, uint>(StringComparer.Ordinal) { [DevicesBudgetKey] = maxDevices },
             extraConfigSymbols,
             new SourceRef(file, member),
             null);
     }
-
-    public static FamilyCapacity Max(
-        uint devices,
-        [CallerFilePath] string file = "",
-        [CallerMemberName] string member = "") =>
-        new(
-            Ref,
-            new Dictionary<string, uint>(StringComparer.Ordinal) { [DevicesBudgetKey] = devices },
-            new SourceRef(file, member));
 
     public static bool IsCrcFamily(FamilyRef? f) =>
         IsFamilyName(f, FamilyKind);

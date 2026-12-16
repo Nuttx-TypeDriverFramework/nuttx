@@ -24,10 +24,10 @@
 
 | 所有者 | 应放在这里的内容 | 禁止 |
 |---|---|---|
-| 板包 `modules/<V>/boards/<b>/` | **一份固件一个主板文件** `devicetree/board.cs`：主板硬件（外设实例、引脚、DMA stream、晶振与时钟方案、片外器件、设备级参数、别名 `aliases`、控制台 `chosen`）+ 固件级声明 `Firmware`（DTB 分区、预留驱动 `AlsoSupport`、容量上调、可选别名、defconfig）；可选的衍生板文件 `devicetree/derived/*.cs`（只写设备拓扑、别名与 `chosen` 差异，共享主板 `Firmware` 与 `Clock`）；板级链接脚本（include Codegen 生成的 `firmware_layout.ld`）。标准单板包**零手写 `.c` 源文件** | 独立的 `product.cs`、手写板级启动胶水 `.c`（如 `board_init.c`）或 include `<arch/chip/...>`、会话数量、`ConfigName` 分支、Host 生成器、片上内存拓扑上报 C 代码、衍生板修改固件级声明 `Firmware` 或系统时钟 `Clock`、在 `AlsoSupport` 中重复列出主板已用到的驱动 |
+| 板包 `modules/<V>/boards/<b>/` | **一份固件一个主板文件** `devicetree/board.cs`：主板硬件（外设实例、引脚、DMA stream、晶振与时钟方案、片外器件、设备级参数、别名 `aliases`、控制台 `chosen`）+ 固件级声明 `Firmware`（DTB 分区、预留驱动 `AlsoSupport`、可选别名、defconfig）；可选的衍生板文件 `devicetree/derived/*.cs`（只写设备拓扑、别名与 `chosen` 差异，共享主板 `Firmware` 与 `Clock`）；板级链接脚本（include Codegen 生成的 `firmware_layout.ld`）。标准单板包**零手写 `.c` 源文件** | 独立的 `product.cs`、手写板级启动胶水 `.c`（如 `board_init.c`）或 include `<arch/chip/...>`、会话数量、`ConfigName` 分支、Host 生成器、片上内存拓扑上报 C 代码、衍生板修改固件级声明 `Firmware` 或系统时钟 `Clock`、在 `AlsoSupport` 中重复列出主板已用到的驱动 |
 | 芯片包 `modules/<V>/soc/<family>/` | 芯片模型（Series → Line → Package）、Provider 节点、外设节点（只返回 `CValue`）；固件侧系列公共驱动、全芯片共享 Provider（时钟、引脚、中断、DMA）、型号变体钩子 | 拼接 C 代码字符串、include 内核私有头、引用板包、在系列公共代码中写死某个型号 |
 | 器件包 `modules/<V>/devices/<dev>/` | 与芯片无关的片外器件节点和驱动 | 引用任何芯片类型 |
-| 驱动框架 | 公开头文件、族运行时、DTB 解码与启动、句柄表、DMA 映射 | 厂商类型、后台框架线程、重型异步请求队列、裸 `void*`、堆分配 |
+| 驱动框架 | 公开头文件、族运行时、DTB 解码与启动（统一动态 `os_dtb_bundle` 分配）、句柄表、DMA 映射 | 厂商类型、后台框架线程、重型异步请求队列、裸 `void*`、I/O 热路径与 ISR 中的堆分配 |
 | Host 工具（CSConfig） | 唯一的 Host 工具：通用模块 `Config`（配置求解）、`Hardware`（设备树契约与校验）、`Codegen`（代码与 DTB 生成）、`Cli`/`Wpf`；NuttX 专有部分（族包、`config.h` 格式、驱动表等生成器）放在 `Hosts/NuttX/` 适配层 | 通用模块中出现 NuttX 专有代码或芯片、架构、外设族特有概念（通用部分规划独立开源）；`Config` 依赖 `Hardware`/`Codegen` |
 | 应用 | 通过别名和强类型 C API 使用外设；普通文件与 socket 使用 POSIX FD | 直接操作 HAL 或寄存器 |
 
@@ -45,7 +45,7 @@
 - 设备树用 C# 编写。固定资源通过具名、强类型成员引用；接线直接表达信号到引脚的对应关系；寄存器地址、AF 数字和厂商常量由芯片包维护。
 - 同系列共用能力只定义一次，型号和封装只描述差异。每项硬件事实只在一处声明，C 侧需要的芯片事实（内存窗口、优先级范围等）由 Codegen 生成，不在 C 中手写第二份。
 - **芯片包和器件包只返回数据**（`CValue`），C 代码和 DTB 统一由 CSConfig 的 Codegen 模块生成。生成物中禁止出现函数体。
-- Host 校验只执行一次，错误信息格式为 `<文件>:<成员> OSCFG_<类别>: <描述>`；必须包含“衍生板与固件匹配”的检查（驱动已收录、容量不超限、必需别名齐全）。
+- Host 校验只执行一次，错误信息格式为 `<文件>:<成员> OSCFG_<类别>: <描述>`；必须包含“衍生板与固件匹配”的检查（驱动已收录、必需别名齐全）。
 - **驱动收录**：主板文件中声明的设备所需的驱动自动编入固件；`AlsoSupport` 只列预留驱动。每个驱动的 CSConfig 符号（如 `OS_SPI`、`W25QXX`）在驱动所在目录的 `CSConfig.cs` 中声明为无提示符号，取值只由 `board.cs` 推导，menuconfig 中只读并显示来源。
 - 设备树只向 CSConfig 推导客观物理事实（`ARCH_*`、`*_HAVE_*`、频率、Flash/RAM 边界）和配置依赖；编译 ABI（`ARCH_FPU`、`ARM_FPU_ABI_SOFT` 等）、勘误开关（`ARMV7M_BASEPRI_WAR` 等）和硬件单元启用策略（Cache、TCM、MPU、`BOOT_RUNFROMFLASH` 等）由 CSConfig 完全掌控。
 - 修改生成器和真实构建入口，不要手改生成物。Host 产物和缓存全部位于 `<build>/` 下，禁止写入 `AppData`。
@@ -55,7 +55,7 @@
 
 - **启动**：芯片包 `__start()` 中先执行 Stage 0（直接从生成在 `typed_firmware.c` 中的强类型 C `const` 结构体读取系统时钟与可选早期串口参数，配 PLL、开 MPU/Cache、点亮早期串口并向框架注册芯片无关生命周期钩子，零早期 Flash DTB 访问，绝不在早期盲区跑 FDT 树解析）；上游公共 ARMv7-M 向量表和 `start()` 保持不变。之后由驱动框架 `drivers/typed/platform/boot.c` 统一实现的 `board_late_initialize()` 执行 `os_platform_boot_late`：先核验 SoC 内存拓扑与 MPU/Cache 策略、再调用 `os_platform_boot_partition`（完整校验外部 Flash 分区中的纯标准 FDT `0xd00dfeed`，失败则回退到内嵌默认 DTB `g_os_default_dtb`、解码 FDT 并同步实时内存窗口、解析别名、按 Stage 10..60 父先子后 probe）、再完成 `os_console_late_initialize` 控制台交接、随后退役未认领的早期串口资源，最后输出启动横幅并调用可选弱钩子 `os_board_late_hook()`。DTB 是不可信输入，固件必须完整校验。
 - **原厂库使用规则**：由内核外设族层统一托管多域可达性、Cache 同步、分片 Bounce 与 `Poll / Irq / Dma` 三态传输分流后，芯片适配层按显式 `poll` / `irq` / `dma` 槽位实现**控制面 HAL + 数据面 LL/HAL**（例如控制面使用 `HAL_UART_Init` / `HAL_SPI_Init` 完成外设配置，数据面通过共享 `stm32h7_dma` Provider 与 `LL_USART_*` / `LL_SPI_*` 执行零开销传输；握手阶段与主控外设极短微包允许直接走 `poll` 短轮询，见 [ADR-005](Documentation/design/typed-driver-framework/adr/ADR-005-framework-managed-dma-ioc-and-split-backend-ops.md)）。禁止直接裸写寄存器位域（`regs->CR1 |= ...`、`GPIOx->MODER`、`getreg32/putreg32`），禁止用基址加步长猜端口或手算门控位。中断通过 IRQ Provider 挂接。
-- **执行与会话模型（零 `void*`）**：常规收发采用同步阻塞、带截止时间、可跨任务中止；传输模式（`Poll` / `Irq` / `Dma`）完全在 `board.cs` 设备树静态声明（应用 API 零感知）；流式外设（如 UART）采用极简 `open → send / read → close` 模型，在 `Irq` / `Dma` 接收下由内核外设族静态池分配单一路可缓存循环接收环，`open` 时自动启动后台接收并由 `os_uart_read` 安全拷入调用者任意 `buf`（纯发送口或显式 `Poll` 接收口 `rx_ring_bytes = 0`，`Poll` 接收须向开发者明确披露无后台蓄水池与等待期占 CPU 的物理约束）；提供零后台线程的侵入式底层事件回调（严禁在回调内阻塞）；后端与监听器一律采用侵入式结构体指针配合 `OS_CONTAINER_OF`，禁止裸 `void*`。点对点外设（UART）单会话独占，共享总线（SPI/I2C）支持多从机多会话并发与事务互斥仲裁。不使用框架后台线程，也不用工作队列推进数据路径。
+- **执行与会话模型（零 `void*`）**：常规收发采用同步阻塞、带截止时间、可跨任务中止；传输模式（`Poll` / `Irq` / `Dma`）完全在 `board.cs` 设备树静态声明（应用 API 零感知）；流式外设（如 UART）采用极简 `open → send / read → close` 模型，在 `Irq` / `Dma` 接收下由统一动态 DTB 解码器（`os_dtb_bundle`）按声明的 `CRefStorage` 内存域从对应片上 DMA 堆或主 RAM 分配单一路可缓存循环接收环，`open` 时自动启动后台接收并由 `os_uart_read` 安全拷入调用者任意 `buf`（纯发送口或显式 `Poll` 接收口 `rx_ring_bytes = 0`，`Poll` 接收须向开发者明确披露无后台蓄水池与等待期占 CPU 的物理约束）；提供零后台线程的侵入式底层事件回调（严禁在回调内阻塞）；后端与监听器一律采用侵入式结构体指针配合 `OS_CONTAINER_OF`，禁止裸 `void*`。点对点外设（UART）单会话独占，共享总线（SPI/I2C）支持多从机多会话并发与事务互斥仲裁。不使用框架后台线程，也不用工作队列推进数据路径。
 - **句柄**：所有对外句柄都是带代际号的值类型；统一返回状态 `os_result` 精确压缩为 8 字节（单对 64 位寄存器传值）。
 - **DMA 与全可缓存内存安全**：全片保持标准可缓存内存布局（不在链接脚本中强制划分专门的 Non-Cacheable 区），统一依靠 Cache Line（32B）独占对齐与显式 D-Cache `Clean` / `Invalidate` 保证一致性；内核外设族层全权托管调用者缓冲区与单内核循环接收环的可达性与对齐分流（TX 写回 Clean、RX 对齐双 Invalidate、非对齐首尾或不可达 DTCM/片外窗口自动经普通可缓存段内 `_Alignas(cache_line)` Bounce 块分片中转），芯片层只面向已洗净的安全地址工作；严禁对共享 Cache Line 的非对齐 RX 缓冲区直接 Invalidate，数据面显式禁 Bounce 时严禁静默改用轮询。
 - **多实例**：每个实例拥有自己的 HAL handle、IRQ/DMA 上下文、收发状态和关闭状态。允许共享实现和内存池，但数据与状态必须归属正确的实例。关闭 A、切换控制台、改变节点顺序，都不能影响 B。禁止复制“串口一驱动”“串口二驱动”来通过双口测试。

@@ -152,9 +152,8 @@ public interface IDisplayNode : IDeviceNode
     byte MaxLayers { get; }
 }
 
-public sealed class DisplayFamily : DeviceCountFamilyPackageBase
+public sealed class DisplayFamily : FamilyPackageBase
 {
-    public const string DevicesBudgetKey = "devices";
     internal static readonly string[] RequiredExtraConfigSymbols = ["OS_DMA"];
     public const byte MaxLayersAbi = 32;
     public const uint BrightnessPpmMax = 1_000_000u;
@@ -200,8 +199,6 @@ public sealed class DisplayFamily : DeviceCountFamilyPackageBase
     public override FamilyRef Family => Ref;
 
     public override string CFamilyEnumMacro => "OS_FAMILY_DISPLAY";
-
-    protected override string DisplayName => "Display";
 
     public override bool IsSessionParked => true;
 
@@ -252,7 +249,6 @@ public sealed class DisplayFamily : DeviceCountFamilyPackageBase
 
     public static DriverSupport Support(
         DriverRef driver,
-        uint maxDevices = 1,
         IReadOnlyList<string>? extraConfigSymbols = null,
         [CallerFilePath] string file = "",
         [CallerMemberName] string member = "")
@@ -263,14 +259,6 @@ public sealed class DisplayFamily : DeviceCountFamilyPackageBase
             throw new ArgumentException(
                 $"Driver '{driver.Symbol}' belongs to family '{driver.Family.Name}', expected '{Ref.Name}'.",
                 nameof(driver));
-        }
-
-        if (maxDevices == 0u)
-        {
-            throw new ArgumentOutOfRangeException(
-                nameof(maxDevices),
-                maxDevices,
-                "OSCFG_CONFIG_MISSING: Display DriverSupport maxDevices must be greater than 0.");
         }
 
         IReadOnlyList<string> resolvedExtras = RequiredExtraConfigSymbols;
@@ -284,21 +272,10 @@ public sealed class DisplayFamily : DeviceCountFamilyPackageBase
 
         return new DriverSupport(
             driver,
-            maxDevices,
-            new Dictionary<string, uint>(StringComparer.Ordinal) { [DevicesBudgetKey] = maxDevices },
             resolvedExtras,
             new SourceRef(file, member),
             driver.SupportsDma ? [TransportMode.Dma] : null);
     }
-
-    public static FamilyCapacity Max(
-        uint devices,
-        [CallerFilePath] string file = "",
-        [CallerMemberName] string member = "") =>
-        new(
-            Ref,
-            new Dictionary<string, uint>(StringComparer.Ordinal) { [DevicesBudgetKey] = devices },
-            new SourceRef(file, member));
 
     public override void ValidateBoard(IPlatform platform, ValidationContext ctx)
     {

@@ -146,13 +146,13 @@ try
         throw new Exception("derived_constants_check.c missing SPI4 CIdent _Static_asserts.");
     if (!typedFwMainCheck.Contains("SDMMC2_BASE", StringComparison.Ordinal) ||
         !typedFwMainCheck.Contains("SDMMC2_IRQn", StringComparison.Ordinal) ||
-        !typedFwMainCheck.Contains("g_os_block_devs[1u]", StringComparison.Ordinal) ||
-        !typedFwMainCheck.Contains("g_os_gpio_devs[7u]", StringComparison.Ordinal) ||
-        !typedFwMainCheck.Contains("g_os_i2c_devs[1u]", StringComparison.Ordinal) ||
-        !typedFwMainCheck.Contains("g_os_pwm_devs[3u]", StringComparison.Ordinal) ||
-        !typedFwMainCheck.Contains("g_os_block_bounce_pool[4096u]", StringComparison.Ordinal) ||
-        !typedFwMainCheck.Contains("g_os_uart_rx_pool[1024u]", StringComparison.Ordinal))
-        throw new Exception("typed_firmware.c missing SDMMC2 CIdent _Static_asserts or static pools.");
+        typedFwMainCheck.Contains("g_os_block_devs", StringComparison.Ordinal) ||
+        typedFwMainCheck.Contains("g_os_gpio_devs", StringComparison.Ordinal) ||
+        typedFwMainCheck.Contains("g_os_i2c_devs", StringComparison.Ordinal) ||
+        typedFwMainCheck.Contains("g_os_pwm_devs", StringComparison.Ordinal) ||
+        typedFwMainCheck.Contains("g_os_block_bounce_pool", StringComparison.Ordinal) ||
+        typedFwMainCheck.Contains("g_os_uart_rx_pool", StringComparison.Ordinal))
+        throw new Exception("typed_firmware.c missing SDMMC2 CIdent _Static_asserts or leaked deleted static pools.");
 
     string devicesHeader = File.ReadAllText(Path.Combine(boot, "devices.h"));
     if (!devicesHeader.Contains("OS_ALIAS_DEBUG (&g_os_alias_debug)", StringComparison.Ordinal) ||
@@ -191,43 +191,31 @@ try
         typedFwC.Contains("return ", StringComparison.Ordinal))
         throw new Exception("typed_firmware.c missing expected v2 firmware tables/C clock structs, contains dma_nc_ section, or contains function body.");
 
-    // Verify exact CSConfig driver private state pools & g_os_drivers[] bindings (Wave 2B)
-    foreach (string expectedPrivDecl in new[]
+    // Verify zero static driver private pools or static boot pools (unified dynamic os_dtb_bundle model)
+    foreach (string forbiddenSymbol in new[]
     {
-        "static stm32h7_uart_priv_storage g_os_drv_priv_stm32h7_uart_driver[2u];",
-        "static stm32h7_spi_priv_storage g_os_drv_priv_stm32h7_spi_driver[1u];",
-        "static stm32h7_i2c_priv_storage g_os_drv_priv_stm32h7_i2c_driver[1u];",
-        "static stm32h7_gpio_priv_storage g_os_drv_priv_stm32h7_gpio_driver[7u];",
-        "static stm32h7_tim_priv_storage g_os_drv_priv_stm32h7_tim_driver[4u];",
-        "static stm32h7_pwm_priv_storage g_os_drv_priv_stm32h7_pwm_driver[3u];",
-        "static stm32h7_adc_priv_storage g_os_drv_priv_stm32h7_adc_driver[1u];",
-        "static stm32h7_adc_ch_priv_storage g_os_drv_priv_stm32h7_adc_ch_driver[3u];",
-        "static stm32h7_adc_stream_priv_storage g_os_drv_priv_stm32h7_adc_stream_driver[1u];",
-        "static stm32h7_dac_priv_storage g_os_drv_priv_stm32h7_dac_driver[1u];",
-        "static stm32h7_timer_priv_storage g_os_drv_priv_stm32h7_timer_driver[2u];",
-        "static stm32h7_fdcan_priv_storage g_os_drv_priv_stm32h7_fdcan_driver[2u];",
-        "static stm32h7_sdmmc_priv_storage g_os_drv_priv_stm32h7_sdmmc_driver[1u];",
-        "static stm32h7_eth_priv_storage g_os_drv_priv_stm32h7_eth_driver[1u];",
-        "static stm32h7_ospi_flash_priv_storage g_os_drv_priv_stm32h7_ospi_flash_driver[1u];",
-        "static stm32h7_crc_priv_storage g_os_drv_priv_stm32h7_crc_driver[1u];",
-        "static stm32h7_rng_priv_storage g_os_drv_priv_stm32h7_rng_driver[1u];",
-        "static stm32h7_iwdg_priv_storage g_os_drv_priv_stm32h7_iwdg_driver[1u];",
-        "static stm32h7_wwdg_priv_storage g_os_drv_priv_stm32h7_wwdg_driver[1u];",
-        "static stm32h7_rtc_priv_storage g_os_drv_priv_stm32h7_rtc_driver[1u];",
-        "static stm32h7_usb_device_priv_storage g_os_drv_priv_stm32h7_usb_device_driver[1u];",
-        "static w25qxx_priv_storage g_os_drv_priv_w25qxx_driver[1u];",
-        "static yt8512h_priv_storage g_os_drv_priv_yt8512h_driver[1u];",
+        "g_os_drv_priv_",
+        ".priv_pool",
+        ".priv_pool_cap",
+        ".priv_stride",
+        ".dev_pool",
+        ".dev_capacity",
+        "g_os_device_descs",
+        "g_os_resource_pool",
+        "g_os_config_arena",
+        "g_os_storage_pools",
+        ".storage_pools",
+        ".device_capacity",
+        ".resource_capacity",
+        ".config_arena"
     })
     {
-        if (!typedFwC.Contains(expectedPrivDecl, StringComparison.Ordinal))
-            throw new Exception($"typed_firmware.c missing exact driver private state pool: {expectedPrivDecl}");
+        if (typedFwC.Contains(forbiddenSymbol, StringComparison.Ordinal))
+            throw new Exception($"typed_firmware.c must not emit deleted static pool/capacity symbol '{forbiddenSymbol}'.");
     }
-
-    if (!typedFwC.Contains(".priv_pool = (uint8_t *)g_os_drv_priv_stm32h7_uart_driver,\n    .priv_pool_cap = 2u,\n    .priv_stride = (uint32_t)sizeof(stm32h7_uart_priv_storage)", StringComparison.Ordinal) ||
-        !typedFwC.Contains(".priv_pool = (uint8_t *)g_os_drv_priv_stm32h7_gpio_driver,\n    .priv_pool_cap = 7u,\n    .priv_stride = (uint32_t)sizeof(stm32h7_gpio_priv_storage)", StringComparison.Ordinal) ||
-        !typedFwC.Contains(".priv_pool = NULL,\n    .priv_pool_cap = 0u,\n    .priv_stride = 0u", StringComparison.Ordinal) ||
-        typedFwC.Contains("g_os_drv_priv_stm32h7_fmc_sdram_driver", StringComparison.Ordinal))
-        throw new Exception("typed_firmware.c g_os_drivers[] priv_pool/priv_pool_cap/priv_stride binding mismatch.");
+    if (!typedFwC.Contains(".dev_align = (uint32_t)_Alignof(os_uart_dev),", StringComparison.Ordinal) ||
+        !typedFwC.Contains(".dev_stride = (uint32_t)sizeof(os_uart_dev),", StringComparison.Ordinal))
+        throw new Exception("typed_firmware.c g_os_families[] missing .dev_align/.dev_stride metadata.");
 
     string boardHex = File.ReadAllText(Path.Combine(boot, "board-dtb.hex"));
     if (!boardHex.Contains(":02000004080E", StringComparison.Ordinal) ||
@@ -421,83 +409,35 @@ try
         var sharedGateProfile = HardwareProfile.From(new SharedClockGateBoard());
         sharedGateProfile.Validate();
 
-        // Step 0 checks: slimmed DTB, schema-accurate config_arena & resource_pool, 16-lightweight-device board,
+        // Step 0 checks: slimmed DTB, unified dynamic storage invariance,
         // analog_switch/initial_high pin semantics, IStm32H7ClockConsumer, and Pll2P/Pll2Q.
         {
             byte[] mainDtbBytes = File.ReadAllBytes(Path.Combine(boot, "board.dtb"));
             if (mainDtbBytes.Length >= 48_000)
-                throw new Exception($"Expected slimmed 30-device ics-stm32h723zg board.dtb < 48000 B, got {mainDtbBytes.Length} B.");
+                throw new Exception($"Expected slimmed 43-device ics-stm32h723zg board.dtb < 48000 B, got {mainDtbBytes.Length} B.");
 
-            static uint ExtractBracketUInt(string src, string prefix)
-            {
-                int i = src.IndexOf(prefix, StringComparison.Ordinal);
-                if (i < 0)
-                    throw new Exception($"Missing '{prefix}' in typed_firmware.c.");
-                int start = i + prefix.Length;
-                int end = src.IndexOf("u];", start, StringComparison.Ordinal);
-                if (end <= start)
-                    throw new Exception($"Malformed size for '{prefix}'.");
-                return uint.Parse(src.AsSpan(start, end - start), System.Globalization.CultureInfo.InvariantCulture);
-            }
-
-            uint realResPool = ExtractBracketUInt(typedFwMainCheck, "static os_resource g_os_resource_pool[");
-            uint realArena = ExtractBracketUInt(typedFwMainCheck, "static uint8_t g_os_config_arena[");
             byte[] derivedBDtbBytes = File.ReadAllBytes(Path.Combine(boot, "ics-stm32h723zg-b.dtb"));
-            Console.WriteLine($"[INFO] 43-device ics-stm32h723zg: board.dtb={mainDtbBytes.Length} B, board_b.dtb={derivedBDtbBytes.Length} B, g_os_resource_pool={realResPool}, g_os_config_arena={realArena} B.");
+            Console.WriteLine($"[INFO] 43-device ics-stm32h723zg: board.dtb={mainDtbBytes.Length} B, board_b.dtb={derivedBDtbBytes.Length} B.");
             if (mainDtbBytes.Length != 37_252)
                 throw new Exception($"Expected emitter v3 4B-aligned standard FDT board.dtb == 37252 B, got {mainDtbBytes.Length} B.");
             if (derivedBDtbBytes.Length != 8_176)
                 throw new Exception($"Expected Wave C slimmed standard FDT ics-stm32h723zg-b.dtb == 8176 B, got {derivedBDtbBytes.Length} B.");
-            if (realResPool > 96u)
-                throw new Exception($"Expected slimmed 43-device ics-stm32h723zg g_os_resource_pool <= 96, got {realResPool}.");
-            if (realArena > 13_500u)
-                throw new Exception($"Expected exact-sized Wave C 43-device ics-stm32h723zg g_os_config_arena <= 13500 B, got {realArena} B.");
 
-            // Wave B / I39: Real 33-device main board without DerivedBoards MUST emit identical fingerprint & g_os_config_arena.
+            // Wave B / I39: Real main board without DerivedBoards MUST emit identical fingerprint & typed_firmware.c.
             var realMainOnlyProfile = HardwareProfile.From(profile.MainBoard, mainSourceFile: "devicetree/board.cs");
             byte[] realMainOnlyFp = FirmwareFingerprintEmitter.ComputeBytes(realMainOnlyProfile);
             byte[] realWithDerivedFp = FirmwareFingerprintEmitter.ComputeBytes(profile);
             if (!realMainOnlyFp.SequenceEqual(realWithDerivedFp))
                 throw new Exception("I39 violation: real ics-stm32h723zg firmware fingerprint changed when DerivedBoards were removed.");
-            byte[] realMainOnlyDtb = PlatformDtbWriter.Write(realMainOnlyProfile.MainPlatform, realMainOnlyFp);
-            string realMainOnlyFwC = TypedFirmwareEmitter.Emit(realMainOnlyProfile, (uint)realMainOnlyDtb.Length);
-            uint realMainOnlyArena = ExtractBracketUInt(realMainOnlyFwC, "static uint8_t g_os_config_arena[");
-            if (realMainOnlyArena != realArena)
-                throw new Exception($"I39 violation: real ics-stm32h723zg g_os_config_arena differed without DerivedBoards ({realMainOnlyArena} vs {realArena}).");
 
-            // Wave B / Gate 1 Host Guard: a derived board exceeding g_os_config_arena must be rejected at Host build time
-            // with OSCFG_CONFIG_MISSING pointing to Firmware.Capacity (never silent runtime OOM).
-            bool caughtArenaOverflow = false;
-            try
-            {
-                _ = HardwareProfile.From(
-                    new ArenaCapTestMainBoard(),
-                    [(new ArenaCapTestOverflowDerivedBoard(), "devicetree/derived/arena_overflow.cs")]);
-            }
-            catch (InvalidDataException ex) when (
-                ex.Message.Contains("OSCFG_CONFIG_MISSING", StringComparison.Ordinal) &&
-                ex.Message.Contains("g_os_config_arena", StringComparison.Ordinal) &&
-                ex.Message.Contains("Firmware.Capacity", StringComparison.Ordinal))
-            {
-                caughtArenaOverflow = true;
-            }
-            if (!caughtArenaOverflow)
-                throw new Exception("Derived board exceeding g_os_config_arena must fail Host validation with OSCFG_CONFIG_MISSING and Firmware.Capacity guidance.");
+            // Dynamic config arena: a derived board with a 4096-byte config string succeeds with zero static capacity declarations.
+            var dynDerivedProfile = HardwareProfile.From(
+                new ArenaCapTestMainBoard(),
+                [(new ArenaCapTestOverflowDerivedBoard(), "devicetree/derived/arena_large_str.cs")]);
+            dynDerivedProfile.Validate();
 
-            // 16 lightweight single-pin devices must NOT trigger 3 KB/device arena bloat (< 8 KB) or 12x resource bloat.
-            var light16Profile = HardwareProfile.From(new SixteenLightweightPinBoard());
-            byte[] light16Fp = FirmwareFingerprintEmitter.ComputeBytes(light16Profile);
-            byte[] light16Dtb = PlatformDtbWriter.Write(light16Profile.MainPlatform, light16Fp);
-            string light16FwC = TypedFirmwareEmitter.Emit(light16Profile, (uint)light16Dtb.Length);
-            uint light16Res = ExtractBracketUInt(light16FwC, "static os_resource g_os_resource_pool[");
-            uint light16Arena = ExtractBracketUInt(light16FwC, "static uint8_t g_os_config_arena[");
-            if (light16Res > 32u)
-                throw new Exception($"16 lightweight devices expected g_os_resource_pool <= 32, got {light16Res}.");
-            if (light16Arena >= 8_192u)
-                throw new Exception($"16 lightweight devices expected g_os_config_arena < 8192 B, got {light16Arena} B.");
-
-            // P1-2: Swapping OS_FAMILY_NONE driver instance counts (2A+1B vs 1A+2B, same total devices/resources)
-            // MUST produce distinct firmware fingerprints because priv_pool_cap differs, while staying Gate-1 invariant to DerivedBoards.
+            // Dynamic driver private state: swapping OS_FAMILY_NONE driver instance counts (2A+1B vs 1A+2B)
+            // with the same compiled driver set produces identical firmware fingerprint (no static priv_pool_cap).
             var swapProfAB = HardwareProfile.From(new SwappedNonePrivBoard(countA: 2, countB: 1));
             var swapProfBA = HardwareProfile.From(new SwappedNonePrivBoard(countA: 1, countB: 2));
             var swapProfABWithDerived = HardwareProfile.From(
@@ -506,10 +446,10 @@ try
             string fpSwapAB = FirmwareFingerprintEmitter.ComputeHex(swapProfAB);
             string fpSwapBA = FirmwareFingerprintEmitter.ComputeHex(swapProfBA);
             string fpSwapABDerived = FirmwareFingerprintEmitter.ComputeHex(swapProfABWithDerived);
-            if (fpSwapAB == fpSwapBA)
-                throw new Exception("P1-2: FirmwareFingerprintEmitter must hash effective priv_pool_cap so 2A+1B vs 1A+2B OS_FAMILY_NONE boards never collide.");
+            if (fpSwapAB != fpSwapBA)
+                throw new Exception("Unified dynamic storage: same compiled driver set with swapped instance counts (2A+1B vs 1A+2B) must share firmware fingerprint.");
             if (fpSwapAB != fpSwapABDerived)
-                throw new Exception("P1-2 / Gate 1: driver_priv_caps_v1 hash must remain invariant when DerivedBoards are added.");
+                throw new Exception("Gate 1: firmware fingerprint must remain invariant when DerivedBoards are added.");
 
             // Pin entry semantics: Analog mode keeps *_C analog_switch OPEN (false); digital closes it (true);
             // active-low SPI CS pre-latches initial_high=true, active-high pre-latches initial_high=false.
@@ -738,7 +678,7 @@ try
                 throw new Exception($"STM32H7 firmware_layout.ld must use Situation B multi-symbol fallback:\n{layLd}");
 
             string fwText = File.ReadAllText(Path.Combine(dir, "typed_firmware.c"));
-            for (int sec = 1; sec <= 10; sec++)
+            for (int sec = 1; sec <= 9; sec++)
             {
                 if (!fwText.Contains($"/* === {sec}. ", StringComparison.Ordinal))
                     throw new Exception($"typed_firmware.c missing section banner {sec} in {dir}.");
@@ -766,15 +706,20 @@ try
             throw new Exception("H743 typed_firmware.c missing SDMMC2_BASE for onboard sdnand0.");
         foreach (string h743Expected in new[]
         {
-            "static os_mtd_dev g_os_mtd_devs[3u];",
-            "static os_rng_dev g_os_rng_devs[1u];",
-            "static stm32h7_rng_priv_storage g_os_drv_priv_stm32h7_rng_driver[1u];",
-            "static stm32h7_internal_flash_priv_storage g_os_drv_priv_stm32h7_internal_flash_driver[1u];",
-            "static at24cxx_priv_storage g_os_drv_priv_at24cxx_driver[1u];",
+            "OS_FAMILY_MTD",
+            "OS_FAMILY_RNG",
+            "stm32h7_rng_driver",
+            "stm32h7_internal_flash_driver",
+            "at24cxx_driver",
         })
         {
             if (!h743FwText.Contains(h743Expected, StringComparison.Ordinal))
-                throw new Exception($"H743 typed_firmware.c missing expected Batch 3A pool: {h743Expected}");
+                throw new Exception($"H743 typed_firmware.c missing expected registry symbol: {h743Expected}");
+        }
+        foreach (string h743Forbidden in new[] { "g_os_mtd_devs", "g_os_rng_devs", "g_os_drv_priv_" })
+        {
+            if (h743FwText.Contains(h743Forbidden, StringComparison.Ordinal))
+                throw new Exception($"H743 typed_firmware.c must not emit deleted static pool: {h743Forbidden}");
         }
 
         // !hasFlash RAM-only firmware_layout.ld test + OnChipHeapSpecEmitter '+' escaping test
@@ -791,22 +736,20 @@ try
             !plusHeapJson.Contains("SRAM+0", StringComparison.Ordinal))
             throw new Exception($"OnChipHeapSpecEmitter must not escape '+' as \\u002B:\n{plusHeapJson}");
 
-        // Fingerprint v2: extraFirmwareSymbols order & duplicate independence (directly testing FirmwareFingerprintEmitter)
+        // Fingerprint v3: extraFirmwareSymbols order & duplicate independence (directly testing FirmwareFingerprintEmitter)
         var computeInternal = typeof(FirmwareFingerprintEmitter).GetMethod(
             "ComputeBytes",
             System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic,
             null,
             [
                 typeof(IPlatform),
-                typeof(IReadOnlyDictionary<string, IReadOnlyDictionary<string, uint>>),
-                typeof(IReadOnlyDictionary<string, uint>),
                 typeof(bool),
                 typeof(IReadOnlyList<string>)
             ],
             null) ?? throw new Exception("Missing internal FirmwareFingerprintEmitter.ComputeBytes overload.");
-        byte[] fpSymA = (byte[])computeInternal.Invoke(null, [profile.MainPlatform, profile.FamilyCapacities, profile.DriverCapacities, profile.RequiresDma, (IReadOnlyList<string>)["Z_SYM", "A_SYM", "M_SYM"]])!;
-        byte[] fpSymB = (byte[])computeInternal.Invoke(null, [profile.MainPlatform, profile.FamilyCapacities, profile.DriverCapacities, profile.RequiresDma, (IReadOnlyList<string>)["A_SYM", "M_SYM", "Z_SYM", "A_SYM"]])!;
-        byte[] fpSymNone = (byte[])computeInternal.Invoke(null, [profile.MainPlatform, profile.FamilyCapacities, profile.DriverCapacities, profile.RequiresDma, null])!;
+        byte[] fpSymA = (byte[])computeInternal.Invoke(null, [profile.MainPlatform, profile.RequiresDma, (IReadOnlyList<string>)["Z_SYM", "A_SYM", "M_SYM"]])!;
+        byte[] fpSymB = (byte[])computeInternal.Invoke(null, [profile.MainPlatform, profile.RequiresDma, (IReadOnlyList<string>)["A_SYM", "M_SYM", "Z_SYM", "A_SYM"]])!;
+        byte[] fpSymNone = (byte[])computeInternal.Invoke(null, [profile.MainPlatform, profile.RequiresDma, null])!;
         if (!fpSymA.SequenceEqual(fpSymB) || fpSymA.SequenceEqual(fpSymNone))
             throw new Exception("FirmwareFingerprintEmitter extraFirmwareSymbols must be order/duplicate independent and affect hash.");
 
@@ -1344,8 +1287,7 @@ sealed class IrqOnlyH723Board : BoardDefinition
     public override Chosen Chosen => new() { Console = "uart0" };
     public override FirmwareDecl Firmware => new()
     {
-        Dtb = DtbPartition.Flash(0x080E0000, 16 * 1024),
-        Capacity = [UartFamily.Max(devices: 2)]
+        Dtb = DtbPartition.Flash(0x080E0000, 16 * 1024)
     };
 }
 
@@ -1571,8 +1513,7 @@ sealed class TaggedNonePrivNode(string name, ChipPin pin, DriverRef driverRef) :
         Header: "<arch/chip/stm32h7_gpio.h>",
         ConfigSymbol: "STM32H7_UART",
         Family: NoneFamily.Ref,
-        ConfigSchema: HwSchema,
-        PrivStateType: new CType("stm32h7_gpio_priv_storage", "<arch/chip/stm32h7_gpio_driver.h>"));
+        ConfigSchema: HwSchema);
 
     public static readonly DriverRef DriverB = new(
         Symbol: "fake_none_priv_b_driver",
@@ -1580,8 +1521,7 @@ sealed class TaggedNonePrivNode(string name, ChipPin pin, DriverRef driverRef) :
         Header: "<arch/chip/stm32h7_gpio.h>",
         ConfigSymbol: "STM32H7_UART",
         Family: NoneFamily.Ref,
-        ConfigSchema: HwSchema,
-        PrivStateType: new CType("stm32h7_gpio_priv_storage", "<arch/chip/stm32h7_gpio_driver.h>"));
+        ConfigSchema: HwSchema);
 
     public string Name => name;
     public IDeviceNode? Parent => null;

@@ -39,10 +39,9 @@ public interface IDacNode : IDeviceNode
     bool HasDmaStream { get; }
 }
 
-public sealed class DacFamily : DeviceCountFamilyPackageBase
+public sealed class DacFamily : FamilyPackageBase
 {
     public const string FamilyKind = "dac";
-    public const string DevicesBudgetKey = "devices";
     public const byte MaxChannels = 4;
 
     private const string DacPublicHeader = "<nuttx/typed/dac.h>";
@@ -84,8 +83,6 @@ public sealed class DacFamily : DeviceCountFamilyPackageBase
 
     public override string CFamilyEnumMacro => "OS_FAMILY_DAC";
 
-    protected override string DisplayName => "DAC";
-
     public override bool IsSessionParked => true;
 
     public override string? ResetFunction => "os_dac_family_reset";
@@ -109,7 +106,6 @@ public sealed class DacFamily : DeviceCountFamilyPackageBase
 
     public static DriverSupport Support(
         DriverRef driver,
-        uint maxDevices = 1,
         bool withDma = false,
         IReadOnlyList<string>? extraConfigSymbols = null,
         [CallerFilePath] string file = "",
@@ -121,14 +117,6 @@ public sealed class DacFamily : DeviceCountFamilyPackageBase
             throw new ArgumentException(
                 $"Driver '{driver.Symbol}' belongs to family '{driver.Family.Name}', expected '{Ref.Name}'.",
                 nameof(driver));
-        }
-
-        if (maxDevices == 0u)
-        {
-            throw new ArgumentOutOfRangeException(
-                nameof(maxDevices),
-                maxDevices,
-                "OSCFG_CONFIG_MISSING: DAC DriverSupport maxDevices must be greater than 0.");
         }
 
         if (withDma && !driver.SupportsDma)
@@ -164,21 +152,10 @@ public sealed class DacFamily : DeviceCountFamilyPackageBase
 
         return new DriverSupport(
             driver,
-            maxDevices,
-            new Dictionary<string, uint>(StringComparer.Ordinal) { [DevicesBudgetKey] = maxDevices },
             mergedExtra,
             new SourceRef(file, member),
             transports);
     }
-
-    public static FamilyCapacity Max(
-        uint devices,
-        [CallerFilePath] string file = "",
-        [CallerMemberName] string member = "") =>
-        new(
-            Ref,
-            new Dictionary<string, uint>(StringComparer.Ordinal) { [DevicesBudgetKey] = devices },
-            new SourceRef(file, member));
 
     public static bool IsDacFamily(FamilyRef? f) =>
         IsFamilyName(f, FamilyKind);

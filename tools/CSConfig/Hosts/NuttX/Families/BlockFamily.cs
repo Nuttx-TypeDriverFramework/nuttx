@@ -38,11 +38,8 @@ public static class PosixVfs
         new(target, path, new SourceRef(file, member));
 }
 
-public sealed class BlockFamily : StoragePoolFamilyPackageBase
+public sealed class BlockFamily : FamilyPackageBase
 {
-    public const string DevicesBudgetKey = "devices";
-    public const string BounceBytesBudgetKey = "bounceBytes";
-
     public const uint SectorBytes = 512u;
     public const uint DefaultBounceSectors = 8u;
     public const uint MinBounceSectors = 2u;
@@ -80,18 +77,6 @@ public sealed class BlockFamily : StoragePoolFamilyPackageBase
 
     public override string CFamilyEnumMacro => "OS_FAMILY_BLOCK";
 
-    protected override string DisplayName => "Block";
-
-    protected override string StorageBudgetKey => BounceBytesBudgetKey;
-
-    protected override string StoragePoolSymbol => "g_os_block_bounce_pool";
-
-    protected override string SubsetDeviceNoun => "block device(s)";
-
-    protected override string SubsetStorageNoun => "block bounce byte(s)";
-
-    protected override string ZeroDeviceNoun => "block devices";
-
     public override bool IsSessionParked => true;
 
     public override string? ResetFunction => "os_block_family_reset";
@@ -101,92 +86,6 @@ public sealed class BlockFamily : StoragePoolFamilyPackageBase
     public override string? PosixBridgePathFunction => "os_block_posix_bridge_path";
 
     public override int TeardownOrder => 31;
-
-    protected override uint GetDefaultStorageBytesPerDevice(uint effectiveAlign) =>
-        DefaultBounceSectors * SectorBytes;
-
-    protected override ulong GetAlsoSupportDefaultStorageBytes(
-        DriverSupport support,
-        ulong supDevices64,
-        uint effectiveAlign) =>
-        SupportUsesDma(support)
-            ? SaturatingMul(supDevices64, DefaultBounceSectors * SectorBytes)
-            : 0UL;
-
-    protected override bool ShouldScaleStorageForExtraDevices(
-        IReadOnlyList<IDeviceNode> mainDevices,
-        IReadOnlyList<DriverSupport> alsoSupport,
-        uint minStorageBytes) =>
-        minStorageBytes > 0u ||
-        mainDevices.Any(d => MatchesFamily(d.Family) && d is IDmaTransportNode { UsesDmaTransport: true }) ||
-        alsoSupport.Any(sup => MatchesFamily(sup.Driver.Family) && SupportUsesDma(sup));
-
-    protected override void ValidateAlsoSupportStorageBytes(
-        DriverSupport support,
-        ulong supDevices64,
-        ulong supStorage64,
-        uint effectiveAlign,
-        SourceRef supSrc,
-        ValidationContext ctx)
-    {
-        ulong maxPerEntryBounce64 = SaturatingMul(supDevices64, (ulong)MaxBounceSectors * SectorBytes);
-
-        if (support.RequestedTransports is { Count: > 0 } reqModes &&
-            !reqModes.Contains(TransportMode.Dma) &&
-            supStorage64 > 0UL)
-        {
-            ctx.Error(supSrc, "OSCFG_DMA_DOMAIN",
-                $"Block Firmware.AlsoSupport bounceBytes ({supStorage64}) must be 0 when DMA transport is not requested.");
-        }
-        else if (supStorage64 > uint.MaxValue)
-        {
-            ctx.Error(supSrc, "OSCFG_DMA_DOMAIN",
-                $"Block Firmware.AlsoSupport bounceBytes ({supStorage64}) exceeds 32-bit pool limit ({uint.MaxValue} bytes).");
-        }
-        else if (supStorage64 > 0UL &&
-                 (supStorage64 < (ulong)MinBounceSectors * SectorBytes || (supStorage64 % SectorBytes) != 0UL))
-        {
-            ctx.Error(supSrc, "OSCFG_DMA_DOMAIN",
-                $"Block Firmware.AlsoSupport bounceBytes ({supStorage64}) must be 0 or an integer multiple of {SectorBytes} bytes (>= {MinBounceSectors * SectorBytes} bytes).");
-        }
-        else if (supStorage64 > 0UL && effectiveAlign > SectorBytes && (supStorage64 % effectiveAlign) != 0UL)
-        {
-            ctx.Error(supSrc, "OSCFG_DMA_DOMAIN",
-                $"Block Firmware.AlsoSupport bounceBytes ({supStorage64}) must be a multiple of {effectiveAlign} bytes.");
-        }
-        else if (supDevices64 > 0UL && supStorage64 > maxPerEntryBounce64)
-        {
-            ctx.Error(supSrc, "OSCFG_DMA_DOMAIN",
-                $"Block Firmware.AlsoSupport bounceBytes ({supStorage64}) exceeds {MaxBounceSectors} sectors ({MaxBounceSectors * SectorBytes} bytes) per device.");
-        }
-    }
-
-    protected override bool ValidateExplicitCapacityStorageBytes(
-        uint value,
-        uint effectiveAlign,
-        SourceRef src,
-        ValidationContext ctx)
-    {
-        if (value > 0u && (value < MinBounceSectors * SectorBytes || (value % SectorBytes) != 0u))
-        {
-            ctx.Error(src, "OSCFG_DMA_DOMAIN",
-                $"Block Firmware.Capacity bounceBytes ({value}) must be 0 or an integer multiple of {SectorBytes} bytes (>= {MinBounceSectors * SectorBytes} bytes).");
-            return false;
-        }
-
-        if (value > 0u && effectiveAlign > SectorBytes && (value % effectiveAlign) != 0u)
-        {
-            ctx.Error(src, "OSCFG_DMA_DOMAIN",
-                $"Block Firmware.Capacity bounceBytes ({value}) must be a multiple of {effectiveAlign} bytes.");
-            return false;
-        }
-
-        return true;
-    }
-
-    private static bool SupportUsesDma(DriverSupport sup) =>
-        sup.ExtraConfigSymbols?.Contains("OS_DMA", StringComparer.Ordinal) == true ||
-        sup.RequestedTransports?.Contains(TransportMode.Dma) == true;
 
     public override string? DescribeDevice(IDeviceNode node)
     {
@@ -217,9 +116,7 @@ public sealed class BlockFamily : StoragePoolFamilyPackageBase
 
     public static DriverSupport Support(
         DriverRef driver,
-        uint maxDevices = 1,
         TransportMode transport = TransportMode.Dma,
-        uint? bounceSectors = null,
         IReadOnlyList<string>? extraConfigSymbols = null,
         [CallerFilePath] string file = "",
         [CallerMemberName] string member = "")
@@ -231,32 +128,6 @@ public sealed class BlockFamily : StoragePoolFamilyPackageBase
                 $"Driver '{driver.Symbol}' belongs to family '{driver.Family.Name}', expected '{Ref.Name}'.",
                 nameof(driver));
         }
-
-        if (maxDevices == 0u)
-        {
-            throw new ArgumentOutOfRangeException(
-                nameof(maxDevices),
-                maxDevices,
-                "OSCFG_CONFIG_MISSING: maxDevices must be greater than 0.");
-        }
-
-        ulong effectiveSectors64 = bounceSectors is uint bs
-            ? bs
-            : (transport == TransportMode.Dma ? (ulong)maxDevices * DefaultBounceSectors : 0UL);
-        ulong effectiveBounceBytes64 = effectiveSectors64 * SectorBytes;
-        if (effectiveBounceBytes64 > uint.MaxValue)
-        {
-            throw new ArgumentOutOfRangeException(
-                bounceSectors.HasValue ? nameof(bounceSectors) : nameof(maxDevices),
-                $"OSCFG_DMA_DOMAIN: Computed bounce buffer size ({effectiveBounceBytes64} bytes) exceeds 32-bit pool limit ({uint.MaxValue} bytes).");
-        }
-
-        uint effectiveBounceBytes = (uint)effectiveBounceBytes64;
-        var budgets = new Dictionary<string, uint>(StringComparer.Ordinal)
-        {
-            [DevicesBudgetKey] = maxDevices,
-            [BounceBytesBudgetKey] = effectiveBounceBytes
-        };
 
         List<string>? resolvedExtras = null;
         if (extraConfigSymbols is { Count: > 0 })
@@ -272,49 +143,9 @@ public sealed class BlockFamily : StoragePoolFamilyPackageBase
 
         return new DriverSupport(
             driver,
-            maxDevices,
-            budgets,
             resolvedExtras,
             new SourceRef(file, member),
             [transport]);
-    }
-
-    public static FamilyCapacity Max(
-        uint? devices = null,
-        uint? bounceBytes = null,
-        uint? bounceSectors = null,
-        [CallerFilePath] string file = "",
-        [CallerMemberName] string member = "")
-    {
-        uint? scaledFromSectors = null;
-        if (bounceSectors is uint bs)
-        {
-            ulong scaled64 = (ulong)bs * SectorBytes;
-            if (scaled64 > uint.MaxValue)
-            {
-                throw new ArgumentOutOfRangeException(
-                    nameof(bounceSectors),
-                    bs,
-                    $"OSCFG_DMA_DOMAIN: bounceSectors ({bs} * {SectorBytes} = {scaled64}) exceeds 32-bit pool limit ({uint.MaxValue} bytes).");
-            }
-            scaledFromSectors = (uint)scaled64;
-        }
-
-        if (bounceBytes is uint bb && scaledFromSectors is uint sBytes && bb != sBytes)
-        {
-            throw new ArgumentException(
-                $"Conflicting bounceBytes ({bb}) and bounceSectors ({bounceSectors!.Value} * {SectorBytes} = {sBytes}).",
-                nameof(bounceBytes));
-        }
-
-        var limits = new Dictionary<string, uint>(StringComparer.Ordinal);
-        if (devices is uint d)
-            limits[DevicesBudgetKey] = d;
-        if (bounceBytes is uint bBytes)
-            limits[BounceBytesBudgetKey] = bBytes;
-        else if (scaledFromSectors is uint resolvedSectorsBytes)
-            limits[BounceBytesBudgetKey] = resolvedSectorsBytes;
-        return new FamilyCapacity(Ref, limits, new SourceRef(file, member));
     }
 
     public override IReadOnlyList<IDeviceNode> CompilePlatformDevices(
@@ -393,13 +224,12 @@ public sealed class BlockFamily : StoragePoolFamilyPackageBase
         IsFamilyName(f, "block");
 }
 
-public abstract record BlockNodeBase : DeviceNode, IBindableDeviceNode, IDmaTransportNode, IValidatedStorageNode
+public abstract record BlockNodeBase : DeviceNode, IBindableDeviceNode, IDmaTransportNode
 {
     // Per-segment inode name ceiling matching NuttX default CONFIG_NAME_MAX (32 chars).
     private const int MaxVfsSegmentChars = 31;
     private IChip? boundChip;
     private StorageRequest? bounceStorage;
-    private (DeviceNode Owner, StorageRequest Request)? lastValidatedStorage;
 
     protected BlockNodeBase(
         string name,
@@ -464,16 +294,11 @@ public abstract record BlockNodeBase : DeviceNode, IBindableDeviceNode, IDmaTran
         }
     }
 
-    public bool IsStorageValidated(StorageRequest request) =>
-        lastValidatedStorage is { } s && ReferenceEquals(s.Owner, this) && Equals(s.Request, request);
-
     public virtual IDeviceNode Bind(NodeBindContext ctx)
     {
         var clone = ctx.IsRemapOnly ? this with { } : this with { CompiledVfsPath = null };
         if (ctx.Chip is not null)
             clone.boundChip = ctx.Chip;
-        if (!ctx.IsRemapOnly)
-            clone.lastValidatedStorage = null;
         return clone;
     }
 
@@ -513,7 +338,6 @@ public abstract record BlockNodeBase : DeviceNode, IBindableDeviceNode, IDmaTran
     public override void Validate(ValidationContext ctx)
     {
         ArgumentNullException.ThrowIfNull(ctx);
-        lastValidatedStorage = null;
 
         FamilyDmaValidation.ValidateStandaloneDeviceName(ctx, Source, Name);
 
@@ -581,7 +405,6 @@ public abstract record BlockNodeBase : DeviceNode, IBindableDeviceNode, IDmaTran
                 {
                     ulong mask = (1UL << (int)txMid) | (1UL << (int)rxMid);
                     string masterDesc = txMid == rxMid ? $"DMA master ID {txMid}" : $"DMA master mask 0x{mask:X}";
-                    lastValidatedStorage = BounceStorage is { } req ? (this, req) : null;
                     FamilyDmaValidation.ValidateBufferPoolReachability(
                         ctx, Source, devLabel, "bounce", Chip, MemoryWindows, BounceMemoryDomain, mask, masterDesc, EffectiveBounceBytes);
                 }
@@ -717,16 +540,12 @@ public abstract record SdmmcSlotNodeBase : BlockNodeBase, IExtraConfigNode
 
     public static DriverSupport Support(
         DriverRef driver,
-        uint maxDevices = 1,
         TransportMode transport = TransportMode.Dma,
-        uint? bounceSectors = null,
         [CallerFilePath] string file = "",
         [CallerMemberName] string member = "") =>
         BlockFamily.Support(
             driver,
-            maxDevices,
             transport,
-            bounceSectors,
             extraConfigSymbols: transport == TransportMode.Dma ? DmaExtraConfigSymbols : NonDmaExtraConfigSymbols,
             file: file,
             member: member);

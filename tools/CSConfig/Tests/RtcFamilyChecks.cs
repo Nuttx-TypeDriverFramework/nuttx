@@ -109,7 +109,7 @@ using ST.STM32.STM32H7.STM32H743;
                fwC.Contains("OS_FAMILY_RTC", StringComparison.Ordinal) &&
                fwC.Contains("os_rtc_family_reset", StringComparison.Ordinal) &&
                fwC.Contains("os_rtc_post_boot", StringComparison.Ordinal) &&
-               fwC.Contains("g_os_rtc_devs[1u]", StringComparison.Ordinal) &&
+               !fwC.Contains("g_os_rtc_devs", StringComparison.Ordinal) &&
                fwC.Contains("<nuttx/typed/backend/rtc_storage.h>", StringComparison.Ordinal) &&
                fwC.Contains("OS_FIELD(os_rtc_family_config_t, sync_wall_clock, BOOL)", StringComparison.Ordinal) &&
                !fwC.Contains("OS_FIELD(os_rtc_family_config_t, reserved", StringComparison.Ordinal),
@@ -176,9 +176,7 @@ using ST.STM32.STM32H7.STM32H743;
     var alsoSupportProfile = HardwareProfile.From(
         new AlsoSupportRtcMainBoard(),
         [(new AlsoSupportRtcDerivedBoard(), "devicetree/derived/with_rtc.cs")]);
-    var cap = alsoSupportProfile.GetFamilyCapacity(RtcFamily.Ref);
-    Assert(cap[RtcFamily.DevicesBudgetKey] == 1u &&
-           alsoSupportProfile.ConfigRequirements.Any(r => r.Symbol == "OS_RTC" && r.Required) &&
+    Assert(alsoSupportProfile.ConfigRequirements.Any(r => r.Symbol == "OS_RTC" && r.Required) &&
            alsoSupportProfile.ConfigRequirements.Any(r => r.Symbol == "STM32H7_RTC" && r.Required),
         "AlsoSupport(Rtc.DriverRef) must reserve 1 RTC slot and require OS_RTC + STM32H7_RTC.");
 }
@@ -255,18 +253,10 @@ using ST.STM32.STM32H7.STM32H743;
         "cannot solve exact 1 Hz HSE_DIV",
         "HseDiv-Unsolvable");
 
-    // 5j. RtcFamily.Support / Capacity validation
+    // 5j. RtcFamily.Support validation
     AssertThrows<ArgumentException>(
         () => RtcFamily.Support(Gpio.DriverRef),
         "Support-WrongFamily");
-    AssertThrows<ArgumentOutOfRangeException>(
-        () => RtcFamily.Support(Rtc.DriverRef, maxDevices: 0u),
-        "Support-ZeroDevices");
-    ExpectOscfgError(
-        () => HardwareProfile.From(new H723RtcBoard(capacities: [RtcFamily.Max(devices: 0u)])),
-        "OSCFG_CONFIG_MISSING",
-        "cannot be less than",
-        "Capacity-BelowMin");
 }
 
 Console.WriteLine("RtcFamilyChecks: ALL PASSED");
@@ -379,8 +369,7 @@ sealed class H743RtcPinConflictBoard : BoardDefinition
 
 sealed class H723RtcBoard(
     Stm32H7RtcClockSource? clockSource = null,
-    Chosen? chosen = null,
-    IReadOnlyList<FamilyCapacity>? capacities = null) : BoardDefinition
+    Chosen? chosen = null) : BoardDefinition
 {
     private static readonly PartSelection H723 = STM32H723ZGT6.Chip;
 
@@ -404,8 +393,7 @@ sealed class H723RtcBoard(
     public override Chosen Chosen => chosen ?? new();
     public override FirmwareDecl Firmware => new()
     {
-        Dtb = DtbPartition.Flash(0x080E0000UL, 0x20000UL),
-        Capacity = capacities ?? []
+        Dtb = DtbPartition.Flash(0x080E0000UL, 0x20000UL)
     };
 }
 
@@ -506,7 +494,7 @@ sealed class AlsoSupportRtcMainBoard : BoardDefinition
     public override FirmwareDecl Firmware => new()
     {
         Dtb = DtbPartition.Flash(0x080E0000UL, 0x20000UL),
-        AlsoSupport = [RtcFamily.Support(Rtc.DriverRef, maxDevices: 1u)],
+        AlsoSupport = [RtcFamily.Support(Rtc.DriverRef)],
         OptionalAliases = [("rtc", RtcFamily.Ref)]
     };
 }

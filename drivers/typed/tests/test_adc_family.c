@@ -515,16 +515,30 @@ static const os_adc_stream_backend_ops g_mock_stream_ops_no_start =
 
 #define TOTAL_MOCK_DEVS (MOCK_ADC_COUNT + 1u)
 
-static os_adc_dev                    g_adc_devs[MOCK_ADC_COUNT];
 static mock_adc_hw                   g_adc_hw[MOCK_ADC_COUNT];
 static os_adc_family_config_t        g_adc_fcfg[MOCK_ADC_COUNT];
 
-static os_adc_stream_dev             g_stream_devs[1];
 static mock_stream_hw                g_stream_hw;
 static os_adc_stream_family_config_t g_stream_fcfg;
 
-static os_device_desc                g_devs[TOTAL_MOCK_DEVS];
 static os_alias_entry                g_aliases[8];
+
+static const os_device_desc *test_dev(uint32_t i)
+{
+  return os_platform_device_at(i);
+}
+
+static const os_adc_dev *test_adc_dev(uint32_t i)
+{
+  const os_device_desc *d = os_platform_device_at(i);
+  return d != NULL ? (const os_adc_dev *)(uintptr_t)d->runtime : NULL;
+}
+
+static const os_adc_stream_dev *test_stream_dev(void)
+{
+  const os_device_desc *d = os_platform_device_at(MOCK_ADC_COUNT);
+  return d != NULL ? (const os_adc_stream_dev *)(uintptr_t)d->runtime : NULL;
+}
 
 static const char *const k_adc_names[MOCK_ADC_COUNT] =
 {
@@ -620,10 +634,8 @@ static const os_family_entry g_fam_entries[2] =
     .family_fields = NULL,
     .family_field_count = 0u,
     .flags = 0u,
-    .dev_pool = (uint8_t *)g_adc_devs,
     .dev_stride = sizeof(os_adc_dev),
     .dev_align = _Alignof(os_adc_dev),
-    .dev_capacity = MOCK_ADC_COUNT,
     .reset = os_adc_family_reset
   },
   {
@@ -634,10 +646,8 @@ static const os_family_entry g_fam_entries[2] =
     .family_fields = NULL,
     .family_field_count = 0u,
     .flags = 0u,
-    .dev_pool = (uint8_t *)g_stream_devs,
     .dev_stride = sizeof(os_adc_stream_dev),
     .dev_align = _Alignof(os_adc_stream_dev),
-    .dev_capacity = 1u,
     .reset = os_adc_stream_family_reset
   }
 };
@@ -690,7 +700,6 @@ static void mock_adc_cache_clean_inv(uintptr_t addr, size_t len)
 static int setup_mock_adc_platform(void)
 {
   static uint8_t blob[4096];
-  static _Alignas(8) uint8_t arena[1024];
   static os_platform_boot_desc bd;
   uint8_t sblk[2048];
   size_t slen = 0u;
@@ -914,10 +923,6 @@ static int setup_mock_adc_platform(void)
     bd.driver_count       = 2u;
     bd.families           = g_fam_entries;
     bd.family_count       = 2u;
-    bd.devices            = g_devs;
-    bd.device_capacity    = TOTAL_MOCK_DEVS;
-    bd.config_arena       = arena;
-    bd.config_arena_bytes = sizeof(arena);
     bd.aliases            = g_aliases;
     bd.alias_count        = 8u;
     bd.system_clock_hz    = UINT64_C(550000000);
@@ -1031,10 +1036,10 @@ static int test_adc_lifecycle_and_info(void)
 
   /* Public os_adc_open_device checks (valid, wrong family, NULL, busy) */
   TEST_CHECK(os_adc_open_device(NULL, &h2).code == OS_INVALID_ARGUMENT);
-  TEST_CHECK(os_adc_open_device(&g_devs[0], NULL).code == OS_INVALID_ARGUMENT);
-  TEST_CHECK(os_adc_open_device(&g_devs[MOCK_ADC_COUNT], &h2).code == OS_TYPE_MISMATCH);
-  TEST_CHECK(os_adc_open_device(&g_devs[0], &h2).code == OS_OK && h2.v != 0u);
-  TEST_CHECK(os_adc_open_device(&g_devs[0], &h1).code == OS_BUSY && h1.v == 0u);
+  TEST_CHECK(os_adc_open_device(test_dev(0u), NULL).code == OS_INVALID_ARGUMENT);
+  TEST_CHECK(os_adc_open_device(test_dev(MOCK_ADC_COUNT), &h2).code == OS_TYPE_MISMATCH);
+  TEST_CHECK(os_adc_open_device(test_dev(0u), &h2).code == OS_OK && h2.v != 0u);
+  TEST_CHECK(os_adc_open_device(test_dev(0u), &h1).code == OS_BUSY && h1.v == 0u);
   TEST_CHECK(os_adc_close(h2, OS_DEADLINE_MS(100)).code == OS_OK);
 
   return 0;
@@ -1794,12 +1799,12 @@ static int test_adc_stream_listener_error_abort_close(void)
 
   /* Public os_adc_stream_open_device checks (valid, wrong family, NULL, busy) */
   TEST_CHECK(os_adc_stream_open_device(NULL, &h2).code == OS_INVALID_ARGUMENT);
-  TEST_CHECK(os_adc_stream_open_device(&g_devs[MOCK_ADC_COUNT], NULL).code ==
+  TEST_CHECK(os_adc_stream_open_device(test_dev(MOCK_ADC_COUNT), NULL).code ==
              OS_INVALID_ARGUMENT);
-  TEST_CHECK(os_adc_stream_open_device(&g_devs[0], &h2).code == OS_TYPE_MISMATCH);
-  TEST_CHECK(os_adc_stream_open_device(&g_devs[MOCK_ADC_COUNT], &h2).code == OS_OK &&
+  TEST_CHECK(os_adc_stream_open_device(test_dev(0u), &h2).code == OS_TYPE_MISMATCH);
+  TEST_CHECK(os_adc_stream_open_device(test_dev(MOCK_ADC_COUNT), &h2).code == OS_OK &&
              h2.v != 0u);
-  TEST_CHECK(os_adc_stream_open_device(&g_devs[MOCK_ADC_COUNT], &h).code == OS_BUSY &&
+  TEST_CHECK(os_adc_stream_open_device(test_dev(MOCK_ADC_COUNT), &h).code == OS_BUSY &&
              h.v == 0u);
   TEST_CHECK(os_adc_stream_close(h2, OS_DEADLINE_MS(100)).code == OS_OK);
 
@@ -2158,28 +2163,29 @@ static int test_w3_adc_reregister_cancel_errcount_and_context(void)
   {
     os_adc_family_config_t alt_fcfg = g_adc_fcfg[0];
     w3_adc_mock alt_mock;
-    uint8_t *orig_fcfg = g_devs[0].family_config;
+    const os_device_desc *dev0 = test_dev(0u);
+    const os_adc_dev *adc0 = test_adc_dev(0u);
+    os_device_desc alt_desc = *dev0;
 
     memset(&alt_mock, 0, sizeof(alt_mock));
     alt_mock.base.ops = &g_w3_adc_ops;
     alt_fcfg.vref_uv = UINT32_C(2500000);
-    g_devs[0].family_config = (uint8_t *)&alt_fcfg;
+    alt_desc.family_config = (uint8_t *)&alt_fcfg;
 
-    TEST_CHECK(os_adc_register_device(&g_devs[0], &alt_mock.base).code == OS_BUSY);
+    TEST_CHECK(os_adc_register_device(&alt_desc, &alt_mock.base).code == OS_BUSY);
     TEST_CHECK(os_adc_get_info(h, &info).code == OS_OK);
     TEST_CHECK(info.vref_uv == UINT32_C(3300000));
 
     TEST_CHECK(os_adc_close(h, OS_DEADLINE_MS(200)).code == OS_OK);
-    TEST_CHECK(os_adc_register_device(&g_devs[0], &g_adc_hw[0].base).code ==
-               OS_OK && g_adc_hw[0].base.owner == &g_adc_devs[0]);
+    TEST_CHECK(os_adc_register_device(&alt_desc, &g_adc_hw[0].base).code ==
+               OS_OK && g_adc_hw[0].base.owner == adc0);
     TEST_CHECK(os_adc_open(&k_se12, &h).code == OS_OK);
     TEST_CHECK(os_adc_get_info(h, &info).code == OS_OK);
     TEST_CHECK(info.vref_uv == UINT32_C(2500000));
 
-    g_devs[0].family_config = orig_fcfg;
     TEST_CHECK(os_adc_close(h, OS_DEADLINE_MS(200)).code == OS_OK);
-    TEST_CHECK(os_adc_register_device(&g_devs[0], &g_adc_hw[0].base).code ==
-               OS_OK && g_adc_hw[0].base.owner == &g_adc_devs[0]);
+    TEST_CHECK(os_adc_register_device(dev0, &g_adc_hw[0].base).code ==
+               OS_OK && g_adc_hw[0].base.owner == adc0);
     TEST_CHECK(os_adc_open(&k_se12, &h).code == OS_OK);
   }
 
@@ -2309,7 +2315,7 @@ static int test_w3_adc_reregister_cancel_errcount_and_context(void)
   TEST_CHECK(res.code == OS_INVALID_CONTEXT && res.domain == OS_DOMAIN_ADC);
   res = os_adc_open_path("/dev/typed/se12", &h_bad);
   TEST_CHECK(res.code == OS_INVALID_CONTEXT && res.domain == OS_DOMAIN_ADC);
-  res = os_adc_open_device(&g_devs[0], &h_bad);
+  res = os_adc_open_device(test_dev(0u), &h_bad);
   TEST_CHECK(res.code == OS_INVALID_CONTEXT && res.domain == OS_DOMAIN_ADC);
   res = os_adc_close(h, OS_DEADLINE_IMMEDIATE);
   TEST_CHECK(res.code == OS_INVALID_CONTEXT && res.domain == OS_DOMAIN_ADC);
@@ -2817,8 +2823,8 @@ static int test_d5_adc_stream_fail_closed_close(void)
    */
   g_stream_hw.fail_next_close = true;
   os_adc_stream_family_reset();
-  TEST_CHECK(g_stream_hw.base.owner == &g_stream_devs[0]);
-  TEST_CHECK(os_adc_stream_register_device(&g_devs[MOCK_ADC_COUNT],
+  TEST_CHECK(g_stream_hw.base.owner == test_stream_dev());
+  TEST_CHECK(os_adc_stream_register_device(test_dev(MOCK_ADC_COUNT),
                                            &g_stream_hw.base).code == OS_BUSY);
   return 0;
 }
@@ -2856,8 +2862,8 @@ static int test_d1_adc_fail_closed_close(void)
    */
   g_adc_hw[0].fail_next_close = true;
   os_adc_family_reset();
-  TEST_CHECK(g_adc_hw[0].base.owner == &g_adc_devs[0]);
-  TEST_CHECK(os_adc_register_device(&g_devs[0], &g_adc_hw[0].base).code ==
+  TEST_CHECK(g_adc_hw[0].base.owner == test_adc_dev(0u));
+  TEST_CHECK(os_adc_register_device(test_dev(0u), &g_adc_hw[0].base).code ==
              OS_BUSY);
   return 0;
 }

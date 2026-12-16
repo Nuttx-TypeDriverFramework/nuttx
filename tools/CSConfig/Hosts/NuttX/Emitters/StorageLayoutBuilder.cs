@@ -1,13 +1,7 @@
 using System.Numerics;
 using CSConfig.Hardware;
-using CSConfig.NuttX.Families;
 
 namespace CSConfig.NuttX;
-
-internal sealed record FirmwareStorageLayout(
-    IReadOnlyList<(FamilyRef Family, IReadOnlyList<FamilyStoragePool> Pools)> FamilyPools,
-    IReadOnlyDictionary<FamilyRef, FamilyStoragePool> DevicePoolsByFamily,
-    IReadOnlyList<FamilyStoragePool> GlobalStoragePools);
 
 internal static class StorageLayoutBuilder
 {
@@ -15,7 +9,24 @@ internal static class StorageLayoutBuilder
         IPlatform platform,
         ValidationContext ctx,
         string? sourceRootDirectory = null,
-        string? boardSourceFile = null)
+        string? boardSourceFile = null) =>
+        ValidateBoardDomainBudgetsWithManualWindows(
+            platform,
+            ctx,
+            sourceRootDirectory,
+            boardSourceFile,
+            manualHeapWindowsOverride: null,
+            isOverlay: false,
+            firmwareRequiresDmaOverride: null);
+
+    internal static void ValidateBoardDomainBudgetsWithManualWindows(
+        IPlatform platform,
+        ValidationContext ctx,
+        string? sourceRootDirectory,
+        string? boardSourceFile,
+        IReadOnlyList<string>? manualHeapWindowsOverride,
+        bool isOverlay = false,
+        bool? firmwareRequiresDmaOverride = null)
     {
         ArgumentNullException.ThrowIfNull(platform);
         ArgumentNullException.ThrowIfNull(ctx);
@@ -36,101 +47,313 @@ internal static class StorageLayoutBuilder
             return new SourceRef(normalizedDerivedFile, nameof(BoardDefinition.Devices));
         }
 
+        IReadOnlyList<MemoryWindow> platWindows = platform.MemoryWindows ?? [];
         var windowsByName = new Dictionary<string, MemoryWindow>(StringComparer.OrdinalIgnoreCase);
-        foreach (var w in platform.MemoryWindows)
-            windowsByName.TryAdd(w.Name.Trim(), w);
+        foreach (var w in platWindows)
+        {
+            if (w is not null && !string.IsNullOrWhiteSpace(w.Name))
+                windowsByName.TryAdd(w.Name.Trim(), w);
+        }
 
-        MemoryWindow? defaultRamWin = ResolveDefaultRamWindow(platform.Chip, platform.MemoryWindows);
-        string? defaultDomainName = defaultRamWin?.Name.Trim();
+        var onChipNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        if (platform.Chip?.MemoryWindows is not null)
+        {
+            foreach (var w in platform.Chip.MemoryWindows)
+            {
+                if (w is not null && !string.IsNullOrWhiteSpace(w.Name))
+                    onChipNames.Add(w.Name.Trim());
+            }
+        }
 
-        var usageByDomain = new Dictionary<string, (ulong TotalBytes, int DeviceCount, ulong MaxSingleBytes, SourceRef PreferredSource)>(StringComparer.OrdinalIgnoreCase);
+        MemoryWindow? defaultRamWin = ResolveDefaultRamWindow(platform.Chip, platWindows);
+        ulong krnHeapCap = ComputeEffectiveKrnHeapCapacityBytes(platform.Chip, platWindows, defaultRamWin);
+
+        bool effectiveFirmwareRequiresDma = firmwareRequiresDmaOverride ?? HardwareProfile.PlatformRequiresDma(platform);
+        IReadOnlyList<string> effectiveManualWindows = manualHeapWindowsOverride ?? platform.Firmware?.ManualHeapWindows ?? [];
+        var (_, autoManagedOnChipByName, _) = NuttXPlatform.ClassifyOnChipDmaWindows(platform.Chip, effectiveManualWindows);
+        var manualWindowNames = NuttXPlatform.BuildValidManualHeapWindowSet(effectiveManualWindows);
+
+        var usageByDomain = new Dictionary<string, (ulong TotalBytes, int SliceCount, int DeviceCount, ulong MaxSingleBytes, SourceRef PreferredSource)>(StringComparer.OrdinalIgnoreCase);
+        ulong omittedTotalBytes = 0UL;
+        var omittedDevices = new HashSet<IDeviceNode>(ReferenceEqualityComparer.Instance);
+        SourceRef? omittedPreferredSource = null;
+
+        var krnOnlyDevices = new HashSet<IDeviceNode>(ReferenceEqualityComparer.Instance);
+        SourceRef? krnOnlyPreferredSource = null;
+
         foreach (var dev in platform.Devices)
         {
-            SourceRef devSrc = (dev.Source ?? new SourceRef(boardSourceFile ?? platform.BoardName, dev.Name)).Normalize(sourceRootDirectory);
-            if (dev.Storage is null)
+            if (dev is null)
                 continue;
-            foreach (var st in dev.Storage)
+
+            SourceRef devSrc = (dev.Source ?? new SourceRef(boardSourceFile ?? platform.BoardName, dev.Name)).Normalize(sourceRootDirectory);
+            var storages = CollectUniqueDeviceCRefStorages(dev);
+            if (storages.Count == 0)
+                continue;
+
+            var countedDevForDomain = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var st in storages)
             {
-                if (st is null || st.Bytes == 0u)
-                    continue;
-                string? domain = !string.IsNullOrWhiteSpace(st.MemoryDomain)
-                    ? st.MemoryDomain.Trim()
-                    : defaultDomainName;
-                if (string.IsNullOrEmpty(domain))
-                    continue;
-                if (usageByDomain.TryGetValue(domain, out var entry))
+                if (st is null ||
+                    st.Bytes == 0u ||
+                    string.IsNullOrWhiteSpace(st.Name) ||
+                    !CValueValidation.TryValidateSingleLineStrictUtf8(st.Name, out _))
                 {
-                    usageByDomain[domain] = (
+                    continue;
+                }
+                uint align = st.Align == 0u ? 1u : st.Align;
+                if (!BitOperations.IsPow2(align))
+                    continue;
+                if (!CValueValidation.TryNormalizeOptionalSingleLineStrictUtf8(st.MemoryDomain, out string? normalizedDomain, out _))
+                    continue;
+
+                if (normalizedDomain is null)
+                {
+                    omittedTotalBytes = checked(omittedTotalBytes + st.Bytes);
+                    omittedDevices.Add(dev);
+                    omittedPreferredSource = PickSource(omittedPreferredSource, devSrc);
+                    continue;
+                }
+
+                bool isNewDevForDomain = countedDevForDomain.Add(normalizedDomain);
+                if (usageByDomain.TryGetValue(normalizedDomain, out var entry))
+                {
+                    usageByDomain[normalizedDomain] = (
                         checked(entry.TotalBytes + st.Bytes),
-                        entry.DeviceCount + 1,
+                        entry.SliceCount + 1,
+                        entry.DeviceCount + (isNewDevForDomain ? 1 : 0),
                         Math.Max(entry.MaxSingleBytes, st.Bytes),
                         PickSource(entry.PreferredSource, devSrc));
                 }
                 else
                 {
-                    usageByDomain[domain] = (st.Bytes, 1, st.Bytes, PickSource(null, devSrc));
+                    usageByDomain[normalizedDomain] = (
+                        st.Bytes,
+                        1,
+                        1,
+                        st.Bytes,
+                        PickSource(null, devSrc));
+                }
+
+                if (windowsByName.TryGetValue(normalizedDomain, out var win) &&
+                    (onChipNames.Count == 0 || onChipNames.Contains(win.Name.Trim())) &&
+                    IsWhollyInsideKrnHeapRange(platform.Chip, win, defaultRamWin))
+                {
+                    krnOnlyDevices.Add(dev);
+                    krnOnlyPreferredSource = PickSource(krnOnlyPreferredSource, devSrc);
                 }
             }
         }
+
+        SourceRef fallbackSrc = new SourceRef(boardSourceFile ?? platform.BoardName, nameof(BoardDefinition.Devices))
+            .Normalize(sourceRootDirectory);
+
+        bool reportedKrnOverflow = false;
+        if (krnHeapCap > 0UL && omittedTotalBytes > krnHeapCap)
+        {
+            reportedKrnOverflow = true;
+            ctx.Error(
+                omittedPreferredSource ?? fallbackSrc,
+                "OSCFG_DMA_DOMAIN",
+                $"Combined default-RAM storage ({omittedTotalBytes} bytes across {omittedDevices.Count} device(s)) exceeds kernel heap range capacity ({krnHeapCap} bytes).");
+        }
+
+        ulong explicitKrnOnlyTotalBytes = 0UL;
+        int explicitKrnOnlyWindowCount = 0;
+        bool hadKrnWindowOverflow = false;
 
         foreach (var (domain, info) in usageByDomain)
         {
             if (!windowsByName.TryGetValue(domain, out var window))
                 continue;
 
+            string winName = window.Name.Trim();
+
+            // Skip domains already rejected as unbacked by BoardPlatform / ValidateStorageDomainHeapBacking
+            // so multi-slice overflow on non-RW, base external, CPU-only (DTCM/ITCM), !OS_DMA non-default,
+            // or base ManualHeapWindows does not emit a second cascading OSCFG_DMA_DOMAIN diagnostic.
+            if ((window.Access & MemoryAccess.ReadWrite) != MemoryAccess.ReadWrite)
+                continue;
+
+            if (!isOverlay && !onChipNames.Contains(winName))
+                continue;
+
+            bool isDefaultRam = OverlapsDefaultRamRange(platform.Chip, window, defaultRamWin);
+            if (!isDefaultRam)
+            {
+                if (window.MasterMask == 0UL ||
+                    !effectiveFirmwareRequiresDma ||
+                    (!isOverlay && manualWindowNames.Contains(winName)))
+                {
+                    continue;
+                }
+            }
+
+            // Auto-managed non-default on-chip DMA windows are strictly owned by NuttXPlatform.ValidateDmaRegionBudgets
+            // (OSCFG_MEMORY_BUDGET with alignment + 32 B chunk overhead); skip here to preserve single-diagnostic ownership.
+            if (autoManagedOnChipByName.ContainsKey(winName))
+                continue;
+
+            bool isWhollyKrn = (onChipNames.Count == 0 || onChipNames.Contains(winName)) &&
+                IsWhollyInsideKrnHeapRange(platform.Chip, window, defaultRamWin);
+            if (isWhollyKrn)
+            {
+                explicitKrnOnlyTotalBytes = checked(explicitKrnOnlyTotalBytes + info.TotalBytes);
+                explicitKrnOnlyWindowCount++;
+            }
+
             if (info.TotalBytes > window.Size)
             {
+                if (isWhollyKrn)
+                    hadKrnWindowOverflow = true;
+
+                // Single explicit-domain slice exceeding window.Size was already reported by BoardPlatform.ValidateDeviceValues.
+                if (info.SliceCount == 1 && info.MaxSingleBytes > window.Size)
+                    continue;
+
                 ctx.Error(info.PreferredSource, "OSCFG_DMA_DOMAIN",
                     $"Combined storage for memory domain '{window.Name}' ({info.TotalBytes} bytes across {info.DeviceCount} device(s)) exceeds window size ({window.Size} bytes).");
             }
         }
+
+        if (!reportedKrnOverflow &&
+            !hadKrnWindowOverflow &&
+            krnHeapCap > 0UL &&
+            explicitKrnOnlyTotalBytes > 0UL &&
+            (omittedTotalBytes > 0UL || explicitKrnOnlyWindowCount > 1))
+        {
+            ulong combinedKrnTotal = checked(omittedTotalBytes + explicitKrnOnlyTotalBytes);
+            if (combinedKrnTotal > krnHeapCap)
+            {
+                var combinedDevs = new HashSet<IDeviceNode>(omittedDevices, ReferenceEqualityComparer.Instance);
+                combinedDevs.UnionWith(krnOnlyDevices);
+                SourceRef combinedSrc = omittedPreferredSource is not null && krnOnlyPreferredSource is not null
+                    ? PickSource(omittedPreferredSource, krnOnlyPreferredSource)
+                    : (omittedPreferredSource ?? krnOnlyPreferredSource ?? fallbackSrc);
+                ctx.Error(
+                    combinedSrc,
+                    "OSCFG_DMA_DOMAIN",
+                    $"Combined default-RAM storage ({combinedKrnTotal} bytes across {combinedDevs.Count} device(s)) exceeds kernel heap range capacity ({krnHeapCap} bytes).");
+            }
+        }
     }
 
-    public static FirmwareStorageLayout BuildFirmwareStorageLayout(
-        IPlatform mainPlatform,
-        Func<FamilyRef, IReadOnlyDictionary<string, uint>> getCapacity)
+    internal static bool TryGetKrnHeapRange(IChip? chip, out ulong ramBase, out ulong ramBytes)
     {
-        ArgumentNullException.ThrowIfNull(mainPlatform);
-        ArgumentNullException.ThrowIfNull(getCapacity);
+        ramBase = 0UL;
+        ramBytes = 0UL;
+        return chip?.Identity is not null &&
+            chip.Identity.TryGetValue("ram_base", out string? ramBaseText) &&
+            FlashLayoutValidator.TryParseUInt64(ramBaseText, out ramBase) &&
+            chip.Identity.TryGetValue("ram_bytes", out string? ramBytesText) &&
+            FlashLayoutValidator.TryParseUInt64(ramBytesText, out ramBytes) &&
+            ramBytes > 0UL;
+    }
 
-        var familyPools = new List<(FamilyRef Family, IReadOnlyList<FamilyStoragePool> Pools)>();
-        var devicePoolsByFamily = new Dictionary<FamilyRef, FamilyStoragePool>();
-        var globalStoragePools = new List<FamilyStoragePool>();
-
-        uint dcacheLineBytes = ChipCacheGeometry.ResolveDcacheLineBytes(mainPlatform.Chip, mainPlatform.MemoryWindows);
-        foreach (var pkg in NuttXFamilyRegistry.All)
+    internal static ulong ComputeEffectiveKrnHeapCapacityBytes(
+        IChip? chip,
+        IReadOnlyList<MemoryWindow> windows,
+        MemoryWindow? defaultRamWin)
+    {
+        if (!TryGetKrnHeapRange(chip, out ulong ramBase, out ulong ramBytes))
         {
-            var includedFam = mainPlatform.IncludedFamilies.FirstOrDefault(
-                f => NuttXFamilyRegistry.TryGetPackage(f, out var p) && ReferenceEquals(p, pkg));
-            if (includedFam is null)
-                continue;
-
-            var rawPools = pkg.BuildStoragePools(getCapacity(pkg.Family), mainPlatform.Devices, dcacheLineBytes);
-            var normalized = new List<FamilyStoragePool>(rawPools.Count);
-            foreach (var raw in rawPools)
-            {
-                var pool = raw with
-                {
-                    FamilyName = string.IsNullOrEmpty(raw.FamilyName) ? pkg.Family.Name : raw.FamilyName,
-                    CFamilyEnumMacro = string.IsNullOrEmpty(raw.CFamilyEnumMacro) ? pkg.CFamilyEnumMacro : raw.CFamilyEnumMacro
-                };
-                normalized.Add(pool);
-                if (pool.IsDevicePool)
-                    devicePoolsByFamily[includedFam] = pool;
-                else
-                    globalStoragePools.Add(pool);
-            }
-
-            familyPools.Add((includedFam, normalized));
+            return defaultRamWin is not null &&
+                   (defaultRamWin.Access & MemoryAccess.ReadWrite) == MemoryAccess.ReadWrite
+                ? defaultRamWin.Size
+                : 0UL;
         }
 
-        globalStoragePools.Sort(static (a, b) =>
+        IReadOnlyList<MemoryWindow> sourceWindows = chip?.MemoryWindows is { Count: > 0 } chipWins
+            ? chipWins
+            : windows;
+        if (sourceWindows.Count == 0)
+            return 0UL;
+
+        ulong ramEndIncl = ramBase <= ulong.MaxValue - (ramBytes - 1UL)
+            ? ramBase + (ramBytes - 1UL)
+            : ulong.MaxValue;
+
+        var spans = new List<(ulong Start, ulong EndIncl)>();
+        foreach (var w in sourceWindows)
         {
-            int cmp = NuttXFamilyRegistry.GetInitOrder(a.FamilyName).CompareTo(NuttXFamilyRegistry.GetInitOrder(b.FamilyName));
-            return cmp != 0 ? cmp : StringComparer.Ordinal.Compare(a.Symbol, b.Symbol);
+            if (w is null || w.Size == 0UL || (w.Access & MemoryAccess.ReadWrite) != MemoryAccess.ReadWrite)
+                continue;
+
+            ulong winStart = w.CpuBase;
+            ulong winEndIncl = winStart <= ulong.MaxValue - (w.Size - 1UL)
+                ? winStart + (w.Size - 1UL)
+                : ulong.MaxValue;
+
+            if (winStart <= ramEndIncl && ramBase <= winEndIncl)
+                spans.Add((Math.Max(winStart, ramBase), Math.Min(winEndIncl, ramEndIncl)));
+        }
+
+        if (spans.Count == 0)
+            return 0UL;
+
+        spans.Sort(static (a, b) =>
+        {
+            int cmp = a.Start.CompareTo(b.Start);
+            return cmp != 0 ? cmp : a.EndIncl.CompareTo(b.EndIncl);
         });
 
-        return new FirmwareStorageLayout(familyPools, devicePoolsByFamily, globalStoragePools);
+        ulong total = 0UL;
+        ulong curStart = spans[0].Start;
+        ulong curEnd = spans[0].EndIncl;
+        for (int i = 1; i < spans.Count; i++)
+        {
+            var (nextStart, nextEnd) = spans[i];
+            if (nextStart <= curEnd || (curEnd < ulong.MaxValue && nextStart == curEnd + 1UL))
+            {
+                if (nextEnd > curEnd)
+                    curEnd = nextEnd;
+            }
+            else
+            {
+                ulong segLen = curEnd - curStart;
+                total = segLen == ulong.MaxValue ? ulong.MaxValue : checked(total + segLen + 1UL);
+                curStart = nextStart;
+                curEnd = nextEnd;
+            }
+        }
+
+        ulong lastLen = curEnd - curStart;
+        return lastLen == ulong.MaxValue ? ulong.MaxValue : checked(total + lastLen + 1UL);
+    }
+
+    internal static bool IsWhollyInsideKrnHeapRange(IChip? chip, MemoryWindow window, MemoryWindow? defaultRamWindow)
+    {
+        if (window.Size == 0UL || (window.Access & MemoryAccess.ReadWrite) != MemoryAccess.ReadWrite)
+            return false;
+
+        if (!TryGetKrnHeapRange(chip, out ulong ramBase, out ulong ramBytes))
+            return defaultRamWindow is not null && ReferenceEquals(window, defaultRamWindow);
+
+        ulong winStart = window.CpuBase;
+        ulong winEndIncl = winStart <= ulong.MaxValue - (window.Size - 1UL)
+            ? winStart + (window.Size - 1UL)
+            : ulong.MaxValue;
+        ulong ramEndIncl = ramBase <= ulong.MaxValue - (ramBytes - 1UL)
+            ? ramBase + (ramBytes - 1UL)
+            : ulong.MaxValue;
+        return winStart >= ramBase && winEndIncl <= ramEndIncl;
+    }
+
+    internal static bool OverlapsDefaultRamRange(IChip? chip, MemoryWindow window, MemoryWindow? defaultRamWindow)
+    {
+        if (defaultRamWindow is not null && ReferenceEquals(window, defaultRamWindow))
+            return true;
+        if (window.Size == 0UL || !TryGetKrnHeapRange(chip, out ulong ramBase, out ulong ramBytes))
+            return false;
+
+        ulong winStart = window.CpuBase;
+        ulong winEndIncl = winStart <= ulong.MaxValue - (window.Size - 1UL)
+            ? winStart + (window.Size - 1UL)
+            : ulong.MaxValue;
+        ulong ramEndIncl = ramBase <= ulong.MaxValue - (ramBytes - 1UL)
+            ? ramBase + (ramBytes - 1UL)
+            : ulong.MaxValue;
+        return winStart <= ramEndIncl && ramBase <= winEndIncl;
     }
 
     public static MemoryWindow? ResolveDefaultRamWindow(IChip? chip, IReadOnlyList<MemoryWindow> windows)
@@ -141,52 +364,19 @@ internal static class StorageLayoutBuilder
             FlashLayoutValidator.TryParseUInt64(ramBaseText, out ulong ramBase))
         {
             return windows.FirstOrDefault(w =>
-                ramBase >= w.CpuBase && w.Size > 0UL && (ramBase - w.CpuBase) < w.Size);
+                w is not null && ramBase >= w.CpuBase && w.Size > 0UL && (ramBase - w.CpuBase) < w.Size);
         }
         return null;
     }
 
-    public static ulong ResolvePoolMasterMask(IChip? chip, IReadOnlyList<MemoryWindow> windows, string? domain)
-    {
-        if (!string.IsNullOrWhiteSpace(domain))
-        {
-            string trimmed = domain.Trim();
-            for (int i = 0; i < windows.Count; i++)
-            {
-                if (string.Equals(windows[i].Name.Trim(), trimmed, StringComparison.OrdinalIgnoreCase))
-                    return windows[i].MasterMask;
-            }
-            return 0UL;
-        }
-
-        return ResolveDefaultRamWindow(chip, windows)?.MasterMask ?? 0UL;
-    }
-
-    public static IReadOnlyList<IDeviceNode> OrderDevicesForDtb(
-        IEnumerable<IDeviceNode> rawDevices,
-        out IReadOnlyList<IDeviceNode> cyclicDevices) =>
-        PlatformDtbWriter.OrderDevices(rawDevices, out cyclicDevices);
-
-    public static IReadOnlyList<IDeviceNode> OrderDevicesForDtb(IEnumerable<IDeviceNode> rawDevices)
-    {
-        IReadOnlyList<IDeviceNode> ordered = PlatformDtbWriter.OrderDevices(rawDevices, out var cyclicDevices);
-        if (cyclicDevices.Count > 0)
-        {
-            var cycleSrc = cyclicDevices[0].Source ?? new SourceRef("board.cs", nameof(BoardDefinition.Devices));
-            var cycleNames = cyclicDevices
-                .Select(d => d.Name)
-                .OrderBy(n => n, StringComparer.Ordinal);
-            throw new InvalidDataException(
-                $"{cycleSrc.File}:{cycleSrc.Member} OSCFG_TOPOLOGY: Cyclic device dependency detected involving: {string.Join(", ", cycleNames)}.");
-        }
-
-        return ordered;
-    }
-
-    public static IReadOnlyList<StorageRequest> CollectDeviceCRefStoragesInDtbOrder(IDeviceNode device)
+    internal static IReadOnlyList<StorageRequest> CollectUniqueDeviceCRefStorages(
+        IDeviceNode device,
+        bool throwOnMalformed = false)
     {
         ArgumentNullException.ThrowIfNull(device);
         var list = new List<StorageRequest>();
+        var seen = new HashSet<StorageRequest>(ReferenceEqualityComparer.Instance);
+        string devName = device.Name ?? "<unnamed>";
 
         try
         {
@@ -195,112 +385,52 @@ internal static class StorageLayoutBuilder
                 foreach (var res in device.Resources)
                 {
                     if (res is not null)
-                        AppendCRefStorages(res.Config, list);
+                        AppendUniqueCRefStorages(res.Config, list, seen, throwOnMalformed, devName);
                 }
             }
 
             if (!string.IsNullOrEmpty(device.Family?.Name))
-                AppendCRefStorages(device.FamilyConfig, list);
+                AppendUniqueCRefStorages(device.FamilyConfig, list, seen, throwOnMalformed, devName);
 
-            AppendCRefStorages(device.HwConfig, list);
+            AppendUniqueCRefStorages(device.HwConfig, list, seen, throwOnMalformed, devName);
         }
         catch (Exception ex) when (ex is InvalidDataException or KeyNotFoundException or ArgumentException)
         {
-            // Malformed CValue diagnostics are emitted by ValidateBoardCValues.
+            if (throwOnMalformed)
+            {
+                if (ex is InvalidDataException)
+                    throw;
+                throw new InvalidDataException(
+                    $"OSCFG_CONFIG_MISSING: Device '{devName}' failed to collect CRefStorage entries: {ex.Message}",
+                    ex);
+            }
+            // Malformed CValue diagnostics are emitted by ValidateBoardCValues / BoardPlatform.
         }
 
         return list;
     }
 
-    public static void AppendMergedNamedDomainPools(
-        List<FamilyStoragePool> targetPools,
-        IEnumerable<IDeviceNode> devices,
-        Func<FamilyRef?, bool> isMatchingFamily,
-        string baseSymbol,
-        CType elementType,
-        uint minPoolAlign,
-        string familyName,
-        string cFamilyEnumMacro)
-    {
-        ArgumentNullException.ThrowIfNull(targetPools);
-        ArgumentNullException.ThrowIfNull(devices);
-        ArgumentNullException.ThrowIfNull(isMatchingFamily);
-
-        var orderedDevices = OrderDevicesForDtb(devices, out _);
-        var domainGroups = new List<(string CanonicalDomain, uint MaxReqAlign, List<StorageRequest> Requests)>();
-        var groupIndexByDomain = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
-
-        foreach (var device in orderedDevices)
-        {
-            if (!isMatchingFamily(device.Family))
-                continue;
-
-            var dtbStorages = CollectDeviceCRefStoragesInDtbOrder(device);
-            var seenInDtb = new HashSet<StorageRequest>(dtbStorages, ReferenceEqualityComparer.Instance);
-            var combined = new List<StorageRequest>(dtbStorages);
-            if (device.Storage is not null)
-            {
-                foreach (var st in device.Storage)
-                {
-                    if (st is not null && seenInDtb.Add(st))
-                        combined.Add(st);
-                }
-            }
-
-            foreach (var st in combined)
-            {
-                if (st is null || st.Bytes == 0u || string.IsNullOrWhiteSpace(st.MemoryDomain))
-                    continue;
-
-                string canonical = st.MemoryDomain.Trim();
-                uint reqAlign = st.Align > 0u && BitOperations.IsPow2(st.Align) ? st.Align : 1u;
-                if (!groupIndexByDomain.TryGetValue(canonical, out int grpIdx))
-                {
-                    grpIdx = domainGroups.Count;
-                    groupIndexByDomain.Add(canonical, grpIdx);
-                    domainGroups.Add((canonical, reqAlign, [st]));
-                }
-                else
-                {
-                    var cur = domainGroups[grpIdx];
-                    cur.Requests.Add(st);
-                    domainGroups[grpIdx] = (cur.CanonicalDomain, Math.Max(cur.MaxReqAlign, reqAlign), cur.Requests);
-                }
-            }
-        }
-
-        for (int i = 0; i < domainGroups.Count; i++)
-        {
-            var grp = domainGroups[i];
-            uint poolAlign = Math.Max(minPoolAlign, grp.MaxReqAlign);
-            ulong offset64 = 0UL;
-            foreach (var req in grp.Requests)
-            {
-                uint reqAlign = req.Align > 0u && BitOperations.IsPow2(req.Align) ? req.Align : 1u;
-                ulong pad = ((ulong)reqAlign - (offset64 % reqAlign)) % reqAlign;
-                offset64 += pad + req.Bytes;
-            }
-
-            uint poolIdx = (uint)(i + 1);
-            string sym = poolIdx == 1u ? baseSymbol : $"{baseSymbol}_{poolIdx}";
-            targetPools.Add(new FamilyStoragePool(
-                Symbol: sym,
-                ElementType: elementType,
-                Count: (uint)Math.Min(offset64, uint.MaxValue),
-                Align: poolAlign,
-                MemoryDomain: grp.CanonicalDomain,
-                IsDevicePool: false,
-                FamilyName: familyName,
-                CFamilyEnumMacro: cFamilyEnumMacro));
-        }
-    }
-
-    private static void AppendCRefStorages(CValue? value, List<StorageRequest> target)
+    private static void AppendUniqueCRefStorages(
+        CValue? value,
+        List<StorageRequest> target,
+        HashSet<StorageRequest> seen,
+        bool throwOnMalformed,
+        string deviceName)
     {
         switch (value)
         {
-            case CRefStorage rs when rs.Storage is not null:
-                target.Add(rs.Storage);
+            case CRefStorage rs:
+                if (rs.Storage is null)
+                {
+                    if (throwOnMalformed)
+                    {
+                        throw new InvalidDataException(
+                            $"OSCFG_CONFIG_MISSING: Device '{deviceName}' CRefStorage references a null StorageRequest.");
+                    }
+                    break;
+                }
+                if (seen.Add(rs.Storage))
+                    target.Add(rs.Storage);
                 break;
 
             case CStruct st:
@@ -309,7 +439,7 @@ internal static class StorageLayoutBuilder
                     foreach (var field in st.Fields)
                     {
                         if (field is not null)
-                            AppendCRefStorages(field.Value, target);
+                            AppendUniqueCRefStorages(field.Value, target, seen, throwOnMalformed, deviceName);
                     }
                 }
                 break;
@@ -318,7 +448,7 @@ internal static class StorageLayoutBuilder
                 if (arr.Items is not null)
                 {
                     foreach (var item in arr.Items)
-                        AppendCRefStorages(item, target);
+                        AppendUniqueCRefStorages(item, target, seen, throwOnMalformed, deviceName);
                 }
                 break;
         }

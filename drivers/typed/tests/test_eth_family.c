@@ -1421,10 +1421,6 @@ static int test_eth_boot_integration(void)
     { .compatible = "mock,phy", .driver = &mock_phy_driver, .hw_fields = k_phy_hw_fields, .hw_field_count = 1u, .family = OS_FAMILY_NONE },
   };
 
-  static os_eth_dev s_eth_pool[1];
-  static os_device_desc s_devs[4];
-  static os_resource s_res[8];
-  static _Alignas(8) uint8_t s_arena[2048];
   static os_alias_entry s_aliases[1];
   static os_family_entry s_families[1];
   static os_platform_boot_desc s_boot;
@@ -1538,10 +1534,6 @@ static int test_eth_boot_integration(void)
   fb_end(&fb); /* root */
   dtb_len = fb_finish(&fb, s_dtb, crc_val_off);
 
-  memset(s_eth_pool, 0, sizeof(s_eth_pool));
-  memset(s_devs, 0, sizeof(s_devs));
-  memset(s_res, 0, sizeof(s_res));
-  memset(s_arena, 0, sizeof(s_arena));
   memset(s_aliases, 0, sizeof(s_aliases));
   memset(s_families, 0, sizeof(s_families));
   memset(&s_boot, 0, sizeof(s_boot));
@@ -1558,10 +1550,8 @@ static int test_eth_boot_integration(void)
   s_families[0].family_field_count =
     (uint16_t)(sizeof(k_eth_fam_fields) / sizeof(k_eth_fam_fields[0]));
   s_families[0].flags = 0u;
-  s_families[0].dev_pool = (uint8_t *)s_eth_pool;
   s_families[0].dev_align = _Alignof(os_eth_dev);
   s_families[0].dev_stride = sizeof(os_eth_dev);
-  s_families[0].dev_capacity = 1u;
   s_families[0].reset = os_eth_family_reset;
 
   memcpy(s_boot.expected_fingerprint, k_fp, sizeof(k_fp));
@@ -1571,12 +1561,6 @@ static int test_eth_boot_integration(void)
   s_boot.provider_count = 2u;
   s_boot.families = s_families;
   s_boot.family_count = 1u;
-  s_boot.devices = s_devs;
-  s_boot.device_capacity = 4u;
-  s_boot.resource_pool = s_res;
-  s_boot.resource_capacity = 8u;
-  s_boot.config_arena = s_arena;
-  s_boot.config_arena_bytes = sizeof(s_arena);
   s_boot.aliases = s_aliases;
   s_boot.alias_count = 1u;
 

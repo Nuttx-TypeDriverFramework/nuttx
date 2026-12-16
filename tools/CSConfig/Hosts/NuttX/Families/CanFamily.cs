@@ -99,10 +99,8 @@ public interface ICanBusNode : IDeviceNode
     TransportMode Transport { get; }
 }
 
-public sealed class CanFamily : StoragePoolFamilyPackageBase
+public sealed class CanFamily : FamilyPackageBase
 {
-    public const string DevicesBudgetKey = "devices";
-    public const string RxRingBytesBudgetKey = "rxRingBytes";
     public const uint FrameBytes = 88u;
     public const uint FrameAlign = 8u;
     public const ushort DefaultSwRxRingFrames = 64;
@@ -147,64 +145,11 @@ public sealed class CanFamily : StoragePoolFamilyPackageBase
 
     public override string CFamilyEnumMacro => "OS_FAMILY_CAN";
 
-    protected override string DisplayName => "CAN";
-
-    protected override string StorageBudgetKey => RxRingBytesBudgetKey;
-
-    protected override string StoragePoolSymbol => "g_os_can_rx_ring_pool";
-
-    protected override bool UsesCacheLineAlignment => false;
-
-    protected override uint FixedStorageAlignBytes => FrameAlign;
-
-    protected override bool AlignStorageItemsInUsage => false;
-
-    protected override string SubsetStorageNoun => "CAN RX ring byte(s)";
-
     public override bool IsSessionParked => true;
 
     public override string? ResetFunction => "os_can_family_reset";
 
     public override int TeardownOrder => 23;
-
-    protected override uint GetDefaultStorageBytesPerDevice(uint effectiveAlign) =>
-        DefaultRxRingBytes;
-
-    protected override void ValidateAlsoSupportStorageBytes(
-        DriverSupport support,
-        ulong supDevices64,
-        ulong supStorage64,
-        uint effectiveAlign,
-        SourceRef supSrc,
-        ValidationContext ctx)
-    {
-        if (supStorage64 > uint.MaxValue)
-        {
-            ctx.Error(supSrc, "OSCFG_VALUE_RANGE",
-                $"CAN Firmware.AlsoSupport {RxRingBytesBudgetKey} ({supStorage64}) exceeds 32-bit firmware pool limit ({uint.MaxValue} bytes).");
-        }
-        else if (supStorage64 > 0UL && (supStorage64 % FrameBytes) != 0UL)
-        {
-            ctx.Error(supSrc, "OSCFG_VALUE_RANGE",
-                $"CAN Firmware.AlsoSupport rxRingBytes ({supStorage64}) must be 0 or a multiple of {FrameBytes}-byte os_can_frame.");
-        }
-    }
-
-    protected override bool ValidateExplicitCapacityStorageBytes(
-        uint value,
-        uint effectiveAlign,
-        SourceRef src,
-        ValidationContext ctx)
-    {
-        if (value > 0u && (value % FrameBytes) != 0u)
-        {
-            ctx.Error(src, "OSCFG_VALUE_RANGE",
-                $"CAN Firmware.Capacity rxRingBytes ({value}) must be 0 or a multiple of {FrameBytes}-byte os_can_frame.");
-            return false;
-        }
-
-        return true;
-    }
 
     public override string? DescribeDevice(IDeviceNode node)
     {
@@ -224,8 +169,6 @@ public sealed class CanFamily : StoragePoolFamilyPackageBase
 
     public static DriverSupport Support(
         DriverRef driver,
-        uint maxDevices = 1,
-        uint? swRxRingFrames = null,
         TransportMode transport = TransportMode.Irq,
         [CallerFilePath] string file = "",
         [CallerMemberName] string member = "")
@@ -238,50 +181,11 @@ public sealed class CanFamily : StoragePoolFamilyPackageBase
                 nameof(driver));
         }
 
-        if (maxDevices == 0u)
-        {
-            throw new ArgumentOutOfRangeException(
-                nameof(maxDevices),
-                "CAN DriverSupport maxDevices must be greater than 0.");
-        }
-
-        uint effectiveFrames = swRxRingFrames ?? checked(maxDevices * DefaultSwRxRingFrames);
-        uint effectiveRingBytes = checked(effectiveFrames * FrameBytes);
         return new DriverSupport(
             driver,
-            maxDevices,
-            new Dictionary<string, uint>(StringComparer.Ordinal) { [RxRingBytesBudgetKey] = effectiveRingBytes },
             transport == TransportMode.Dma ? ["OS_DMA"] : null,
             new SourceRef(file, member),
             [transport]);
-    }
-
-    public static FamilyCapacity Max(
-        int? devices = null,
-        uint? swRxRingFrames = null,
-        uint? rxRingBytes = null,
-        [CallerFilePath] string file = "",
-        [CallerMemberName] string member = "")
-    {
-        var limits = new Dictionary<string, uint>(StringComparer.Ordinal);
-        if (devices is int d)
-        {
-            if (d < 0)
-                throw new ArgumentOutOfRangeException(nameof(devices), "CAN capacity devices must be non-negative.");
-            limits[DevicesBudgetKey] = (uint)d;
-        }
-
-        if (swRxRingFrames is uint frames)
-        {
-            uint frameBytes = checked(frames * FrameBytes);
-            limits[RxRingBytesBudgetKey] = rxRingBytes is uint rb ? Math.Max(frameBytes, rb) : frameBytes;
-        }
-        else if (rxRingBytes is uint rb)
-        {
-            limits[RxRingBytesBudgetKey] = rb;
-        }
-
-        return new FamilyCapacity(Ref, limits, new SourceRef(file, member));
     }
 
     public static bool IsCanFamily(FamilyRef? f) =>
@@ -308,11 +212,10 @@ public sealed class CanFamily : StoragePoolFamilyPackageBase
     }
 }
 
-public abstract record CanBusNodeBase : DeviceNode, ICanBusNode, IBindableDeviceNode, IDmaTransportNode, IValidatedStorageNode
+public abstract record CanBusNodeBase : DeviceNode, ICanBusNode, IBindableDeviceNode, IDmaTransportNode
 {
     private IChip? boundChip;
     private StorageRequest? rxRingStorage;
-    private (DeviceNode Owner, string Domain)? lastValidatedDomain;
 
     protected CanBusNodeBase(
         string name,
@@ -359,19 +262,11 @@ public abstract record CanBusNodeBase : DeviceNode, ICanBusNode, IBindableDevice
         }
     }
 
-    public bool IsStorageValidated(StorageRequest request) =>
-        lastValidatedDomain is { } d &&
-        ReferenceEquals(d.Owner, this) &&
-        !string.IsNullOrWhiteSpace(request.MemoryDomain) &&
-        string.Equals(request.MemoryDomain.Trim(), d.Domain, StringComparison.OrdinalIgnoreCase);
-
     public virtual IDeviceNode Bind(NodeBindContext ctx)
     {
         var clone = this with { };
         if (ctx.Chip is not null)
             clone.boundChip = ctx.Chip;
-        if (!ctx.IsRemapOnly)
-            clone.lastValidatedDomain = null;
         return clone;
     }
 
@@ -395,7 +290,6 @@ public abstract record CanBusNodeBase : DeviceNode, ICanBusNode, IBindableDevice
     public override void Validate(ValidationContext ctx)
     {
         ArgumentNullException.ThrowIfNull(ctx);
-        lastValidatedDomain = null;
 
         FamilyDmaValidation.ValidateStandaloneDeviceName(ctx, Source, Name);
 
@@ -478,9 +372,8 @@ public abstract record CanBusNodeBase : DeviceNode, ICanBusNode, IBindableDevice
                 $"CAN '{Name}' requests TransportMode.{Transport}, which is not supported by driver '{Driver.Symbol}' (Supports{Transport}=false).");
         }
 
-        if (!string.IsNullOrWhiteSpace(RxRingMemoryDomain))
+        if (RxRingMemoryDomain is not null)
         {
-            lastValidatedDomain = (this, RxRingMemoryDomain.Trim());
             FamilyDmaValidation.ValidateBufferPoolReachability(
                 ctx, Source, $"CAN '{Name}'", "RX ring",
                 Chip, MemoryWindows, RxRingMemoryDomain, 0UL, "CPU", EffectiveRxRingBytes);

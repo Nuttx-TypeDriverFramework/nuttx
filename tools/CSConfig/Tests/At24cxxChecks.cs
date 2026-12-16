@@ -475,9 +475,9 @@ foreach (ushort clashAddr in new ushort[] { 0x51, 0x54, 0x57 })
                 Dtb = DtbPartition.Flash(0x080E0000, 64 * 1024),
                 AlsoSupport =
                 [
-                    Gpio.Support(maxDevices: 1),
-                    I2c.Support(maxDevices: 1, transport: TransportMode.Irq),
-                    At24cxx.Support(maxDevices: 1, withGpio: true)
+                    Gpio.Support(),
+                    I2c.Support(transport: TransportMode.Irq),
+                    At24cxx.Support(withGpio: true)
                 ],
                 OptionalAliases = [("eeprom", MtdFamily.Ref)]
             };
@@ -552,10 +552,10 @@ foreach (ushort clashAddr in new ushort[] { 0x51, 0x54, 0x57 })
 
         Check(fwC.Contains("#include <at24cxx/at24cxx.h>", StringComparison.Ordinal) &&
               fwC.Contains("at24cxx_driver", StringComparison.Ordinal) &&
-              fwC.Contains("g_os_drv_priv_at24cxx_driver[1u]", StringComparison.Ordinal) &&
-              fwC.Contains("g_os_mtd_devs[1u]", StringComparison.Ordinal) &&
+              !fwC.Contains("g_os_drv_priv_at24cxx_driver", StringComparison.Ordinal) &&
+              !fwC.Contains("g_os_mtd_devs", StringComparison.Ordinal) &&
               fwC.Contains("OS_FIELD(at24cxx_driver_config_t, wp_gpio_dev, REF_NODE)", StringComparison.Ordinal),
-            "typed_firmware.c missing expected at24cxx_driver, priv pool, mtd pool, or REF_NODE decode field.");
+            "typed_firmware.c missing expected at24cxx_driver / REF_NODE decode field or leaked static pools.");
         Check(devH.Contains("#define OS_ALIAS_EEPROM", StringComparison.Ordinal),
             "devices.h missing OS_ALIAS_EEPROM.");
 
@@ -646,7 +646,7 @@ foreach (ushort clashAddr in new ushort[] { 0x51, 0x54, 0x57 })
             public override FirmwareDecl Firmware => new()
             {
                 Dtb = DtbPartition.Flash(0x080E0000, 64 * 1024),
-                AlsoSupport = [Gpio.Support(maxDevices: 1)]
+                AlsoSupport = [Gpio.Support()]
             };
         }
         """,

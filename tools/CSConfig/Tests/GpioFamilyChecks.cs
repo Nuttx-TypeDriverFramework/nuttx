@@ -81,10 +81,10 @@ var h723 = STM32H723ZGT6.Chip;
         Check(Stm32H7PinSpec.InitialHigh(phyPinSpec),
             "Active-low ResetPin(assertedInitially: false) must emit initial_high = true for glitch-free boot.");
 
-        Check(fwC.Contains("g_os_gpio_devs[7u]", StringComparison.Ordinal) &&
+        Check(!fwC.Contains("g_os_gpio_devs", StringComparison.Ordinal) &&
               fwC.Contains("stm32h7_gpio_driver", StringComparison.Ordinal) &&
               fwC.Contains("OS_FAMILY_GPIO", StringComparison.Ordinal),
-            "typed_firmware.c must emit g_os_gpio_devs[7u], stm32h7_gpio_driver, and OS_FAMILY_GPIO.");
+            "typed_firmware.c must omit g_os_gpio_devs while registering stm32h7_gpio_driver and OS_FAMILY_GPIO.");
 
         foreach (string macro in new[]
         {
@@ -227,19 +227,26 @@ var h723 = STM32H723ZGT6.Chip;
         "OSCFG_PIN_CONFLICT");
 }
 
-// 8. Positive + Negative: Firmware.AlsoSupport(Gpio.Support(maxDevices: 2)) for derived boards
+// 8. Positive: Firmware.AlsoSupport(Gpio.Support()) allows derived boards with arbitrary GPIO counts
 {
     var mainBoard = new ReservedGpioMainBoard();
     var derivedOk = new DerivedGpioBoard(count: 2);
-    var profileOk = HardwareProfile.From(mainBoard, [(derivedOk, "derived/gpio_ok.cs")], mainSourceFile: "devicetree/board.cs");
+    var derivedThree = new DerivedGpioBoard(count: 3);
+    var profileOk = HardwareProfile.From(
+        mainBoard,
+        [
+            (derivedOk, "derived/gpio_ok.cs"),
+            (derivedThree, "derived/gpio_three.cs")
+        ],
+        mainSourceFile: "devicetree/board.cs");
     profileOk.Validate();
 
     var fpMain = FirmwareFingerprintEmitter.ComputeBytes(profileOk);
     var dtbMain = PlatformDtbWriter.Write(profileOk.MainPlatform, fpMain);
     var fwC = TypedFirmwareEmitter.Emit(profileOk, (uint)dtbMain.Length);
-    Check(fwC.Contains("g_os_gpio_devs[2u]", StringComparison.Ordinal) &&
+    Check(!fwC.Contains("g_os_gpio_devs", StringComparison.Ordinal) &&
           fwC.Contains("stm32h7_gpio_driver", StringComparison.Ordinal),
-        "AlsoSupport(Gpio.Support(maxDevices: 2)) must allocate g_os_gpio_devs[2u] and include stm32h7_gpio_driver.");
+        "AlsoSupport(Gpio.Support()) must register stm32h7_gpio_driver with zero static g_os_gpio_devs pool.");
 
     var cfgAlso = BoardProfiles.LoadBoard(nuttxRoot, "ics-stm32h723zg:nsh", profileOk, baseline: baseBaseline);
     Check(cfgAlso.Find("OS_GPIO").Value == "y" &&
@@ -247,18 +254,6 @@ var h723 = STM32H723ZGT6.Chip;
           cfgAlso.Find("STM32H7_GPIO_DRIVER").Value == "y" &&
           cfgAlso.Find("STM32H7_GPIO_DRIVER").ReadOnlyReason.Contains("Firmware.AlsoSupport[0] (STM32H7_GPIO_DRIVER)", StringComparison.Ordinal),
         "Reserved GPIO via AlsoSupport must derive OS_GPIO=y and STM32H7_GPIO_DRIVER=y with AlsoSupport[0] provenance.");
-
-    // Derived board exceeding reserved maxDevices=2 must fail capacity subset check
-    bool capacityFailed = false;
-    try
-    {
-        _ = HardwareProfile.From(mainBoard, [(new DerivedGpioBoard(count: 3), "derived/gpio_overflow.cs")]);
-    }
-    catch (InvalidDataException ex) when (ex.Message.Contains("exceeding firmware capacity (2)", StringComparison.Ordinal))
-    {
-        capacityFailed = true;
-    }
-    Check(capacityFailed, "Derived board with 3 GPIO devices exceeding AlsoSupport(maxDevices: 2) must fail.");
 }
 
 Console.WriteLine("GpioFamilyChecks passed.");
@@ -337,7 +332,7 @@ sealed class ReservedGpioMainBoard : BoardDefinition
     public override FirmwareDecl Firmware => new()
     {
         Dtb = DtbPartition.Flash(0x080E0000, 32 * 1024),
-        AlsoSupport = [Gpio.Support(maxDevices: 2)],
+        AlsoSupport = [Gpio.Support()],
         OptionalAliases = [("status_led", GpioFamily.Ref)]
     };
 }

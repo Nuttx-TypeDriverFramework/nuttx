@@ -65,7 +65,7 @@ using CSConfig.NuttX.Families;
         byte[] mainDtb = File.ReadAllBytes(Path.Combine(genDir, "board.dtb"));
         byte[] derivedDtb = File.ReadAllBytes(Path.Combine(genDir, "displayderivedboardwithreset.dtb"));
 
-        // Verify typed_firmware.c emits .name + OS_FAMILY_DISPLAY with OS_FAMILY_FLAG_SESSION_PARKED, reset, dev_pool, REF_NODE fields,
+        // Verify typed_firmware.c emits .name + OS_FAMILY_DISPLAY with OS_FAMILY_FLAG_SESSION_PARKED, reset, REF_NODE fields (zero static dev_pool),
         // and teardown-safe ordering (GPIO -> PWM -> DISPLAY in g_os_families[] so reverse-order teardown resets DISPLAY first)!
         Assert(fwC.Contains(".name = \"gpio\"", StringComparison.Ordinal) &&
                fwC.Contains(".name = \"pwm\"", StringComparison.Ordinal) &&
@@ -73,7 +73,7 @@ using CSConfig.NuttX.Families;
                fwC.Contains("OS_FAMILY_DISPLAY", StringComparison.Ordinal) &&
                fwC.Contains("OS_FAMILY_FLAG_SESSION_PARKED", StringComparison.Ordinal) &&
                fwC.Contains("os_display_family_reset", StringComparison.Ordinal) &&
-               fwC.Contains("g_os_display_devs[1u]", StringComparison.Ordinal) &&
+               !fwC.Contains("g_os_display_devs", StringComparison.Ordinal) &&
                fwC.Contains("OS_FIELD(os_display_family_config_t, reset_gpio_dev, REF_NODE)", StringComparison.Ordinal) &&
                fwC.Contains("OS_FIELD(os_display_family_config_t, backlight_dev, REF_NODE)", StringComparison.Ordinal) &&
                fwC.Contains("OS_DTB_FIELD_REF_NODE", StringComparison.Ordinal),
@@ -593,7 +593,7 @@ sealed class DisplayMainBoard(uint sdramWidthBits, ulong sdramClockHz, RgbPanel 
     public override FirmwareDecl Firmware => new()
     {
         Dtb = DtbPartition.Flash(0x081E0000UL, 0x20000UL),
-        AlsoSupport = [GpioFamily.Support(FakeGpioPinNode.GpioDriver, maxDevices: 1)]
+        AlsoSupport = [GpioFamily.Support(FakeGpioPinNode.GpioDriver)]
     };
 }
 

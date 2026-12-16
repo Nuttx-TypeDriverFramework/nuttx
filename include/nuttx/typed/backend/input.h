@@ -25,7 +25,7 @@ typedef enum os_input_error_event
 /* Decoded from DTB family-config (strictly ISA-neutral) */
 typedef struct os_input_family_config_t
 {
-  uint8_t *event_ring;       /* CRefStorage slice from g_os_input_event_pool (8-byte aligned) */
+  uint8_t *event_ring;       /* CRefStorage slice from os_dtb_bundle (8-byte aligned) */
   uint32_t event_ring_bytes; /* Exact slice byte length = capacity * sizeof(os_input_event) */
   uint16_t raw_width;        /* Physical sensor X extent (0 for non-touch) */
   uint16_t raw_height;       /* Physical sensor Y extent (0 for non-touch) */

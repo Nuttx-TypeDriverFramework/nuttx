@@ -111,8 +111,9 @@ try
            realFwC.Contains("Constant mismatch: LL_AHB2_GRP1_PERIPH_SDMMC2", StringComparison.Ordinal) &&
            realFwC.Contains("Constant mismatch: SDMMC2_IRQn", StringComparison.Ordinal) &&
            !realFwC.Contains("HAL constant mismatch:", StringComparison.Ordinal) &&
-           realFwC.Contains("g_os_block_devs[1u]", StringComparison.Ordinal) &&
-           realFwC.Contains("g_os_block_bounce_pool[4096u]", StringComparison.Ordinal) &&
+           !realFwC.Contains("g_os_block_devs", StringComparison.Ordinal) &&
+           !realFwC.Contains("g_os_block_bounce_pool", StringComparison.Ordinal) &&
+           realFwC.Contains(".dev_stride = (uint32_t)sizeof(os_block_dev)", StringComparison.Ordinal) &&
            realFwC.Contains(".posix_bridge_path = os_block_posix_bridge_path", StringComparison.Ordinal) &&
            realFwC.Contains(".posix_bridge_path = NULL", StringComparison.Ordinal) &&
            realFwC.Contains("OS_FIELD(stm32h7_sdmmc_driver_config_t, cd_pin, U32)", StringComparison.Ordinal) &&
@@ -129,19 +130,19 @@ try
         "ADR-005 typed_firmware.c must emit os_family_dma_caps decode table.");
     Assert(!dmaSupFwC.Contains(".symbol = \"stm32h7_dma\",\n    .provider = &stm32h7_dma.base,\n    .cfg_fields = NULL", StringComparison.Ordinal),
         "stm32h7_dma provider must emit non-NULL cfg_fields.");
-    Assert(dmaSupFwC.Contains("g_os_uart_devs[2u]", StringComparison.Ordinal) &&
-           dmaSupFwC.Contains("g_os_uart_rx_pool[1024u]", StringComparison.Ordinal) &&
-           dmaSupFwC.Contains("_Alignas(32u)", StringComparison.Ordinal) &&
+    Assert(!dmaSupFwC.Contains("g_os_uart_devs", StringComparison.Ordinal) &&
+           !dmaSupFwC.Contains("g_os_uart_rx_pool", StringComparison.Ordinal) &&
+           dmaSupFwC.Contains(".dev_stride = (uint32_t)sizeof(os_uart_dev)", StringComparison.Ordinal) &&
            !dmaSupFwC.Contains("dma_nc_", StringComparison.Ordinal),
-        "typed_firmware.c must allocate g_os_uart_devs[2u] and _Alignas(32u) g_os_uart_rx_pool[1024u] in normal Cacheable SRAM with zero .bss.dma_nc_* sections.");
+        "typed_firmware.c must register UART dynamically without static pools or .bss.dma_nc_* sections.");
 
     string multiFwC = File.ReadAllText(Path.Combine(multiDirA, "generated", "typed", "typed_firmware.c"));
-    Assert(multiFwC.Contains("g_os_uart_devs[5u]", StringComparison.Ordinal) &&
-           multiFwC.Contains("g_os_uart_rx_pool[2560u]", StringComparison.Ordinal) &&
-           multiFwC.Contains("_Alignas(32u)", StringComparison.Ordinal) &&
+    Assert(!multiFwC.Contains("g_os_uart_devs", StringComparison.Ordinal) &&
+           !multiFwC.Contains("g_os_uart_rx_pool", StringComparison.Ordinal) &&
+           multiFwC.Contains(".dev_stride = (uint32_t)sizeof(os_uart_dev)", StringComparison.Ordinal) &&
            multiFwC.Contains("g_os_fields_type_os_family_dma_caps", StringComparison.Ordinal) &&
            !multiFwC.Contains("dma_nc_", StringComparison.Ordinal),
-        "MultiInstanceUartTestBoard must allocate g_os_uart_devs[5u] and g_os_uart_rx_pool[2560u] with zero dma_nc_ sections.");
+        "MultiInstanceUartTestBoard must register UART dynamically with zero static pools or dma_nc_ sections.");
 
     // 2c. ADR-005 §3.1: DriverRef SupportsPoll / SupportsIrq / SupportsDma included in firmware fingerprint & enforced on AlsoSupport
     {
@@ -191,8 +192,9 @@ try
         PlatformArtifacts.Write(zeroResDir, zeroResProfile);
         string zeroResFwC = File.ReadAllText(Path.Combine(zeroResDir, "generated", "typed", "typed_firmware.c"));
         Assert(!zeroResFwC.Contains("[0u]", StringComparison.Ordinal) &&
-               zeroResFwC.Contains("g_os_device_descs[1u]", StringComparison.Ordinal),
-            $"0-resource board must emit zero '[0u]' arrays:\n{zeroResFwC}");
+               !zeroResFwC.Contains("g_os_device_descs", StringComparison.Ordinal) &&
+               zeroResFwC.Contains("g_os_platform_boot_desc", StringComparison.Ordinal),
+            $"0-resource board must emit zero '[0u]' arrays and zero static device pools:\n{zeroResFwC}");
         string zeroResC = Path.Combine(zeroResDir, "generated", "typed", "typed_firmware.c");
         string zeroResO = Path.Combine(work.FullName, "obj-zero-res.o");
         var (zrRc, zrOut, zrErr) = RunArmGccCompile(armGcc, repoRoot, realHeaderRoot, zeroResDir, zeroResC, zeroResO, pedantic: true);
@@ -1126,8 +1128,7 @@ sealed class MultiInstanceUartTestBoard : BoardDefinition
     public override FirmwareDecl Firmware => new()
     {
         Dtb = DtbPartition.Flash(0x080E0000, 16 * 1024),
-        OptionalAliases = [("spare_uart", UartFamily.Ref)],
-        Capacity = [UartFamily.Max(devices: 5)]
+        OptionalAliases = [("spare_uart", UartFamily.Ref)]
     };
 }
 
@@ -1188,7 +1189,7 @@ sealed class IrqMainWithDmaSupportTestBoard : BoardDefinition
         Dtb = DtbPartition.Flash(0x080E0000, 16 * 1024),
         AlsoSupport =
         [
-            UartFamily.Support(Uart.DriverRef, maxDevices: 1,
+            UartFamily.Support(Uart.DriverRef,
                 txTransport: TransportMode.Dma, rxTransport: TransportMode.Dma)
         ]
     };
@@ -1252,7 +1253,6 @@ sealed class DriverCapFingerprintTestBoard(bool supportsPoll, bool supportsIrq, 
         [
             UartFamily.Support(
                 customDriver,
-                maxDevices: 1,
                 txTransport: supportsDma ? TransportMode.Dma : (supportsIrq ? TransportMode.Irq : TransportMode.Poll),
                 rxTransport: supportsDma ? TransportMode.Dma : (supportsIrq ? TransportMode.Irq : TransportMode.Poll))
         ]
@@ -1284,7 +1284,7 @@ sealed class CpuOnlyDriverBadDmaAlsoSupportTestBoard : BoardDefinition
     public override FirmwareDecl Firmware => new()
     {
         Dtb = DtbPartition.Flash(0x080E0000, 16 * 1024),
-        AlsoSupport = [UartFamily.Support(CpuOnlyDriver, maxDevices: 1, txTransport: TransportMode.Dma, rxTransport: TransportMode.Dma)]
+        AlsoSupport = [UartFamily.Support(CpuOnlyDriver, txTransport: TransportMode.Dma, rxTransport: TransportMode.Dma)]
     };
 }
 

@@ -282,7 +282,7 @@ public sealed class NuttXHardwareLoader : IHardwareLoader
                 ConsoleDevice: string.IsNullOrWhiteSpace(d.Platform.Chosen.Console) ? null : d.Platform.Chosen.Console))
             .ToArray();
         var alsoSupported = profile.MainBoard.Firmware.AlsoSupport
-            .Select(s => $"{s.Driver.ConfigSymbol} ({s.Driver.Compatible}, max={s.MaxDevices})")
+            .Select(s => $"{s.Driver.ConfigSymbol} ({s.Driver.Compatible})")
             .ToArray();
 
         var viewSummary = new HardwareViewSummary(

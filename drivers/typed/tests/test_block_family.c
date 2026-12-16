@@ -64,13 +64,10 @@ static _Alignas(64) uint8_t g_tx_buf[MOCK_SECTOR_BYTES * 4u];
 static _Alignas(64) uint8_t g_rx_buf[MOCK_SECTOR_BYTES * 4u];
 static _Alignas(64) uint8_t g_worker_buf[MOCK_SECTOR_BYTES * 2u];
 static _Alignas(64) uint8_t g_bounce_pool[2048];
-static _Alignas(8)  uint8_t g_cfg_arena[4096];
 static uint8_t              g_dtb_blob[8192];
 static uint8_t              g_dtb_blob_b[8192];
 static struct geometry      g_geo;
 static os_block_dev         g_block_devs[2];
-static os_device_desc       g_dev_descs[2];
-static os_resource          g_res_pool[8];
 static os_platform_boot_desc g_boot_desc;
 
 struct mock_clk_cfg
@@ -1007,11 +1004,6 @@ static const os_driver_entry g_test_drivers[] =
   }
 };
 
-static const os_storage_pool_desc g_test_spools[] =
-{
-  { "g_os_block_bounce_pool", "AXI_SRAM", g_bounce_pool, sizeof(g_bounce_pool), 64u, 0x80u, OS_FAMILY_BLOCK }
-};
-
 static const os_family_entry g_test_families[] =
 {
   {
@@ -1022,10 +1014,8 @@ static const os_family_entry g_test_families[] =
     .family_fields       = g_block_fam_fields,
     .family_field_count  = 5u,
     .flags               = OS_FAMILY_FLAG_SESSION_PARKED,
-    .dev_pool            = (uint8_t *)g_block_devs,
     .dev_stride          = sizeof(os_block_dev),
     .dev_align           = _Alignof(os_block_dev),
-    .dev_capacity        = 2u,
     .reset               = os_block_family_reset
   }
 };
@@ -1139,36 +1129,39 @@ static void init_boot_desc(const uint8_t *default_dtb, uint32_t default_sz)
   g_boot_desc.provider_count = 1u;
   g_boot_desc.families = g_test_families;
   g_boot_desc.family_count = 1u;
-  g_boot_desc.storage_pools = g_test_spools;
-  g_boot_desc.storage_pool_count = 1u;
-  g_boot_desc.devices = g_dev_descs;
-  g_boot_desc.device_capacity = 2u;
-  g_boot_desc.resource_pool = g_res_pool;
-  g_boot_desc.resource_capacity = 8u;
-  g_boot_desc.config_arena = g_cfg_arena;
-  g_boot_desc.config_arena_bytes = sizeof(g_cfg_arena);
   g_boot_desc.aliases = g_test_aliases;
   g_boot_desc.alias_count = 1u;
   g_boot_desc.system_clock_hz = UINT64_C(550000000);
   g_boot_desc.default_dtb = default_dtb;
   g_boot_desc.default_dtb_size = default_sz;
   memcpy(g_boot_desc.expected_fingerprint, k_block_test_fp, OS_DTB_FINGERPRINT_BYTES);
-  {
-    static os_memory_window s_win;
-    static os_memory_topology s_topo;
-    memset(&s_win, 0, sizeof(s_win));
-    memset(&s_topo, 0, sizeof(s_topo));
-    s_win.name = "AXI_SRAM";
-    s_win.cpu_base = (uintptr_t)g_bounce_pool;
-    s_win.dma_base = (uintptr_t)g_bounce_pool;
-    s_win.size = sizeof(g_bounce_pool);
-    s_win.master_mask = (UINT64_C(1) << OS_DMA_MASTER_CPU) | (UINT64_C(1) << 7u);
-    s_win.access = OS_MEMORY_ACCESS_RW;
-    s_win.cache_policy = OS_CACHE_POLICY_NONE;
-    s_topo.windows = &s_win;
-    s_topo.window_count = 1u;
-    (void)os_dma_set_memory_topology(&s_topo);
-  }
+  if (os_dma_get_memory_topology() == NULL)
+    {
+      static os_memory_window s_win;
+      static os_dma_heap_desc s_heap;
+      static os_memory_topology s_topo;
+      memset(&s_win, 0, sizeof(s_win));
+      memset(&s_heap, 0, sizeof(s_heap));
+      memset(&s_topo, 0, sizeof(s_topo));
+      s_win.name = "AXI_SRAM";
+      s_win.cpu_base = (uintptr_t)g_bounce_pool;
+      s_win.dma_base = (uintptr_t)g_bounce_pool;
+      s_win.size = sizeof(g_bounce_pool);
+      s_win.master_mask = (UINT64_C(1) << OS_DMA_MASTER_CPU) | (UINT64_C(1) << 7u);
+      s_win.access = OS_MEMORY_ACCESS_RW;
+      s_win.cache_policy = OS_CACHE_POLICY_NONE;
+      s_heap.name = "axi_block_heap";
+      s_heap.cpu_base = (uintptr_t)g_bounce_pool;
+      s_heap.size = sizeof(g_bounce_pool);
+      s_heap.master_mask = (UINT64_C(1) << OS_DMA_MASTER_CPU) | (UINT64_C(1) << 7u);
+      s_heap.preference = OS_DMA_HEAP_ONCHIP_FAST;
+      s_heap.use_krn_heap = false;
+      s_topo.windows = &s_win;
+      s_topo.window_count = 1u;
+      s_topo.heaps = &s_heap;
+      s_topo.heap_count = 1u;
+      (void)os_dma_set_memory_topology(&s_topo);
+    }
 }
 
 static int test_dtb_decode_boot_and_empty_slot(void)
@@ -1204,7 +1197,11 @@ static int test_dtb_decode_boot_and_empty_slot(void)
   fcfg = (const os_block_family_config_t *)(uintptr_t)sd_dev->family_config;
   TEST_CHECK(fcfg != NULL);
   TEST_CHECK(fcfg->vfs_path != NULL && strcmp(fcfg->vfs_path, "/dev/sd0") == 0);
-  TEST_CHECK(fcfg->bounce_buf == g_bounce_pool);
+  TEST_CHECK(fcfg->bounce_buf != NULL);
+  TEST_CHECK((((uintptr_t)fcfg->bounce_buf) & 63u) == 0u);
+  TEST_CHECK((uintptr_t)fcfg->bounce_buf >= (uintptr_t)g_bounce_pool &&
+             (uintptr_t)fcfg->bounce_buf + 1024u <=
+             (uintptr_t)g_bounce_pool + sizeof(g_bounce_pool));
   TEST_CHECK(fcfg->bounce_bytes == 1024u);
   TEST_CHECK(fcfg->max_hz == 50000000u);
   TEST_CHECK(fcfg->dma.tx_master_id == 7u && fcfg->dma.rx_master_id == 7u);
@@ -1881,14 +1878,18 @@ static int test_vfs_mutex_partitions_and_ioctl_widths(void)
   TEST_CHECK(g_clk_active_count == 0);
 
   /* 9. Unready device state (dev->state != OS_DEVICE_STATE_READY) rejected with -ENODEV ([A1-2]) */
-  g_dev_descs[0].state = OS_DEVICE_STATE_FAILED;
-  TEST_CHECK(bops->open(vfs_node) == -ENODEV);
-  TEST_CHECK(bops->geometry(vfs_node, &g_geo) == -ENODEV);
-  TEST_CHECK(bops->read(vfs_node, g_rx_buf, 0u, 1u) == -ENODEV);
-  TEST_CHECK(bops->write(vfs_node, g_tx_buf, 0u, 1u) == -ENODEV);
-  TEST_CHECK(bops->ioctl(vfs_node, BIOC_PROBE, 0UL) == -ENODEV);
-  TEST_CHECK(bops->ioctl(vfs_node, BIOC_DISCARD, 0UL) == -ENODEV);
-  g_dev_descs[0].state = OS_DEVICE_STATE_READY;
+  {
+    os_device_desc *sd0_mut = (os_device_desc *)(uintptr_t)os_platform_device_at(0u);
+    TEST_CHECK(sd0_mut != NULL);
+    sd0_mut->state = OS_DEVICE_STATE_FAILED;
+    TEST_CHECK(bops->open(vfs_node) == -ENODEV);
+    TEST_CHECK(bops->geometry(vfs_node, &g_geo) == -ENODEV);
+    TEST_CHECK(bops->read(vfs_node, g_rx_buf, 0u, 1u) == -ENODEV);
+    TEST_CHECK(bops->write(vfs_node, g_tx_buf, 0u, 1u) == -ENODEV);
+    TEST_CHECK(bops->ioctl(vfs_node, BIOC_PROBE, 0UL) == -ENODEV);
+    TEST_CHECK(bops->ioctl(vfs_node, BIOC_DISCARD, 0UL) == -ENODEV);
+    sd0_mut->state = OS_DEVICE_STATE_READY;
+  }
 
   return 0;
 }
@@ -4994,6 +4995,8 @@ int main(void)
       rc = test_gate_b_block_vfs_rollback_reregister_race();
     }
 
+  os_platform_reset();
+  os_dma_reset();
   CloseHandle(g_mock_hw.read_entered_event);
   CloseHandle(g_mock_hw.abort_wake_event);
   CloseHandle(g_mock_hw.abort_entered_event);

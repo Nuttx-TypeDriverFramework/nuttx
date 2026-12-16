@@ -1947,10 +1947,8 @@ static const uint8_t k_test_mac[6] = { 0x02u, 0x49u, 0x43u, 0x53u, 0x77u, 0x01u 
 
 /* Helper to boot a minimal FDT with alias "sdcard" -> "/blk0" for alias/path watch tests */
 static uint8_t               g_fdt_blob[1024];
-static os_device_desc        g_fdt_devs[1];
 static os_alias_entry        g_fdt_aliases[1];
 static os_platform_boot_desc g_fdt_boot_desc;
-static _Alignas(8) uint8_t   g_fdt_cfg_arena[256];
 
 static os_result fdt_blk_probe(const os_device_desc *dev)
 {
@@ -2009,9 +2007,7 @@ static int boot_fdt_block_alias(void)
   fams[0].family_fields = blk_fields;
   fams[0].family_field_count = 1u;
   fams[0].dev_align = _Alignof(os_block_dev);
-  fams[0].dev_pool = (uint8_t *)&g_blk_st;
   fams[0].dev_stride = sizeof(os_block_dev);
-  fams[0].dev_capacity = 1u;
   fams[0].reset = os_block_family_reset;
 
 #define F_W32(v) do { sblk[slen]=(uint8_t)((v)>>24); sblk[slen+1]=(uint8_t)((v)>>16); sblk[slen+2]=(uint8_t)((v)>>8); sblk[slen+3]=(uint8_t)(v); slen+=4u; } while(0)
@@ -2088,7 +2084,6 @@ static int boot_fdt_block_alias(void)
   g_fdt_blob[crc_off + 2u] = (uint8_t)(crc >> 8);
   g_fdt_blob[crc_off + 3u] = (uint8_t)(crc);
 
-  memset(g_fdt_devs, 0, sizeof(g_fdt_devs));
   memset(g_fdt_aliases, 0, sizeof(g_fdt_aliases));
   memset(&g_fdt_boot_desc, 0, sizeof(g_fdt_boot_desc));
   g_fdt_aliases[0].alias = "sdcard";
@@ -2098,10 +2093,6 @@ static int boot_fdt_block_alias(void)
   g_fdt_boot_desc.driver_count = 1u;
   g_fdt_boot_desc.families = fams;
   g_fdt_boot_desc.family_count = 1u;
-  g_fdt_boot_desc.devices = g_fdt_devs;
-  g_fdt_boot_desc.device_capacity = 1u;
-  g_fdt_boot_desc.config_arena = g_fdt_cfg_arena;
-  g_fdt_boot_desc.config_arena_bytes = sizeof(g_fdt_cfg_arena);
   g_fdt_boot_desc.aliases = g_fdt_aliases;
   g_fdt_boot_desc.alias_count = 1u;
 

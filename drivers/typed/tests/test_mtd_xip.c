@@ -101,9 +101,6 @@ typedef struct mock_mtd_hw
 static uint8_t g_flash_spi[MOCK_FLASH_BYTES];
 static uint8_t g_flash_ospi[MOCK_FLASH_BYTES];
 static uint8_t g_dtb_blob[4096];
-static _Alignas(8) uint8_t g_cfg_arena[2048];
-static os_mtd_dev g_mtd_devs[2];
-static os_device_desc g_dev_descs[2];
 static os_platform_boot_desc g_boot_desc;
 
 static mock_mtd_hw g_spi_mtd_hw;
@@ -627,10 +624,8 @@ static const os_family_entry g_families[] =
     .family_fields = g_mtd_fam_fields,
     .family_field_count = 1u,
     .flags = 0u,
-    .dev_pool = (uint8_t *)g_mtd_devs,
     .dev_stride = sizeof(os_mtd_dev),
     .dev_align = _Alignof(os_mtd_dev),
-    .dev_capacity = 2u,
     .reset = os_mtd_family_reset
   }
 };
@@ -696,9 +691,6 @@ static int boot_test_platform(void)
   reset_hw(&g_ospi_mtd_hw);
   memset(g_flash_spi, 0xFF, sizeof(g_flash_spi));
   memset(g_flash_ospi, 0xFF, sizeof(g_flash_ospi));
-  memset(g_mtd_devs, 0, sizeof(g_mtd_devs));
-  memset(g_dev_descs, 0, sizeof(g_dev_descs));
-  memset(g_cfg_arena, 0, sizeof(g_cfg_arena));
   g_aliases[0].target = NULL;
   g_aliases[1].target = NULL;
   memset(&g_boot_desc, 0, sizeof(g_boot_desc));
@@ -712,16 +704,8 @@ static int boot_test_platform(void)
   g_boot_desc.provider_count = 0u;
   g_boot_desc.families = g_families;
   g_boot_desc.family_count = 1u;
-  g_boot_desc.storage_pools = NULL;
-  g_boot_desc.storage_pool_count = 0u;
   g_boot_desc.memory_windows = NULL;
   g_boot_desc.memory_window_count = 0u;
-  g_boot_desc.devices = g_dev_descs;
-  g_boot_desc.device_capacity = 2u;
-  g_boot_desc.resource_pool = NULL;
-  g_boot_desc.resource_capacity = 0u;
-  g_boot_desc.config_arena = g_cfg_arena;
-  g_boot_desc.config_arena_bytes = sizeof(g_cfg_arena);
   g_boot_desc.aliases = g_aliases;
   g_boot_desc.alias_count = 2u;
   g_boot_desc.system_clock_hz = UINT64_C(550000000);

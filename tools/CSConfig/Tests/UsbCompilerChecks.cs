@@ -14,7 +14,7 @@ using CSConfig.NuttX.Families.Usb;
 
 TestCBytesBoundsAndRoundTrip();
 TestCBytesSchemaMergeValidationAndFingerprint();
-TestCBytesArenaBudgetRegressions();
+TestCBytesSchemaMergeRegressions();
 TestImmutableBaseDeviceAcrossDerivedBoards();
 TestManualAndAutoEndpoints();
 TestManualEndpointConflictsAndOutOfRange();
@@ -108,7 +108,7 @@ static void TestCommonV3UsbInvariants([CallerFilePath] string thisFile = "")
             $"IRQ-mode USB node declaring DMA master IDs must fail OSCFG_CONFIG_MISSING, got: {FormatErrors(ctx)}");
     }
 
-    // 5. [GB1 #19b] UsbDevNodeBase implements IValidatedStorageNode so invalid BufferMemoryDomain
+    // 5. [GB1 #19b] Invalid BufferMemoryDomain on multi-slice UsbDevNodeBase (Setup + EP0)
     //    produces a single OSCFG_DMA_DOMAIN error without duplicate storage diagnostics.
     {
         var badDomBoard = new BadUsbDmaDomainBoard();
@@ -124,7 +124,7 @@ static void TestCommonV3UsbInvariants([CallerFilePath] string thisFile = "")
         Assert(errMsg is not null, "BadUsbDmaDomainBoard must fail validation.");
         int domainErrs = errMsg!.Split("OSCFG_DMA_DOMAIN", StringSplitOptions.None).Length - 1;
         Assert(domainErrs == 1,
-            $"IValidatedStorageNode must deduplicate Setup/EP0 storage diagnostics to 1 OSCFG_DMA_DOMAIN error, got {domainErrs}:\n{errMsg}");
+            $"BoardPlatform must deduplicate Setup/EP0 storage diagnostics to 1 OSCFG_DMA_DOMAIN error, got {domainErrs}:\n{errMsg}");
     }
 }
 
@@ -269,14 +269,19 @@ static void TestSynthetic64ByteAndUncachedChipCacheLinePortability()
     byte[] dtb64 = PlatformDtbWriter.Write(profile64.MainPlatform, fp64);
     string fw64 = TypedFirmwareEmitter.Emit(profile64, (uint)dtb64.Length);
 
-    Assert(fw64.Contains("_Alignas(64u) static uint8_t g_os_usb_dev_storage_pool[320u];", StringComparison.Ordinal) &&
-           fw64.Contains("_Alignas(64u) static uint8_t g_os_usb_bulk_storage_pool[", StringComparison.Ordinal) &&
-           fw64.Contains("_Alignas(64u) static uint8_t g_os_usb_msc_storage_pool[", StringComparison.Ordinal) &&
-           fw64.Contains("_Alignas(64u) static uint8_t g_os_usb_net_storage_pool[4160u];", StringComparison.Ordinal) &&
-           fw64.Contains("_Alignas(64u) static uint8_t g_os_usb_serial_storage_pool[", StringComparison.Ordinal) &&
-           fw64.Contains("_Alignas(64u) static uint8_t g_os_adc_stream_ring_pool[", StringComparison.Ordinal) &&
+    Assert(!fw64.Contains("g_os_usb_dev_storage_pool", StringComparison.Ordinal) &&
+           !fw64.Contains("g_os_usb_bulk_storage_pool", StringComparison.Ordinal) &&
+           !fw64.Contains("g_os_usb_msc_storage_pool", StringComparison.Ordinal) &&
+           !fw64.Contains("g_os_usb_net_storage_pool", StringComparison.Ordinal) &&
+           !fw64.Contains("g_os_usb_serial_storage_pool", StringComparison.Ordinal) &&
+           !fw64.Contains("g_os_adc_stream_ring_pool", StringComparison.Ordinal) &&
            !fw64.Contains("_Alignas(32u)", StringComparison.Ordinal),
-        "64B chip typed_firmware.c must emit _Alignas(64u) for all USB & AdcStream storage pools with zero _Alignas(32u) leak.");
+        "64B chip typed_firmware.c must omit static USB & AdcStream storage pools and have zero _Alignas(32u) leak.");
+
+    string spec64 = OnChipHeapSpecEmitter.Emit(profile64);
+    Assert(spec64.Contains("\"align_bytes\": 64", StringComparison.Ordinal) &&
+           !spec64.Contains("\"align_bytes\": 32", StringComparison.Ordinal),
+        "64B chip onchip_heap_spec.json must emit align_bytes=64 for all USB & AdcStream slices without 32B leak.");
 
     // Negative on 64B chip: AdcStream half-ring = 96 B (48 frames * 1 ch * 2 B = 96 B: multiple of 32, NOT 64!) must fail OSCFG_DMA_DOMAIN
     bool badHalfRingRejected = false;
@@ -302,10 +307,14 @@ static void TestSynthetic64ByteAndUncachedChipCacheLinePortability()
     byte[] fp4 = FirmwareFingerprintEmitter.ComputeBytes(profile4);
     byte[] dtb4 = PlatformDtbWriter.Write(profile4.MainPlatform, fp4);
     string fw4 = TypedFirmwareEmitter.Emit(profile4, (uint)dtb4.Length);
-    Assert(fw4.Contains("_Alignas(4u) static uint8_t g_os_usb_dev_storage_pool[288u];", StringComparison.Ordinal) &&
-           fw4.Contains("_Alignas(4u) static uint8_t g_os_adc_stream_ring_pool[", StringComparison.Ordinal) &&
+    Assert(!fw4.Contains("g_os_usb_dev_storage_pool", StringComparison.Ordinal) &&
+           !fw4.Contains("g_os_adc_stream_ring_pool", StringComparison.Ordinal) &&
            !fw4.Contains("_Alignas(32u)", StringComparison.Ordinal),
-        "Uncached chip typed_firmware.c must emit _Alignas(4u) pools with zero _Alignas(32u) leak.");
+        "Uncached chip typed_firmware.c must omit static pools with zero _Alignas(32u) leak.");
+    string spec4 = OnChipHeapSpecEmitter.Emit(profile4);
+    Assert(spec4.Contains("\"align_bytes\": 4", StringComparison.Ordinal) &&
+           !spec4.Contains("\"align_bytes\": 32", StringComparison.Ordinal),
+        "Uncached chip onchip_heap_spec.json must emit align_bytes=4 without 32B leak.");
 }
 
 static void TestUsbNetAndFourInOneCompositeEndToEnd()
@@ -378,13 +387,14 @@ static void TestUsbNetAndFourInOneCompositeEndToEnd()
 
     Assert(hsDtb.Length > mainDtb.Length && noUsbDtb.Length < mainDtb.Length,
         "Expected HS DTB > FS DTB > no-USB DTB.");
-    Assert(fwC.Contains("g_os_usb_net_devs", StringComparison.Ordinal) &&
-           fwC.Contains("g_os_usb_net_storage_pool", StringComparison.Ordinal) &&
+    Assert(!fwC.Contains("g_os_usb_net_devs", StringComparison.Ordinal) &&
+           !fwC.Contains("g_os_usb_net_storage_pool", StringComparison.Ordinal) &&
+           fwC.Contains(".dev_stride = (uint32_t)sizeof(os_usb_net_instance)", StringComparison.Ordinal) &&
            fwC.Contains("OS_FAMILY_USB_NET", StringComparison.Ordinal) &&
            fwC.Contains("os_usb_net_driver", StringComparison.Ordinal) &&
            fwC.Contains("os_usb_net_family_config_t", StringComparison.Ordinal) &&
            fwC.Contains("OS_FIELD_BYTES(os_usb_net_family_config_t, mac, 6u)", StringComparison.Ordinal),
-        "typed_firmware.c must emit usb_net pools, driver, family_config schema, and 6-byte MAC CBytes limit.");
+        "typed_firmware.c must emit usb_net family metadata, driver, family_config schema, and 6-byte MAC CBytes limit without static pools.");
     Assert(devH.Contains("os_usb_net_alias g_os_alias_usb_net0", StringComparison.Ordinal) &&
            devH.Contains("#define OS_ALIAS_USB_NET0", StringComparison.Ordinal),
         "devices.h must emit typed os_usb_net_alias and OS_ALIAS_USB_NET0.");
@@ -451,12 +461,13 @@ static void TestUsbMscFamilyEndToEnd()
     string devH = DevicesHeaderEmitter.Emit(profile);
 
     Assert(hsDtb.Length > mainDtb.Length, "HS derived MSC DTB must be larger than FS DTB.");
-    Assert(fwC.Contains("g_os_usb_msc_devs", StringComparison.Ordinal) &&
-           fwC.Contains("g_os_usb_msc_storage_pool", StringComparison.Ordinal) &&
+    Assert(!fwC.Contains("g_os_usb_msc_devs", StringComparison.Ordinal) &&
+           !fwC.Contains("g_os_usb_msc_storage_pool", StringComparison.Ordinal) &&
+           fwC.Contains(".dev_stride = (uint32_t)sizeof(os_usb_msc_instance)", StringComparison.Ordinal) &&
            fwC.Contains("OS_FAMILY_USB_MSC", StringComparison.Ordinal) &&
            fwC.Contains("os_usb_msc_driver", StringComparison.Ordinal) &&
            fwC.Contains("os_usb_msc_family_config_t", StringComparison.Ordinal),
-        "typed_firmware.c must emit usb_msc pools, driver, and family_config schema.");
+        "typed_firmware.c must emit usb_msc family metadata, driver, and family_config schema without static pools.");
     Assert(devH.Contains("os_usb_msc_alias g_os_alias_usb_reader", StringComparison.Ordinal) &&
            devH.Contains("#define OS_ALIAS_USB_READER", StringComparison.Ordinal),
         "devices.h must emit typed os_usb_msc_alias and OS_ALIAS_USB_READER.");
@@ -518,18 +529,20 @@ static void TestUsbSerialAndBulkFamiliesEndToEnd()
     string devH = DevicesHeaderEmitter.Emit(profile);
 
     Assert(hsDtb.Length > mainDtb.Length, "HS derived DTB must be larger than FS DTB.");
-    Assert(fwC.Contains("g_os_usb_serial_devs", StringComparison.Ordinal) &&
-           fwC.Contains("g_os_usb_serial_storage_pool", StringComparison.Ordinal) &&
+    Assert(!fwC.Contains("g_os_usb_serial_devs", StringComparison.Ordinal) &&
+           !fwC.Contains("g_os_usb_serial_storage_pool", StringComparison.Ordinal) &&
+           fwC.Contains(".dev_stride = (uint32_t)sizeof(os_usb_serial_instance)", StringComparison.Ordinal) &&
            fwC.Contains("OS_FAMILY_USB_SERIAL", StringComparison.Ordinal) &&
            fwC.Contains("os_usb_serial_driver", StringComparison.Ordinal) &&
            fwC.Contains("os_usb_serial_family_config_t", StringComparison.Ordinal),
-        "typed_firmware.c must emit usb_serial pools, driver, and family_config schema.");
-    Assert(fwC.Contains("g_os_usb_bulk_devs", StringComparison.Ordinal) &&
-           fwC.Contains("g_os_usb_bulk_storage_pool", StringComparison.Ordinal) &&
+        "typed_firmware.c must emit usb_serial family metadata, driver, and family_config schema without static pools.");
+    Assert(!fwC.Contains("g_os_usb_bulk_devs", StringComparison.Ordinal) &&
+           !fwC.Contains("g_os_usb_bulk_storage_pool", StringComparison.Ordinal) &&
+           fwC.Contains(".dev_stride = (uint32_t)sizeof(os_usb_bulk_instance)", StringComparison.Ordinal) &&
            fwC.Contains("OS_FAMILY_USB_BULK", StringComparison.Ordinal) &&
            fwC.Contains("os_usb_bulk_driver", StringComparison.Ordinal) &&
            fwC.Contains("os_usb_bulk_family_config_t", StringComparison.Ordinal),
-        "typed_firmware.c must emit usb_bulk pools, driver, and family_config schema.");
+        "typed_firmware.c must emit usb_bulk family metadata, driver, and family_config schema without static pools.");
     Assert(devH.Contains("os_usb_serial_alias g_os_alias_usb_vcom", StringComparison.Ordinal) &&
            devH.Contains("#define OS_ALIAS_USB_VCOM", StringComparison.Ordinal) &&
            devH.Contains("os_usb_bulk_alias g_os_alias_usb_pipe", StringComparison.Ordinal) &&
@@ -586,10 +599,11 @@ static void TestUsbDevFamilyRegistrationAndCodegen()
     string devH = DevicesHeaderEmitter.Emit(profile);
 
     Assert(hsDtb.Length > mainDtb.Length, "HS derived DTB must include hs_config_desc & device_qualifier_desc.");
-    Assert(fwC.Contains("g_os_usb_dev_devs", StringComparison.Ordinal) &&
-           fwC.Contains("g_os_usb_dev_storage_pool", StringComparison.Ordinal) &&
+    Assert(!fwC.Contains("g_os_usb_dev_devs", StringComparison.Ordinal) &&
+           !fwC.Contains("g_os_usb_dev_storage_pool", StringComparison.Ordinal) &&
+           fwC.Contains(".dev_stride = (uint32_t)sizeof(os_usb_dev_instance)", StringComparison.Ordinal) &&
            fwC.Contains("OS_FAMILY_USB_DEV", StringComparison.Ordinal),
-        "typed_firmware.c must emit usb_dev device/storage pools tagged with OS_FAMILY_USB_DEV.");
+        "typed_firmware.c must register usb_dev family dynamically without static pools.");
     Assert(fwC.Contains("OS_FIELD_BYTES(os_usb_dev_family_config_t, fs_config_desc, 1024u)", StringComparison.Ordinal) &&
            fwC.Contains("OS_FIELD_BYTES(os_usb_dev_family_config_t, string_table, 512u)", StringComparison.Ordinal) &&
            fwC.Contains("OS_FIELD_BYTES(os_usb_dev_family_config_t, bos_desc, 256u)", StringComparison.Ordinal) &&
@@ -734,7 +748,7 @@ static void TestCBytesSchemaMergeValidationAndFingerprint()
     }
     Assert(threwRange, "Derived board with CBytes exceeding firmware max_count must throw OSCFG_VALUE_RANGE.");
 
-    // Gate 1: larger empty CBytes MaxBytes must change fingerprint and reserve larger g_os_config_arena
+    // Gate 1: larger empty CBytes MaxBytes must change fingerprint and emit 8192u decode limit without static config_arena
     var bigMainBoard = new BytesMainBoard(maxPayload: 8192u, maxOpt: 8192u, emptyPayload: true);
     var bigProfile = HardwareProfile.From(bigMainBoard, mainSourceFile: "board_big.cs");
     byte[] fpBig = FirmwareFingerprintEmitter.ComputeBytes(bigProfile);
@@ -742,16 +756,16 @@ static void TestCBytesSchemaMergeValidationAndFingerprint()
 
     byte[] bigDtb = PlatformDtbWriter.Write(bigProfile.MainPlatform, fpBig);
     string bigFwC = TypedFirmwareEmitter.Emit(bigProfile, (uint)bigDtb.Length);
-    uint smallArena = ExtractArenaBytes(fwC);
-    uint bigArena = ExtractArenaBytes(bigFwC);
-    Assert(bigArena >= smallArena + 4096u,
-        $"Empty CBytes with MaxBytes=8192 must reserve config_arena space beyond capHeadroom (small={smallArena}, big={bigArena}).");
+    Assert(!bigFwC.Contains("g_os_config_arena", StringComparison.Ordinal) &&
+           bigFwC.Contains(", payload, 8192u)", StringComparison.Ordinal) &&
+           bigFwC.Contains(", opt_payload, 8192u)", StringComparison.Ordinal),
+        "Empty CBytes with MaxBytes=8192 must emit 8192u schema limits dynamically without static config_arena.");
 }
 
-static void TestCBytesArenaBudgetRegressions()
+static void TestCBytesSchemaMergeRegressions()
 {
     // [A1-1](a): Node emits CBytes([], 0) while DriverRef.ConfigSchema declares MaxBytes=8192u;
-    // firmware arena must budget 8192u from merged schema and accept derived board with 8192 B payload.
+    // merged schema must emit 8192u and accept derived board with 8192 B payload.
     {
         var main = new SchemaProtoMainBoard();
         var derived = new SchemaProtoDerivedFullBoard();
@@ -759,12 +773,12 @@ static void TestCBytesArenaBudgetRegressions()
         byte[] fp = FirmwareFingerprintEmitter.ComputeBytes(profile);
         byte[] dtb = PlatformDtbWriter.Write(profile.MainPlatform, fp);
         string fwC = TypedFirmwareEmitter.Emit(profile, (uint)dtb.Length);
-        uint arena = ExtractArenaBytes(fwC);
-        Assert(arena >= 8192u + 512u,
-            $"[A1-1](a) Schema-only CBytes MaxBytes=8192 must reserve arena >= 8704, got {arena}.");
+        Assert(!fwC.Contains("g_os_config_arena", StringComparison.Ordinal) &&
+               fwC.Contains(", blob, 8192u)", StringComparison.Ordinal),
+            "[A1-1](a) Schema-only CBytes MaxBytes=8192 must emit 8192u decode limit.");
     }
 
-    // [A1-1](b): Main board has b0(16) + b1(8192); derived board populates BOTH b0 and b1 with 8192 B (16384 B total).
+    // [A1-1](b): Main board has b0(16) + b1(8192); derived board populates BOTH b0 and b1 with 8192 B.
     {
         var main = new AsymmetricDualMainBoard();
         var derived = new DualFullDerivedBoard();
@@ -772,9 +786,9 @@ static void TestCBytesArenaBudgetRegressions()
         byte[] fp = FirmwareFingerprintEmitter.ComputeBytes(profile);
         byte[] dtb = PlatformDtbWriter.Write(profile.MainPlatform, fp);
         string fwC = TypedFirmwareEmitter.Emit(profile, (uint)dtb.Length);
-        uint arena = ExtractArenaBytes(fwC);
-        Assert(arena >= 16384u + 512u,
-            $"[A1-1](b) Merged dual-device 8192B schema must reserve arena >= 16896, got {arena}.");
+        Assert(!fwC.Contains("g_os_config_arena", StringComparison.Ordinal) &&
+               fwC.Contains(", payload, 8192u)", StringComparison.Ordinal),
+            "[A1-1](b) Merged dual-device 8192B schema must emit 8192u decode limit.");
     }
 
     // [A1-1](c): Main board has NO large-CBytes device, only AlsoSupport reserving it; derived board instantiates it with 8192 B!
@@ -785,9 +799,9 @@ static void TestCBytesArenaBudgetRegressions()
         byte[] fp = FirmwareFingerprintEmitter.ComputeBytes(profile);
         byte[] dtb = PlatformDtbWriter.Write(profile.MainPlatform, fp);
         string fwC = TypedFirmwareEmitter.Emit(profile, (uint)dtb.Length);
-        uint arena = ExtractArenaBytes(fwC);
-        Assert(arena >= 8192u + 512u,
-            $"[A1-1](c) AlsoSupport CBytes driver must reserve arena >= 8704, got {arena}.");
+        Assert(!fwC.Contains("g_os_config_arena", StringComparison.Ordinal) &&
+               fwC.Contains(", blob, 8192u)", StringComparison.Ordinal),
+            "[A1-1](c) AlsoSupport CBytes driver must emit 8192u decode limit.");
     }
 }
 
@@ -900,17 +914,6 @@ static void TestSingleFunctionNonCompositeCdcNcmMsOs20()
     Assert(topo.BosDesc.Length == 40 &&
            BinaryPrimitives.ReadUInt16LittleEndian(topo.BosDesc.AsSpan(36, 2)) == 30,
         "BOS wMSOSDescriptorSetTotalLength must match 30.");
-}
-
-static uint ExtractArenaBytes(string fwC)
-{
-    const string marker = "static uint8_t g_os_config_arena[";
-    int idx = fwC.IndexOf(marker, StringComparison.Ordinal);
-    Assert(idx >= 0, "g_os_config_arena declaration not found.");
-    int start = idx + marker.Length;
-    int end = fwC.IndexOf("u];", start, StringComparison.Ordinal);
-    Assert(end > start, "Malformed g_os_config_arena size.");
-    return uint.Parse(fwC.AsSpan(start, end - start), System.Globalization.CultureInfo.InvariantCulture);
 }
 
 static void TestImmutableBaseDeviceAcrossDerivedBoards()
@@ -1405,8 +1408,7 @@ sealed class BytesMainBoard : BoardDefinition
     private static readonly StubClock SharedClock = new();
     private static readonly FirmwareDecl SharedFw = new()
     {
-        Dtb = DtbPartition.Flash(0x080E0000, 16384),
-        Capacity = [UartFamily.Max(devices: 4, rxBytes: 4096)]
+        Dtb = DtbPartition.Flash(0x080E0000, 16384)
     };
 
     private readonly IDeviceNode[] devices;
@@ -1557,7 +1559,7 @@ sealed class AlsoSupportMainBoard : BoardDefinition
     private static readonly FirmwareDecl SharedFw = new()
     {
         Dtb = DtbPartition.Flash(0x080E0000, 32768),
-        AlsoSupport = [UartFamily.Support(SchemaProtoBytesDevice.ProtoDriver, maxDevices: 1)]
+        AlsoSupport = [UartFamily.Support(SchemaProtoBytesDevice.ProtoDriver)]
     };
     private readonly IDeviceNode[] devices = [new PlainUartStubDevice("u0", SharedChip.Providers[0])];
     public override IChip Chip => SharedChip;
@@ -1998,8 +2000,7 @@ sealed class UsbSerialBulkFsMainBoard : BoardDefinition
     ];
     public override FirmwareDecl Firmware => new()
     {
-        Dtb = DtbPartition.Flash(0x080F0000, 16384),
-        Capacity = [UsbSerialFamily.Max(devices: 1, storageBytes: 3072)]
+        Dtb = DtbPartition.Flash(0x080F0000, 16384)
     };
 }
 
@@ -2112,8 +2113,7 @@ sealed class UsbMscFsMainBoard : BoardDefinition
     ];
     public override FirmwareDecl Firmware => new()
     {
-        Dtb = DtbPartition.Flash(0x080F0000, 16384),
-        Capacity = [UsbMscFamily.Max(devices: 1, storageBytes: 4608)]
+        Dtb = DtbPartition.Flash(0x080F0000, 16384)
     };
 }
 
@@ -2233,12 +2233,7 @@ sealed class FourInOneFsMainBoard : BoardDefinition
     ];
     public override FirmwareDecl Firmware => new()
     {
-        Dtb = DtbPartition.Flash(0x080F0000, 16384),
-        Capacity =
-        [
-            UsbSerialFamily.Max(devices: 1, storageBytes: 3072),
-            UsbMscFamily.Max(devices: 1, storageBytes: 4608)
-        ]
+        Dtb = DtbPartition.Flash(0x080F0000, 16384)
     };
 }
 

@@ -142,10 +142,10 @@ var h723 = STM32H723ZGT6.Chip;
               waveChs.GetProperty("item-1").GetProperty("properties").GetProperty("sample_time_idx").GetProperty("value").GetUInt32() == 2u,
             "V1.3 adc1_wave stream DTB encoding mismatch.");
 
-        // Verify typed_firmware.c storage pools & descriptors
-        Check(fwC.Contains("g_os_adc_devs[3u]", StringComparison.Ordinal) &&
-              fwC.Contains("g_os_adc_stream_devs[1u]", StringComparison.Ordinal) &&
-              fwC.Contains("g_os_adc_stream_ring_pool[1024u]", StringComparison.Ordinal) &&
+        // Verify typed_firmware.c dynamic descriptors (zero static device/ring pools)
+        Check(!fwC.Contains("g_os_adc_devs", StringComparison.Ordinal) &&
+              !fwC.Contains("g_os_adc_stream_devs", StringComparison.Ordinal) &&
+              !fwC.Contains("g_os_adc_stream_ring_pool", StringComparison.Ordinal) &&
               fwC.Contains("OS_FAMILY_ADC", StringComparison.Ordinal) &&
               fwC.Contains("OS_FAMILY_ADC_STREAM", StringComparison.Ordinal) &&
               fwC.Contains("stm32h7_adc_driver", StringComparison.Ordinal) &&
@@ -517,7 +517,7 @@ var h723 = STM32H723ZGT6.Chip;
     Check(threwArgNull, "AdcTrigger.TimTrgo(null!) must throw ArgumentNullException.");
 }
 
-// 14. [D4] AdcStreamNodeBase compile-time DMA reachability & IValidatedStorageNode deduplication
+// 14. [D4] AdcStreamNodeBase compile-time DMA reachability & single-diagnostic deduplication
 {
     var clk = CreateH723AdcClockPlan();
 
@@ -527,7 +527,7 @@ var h723 = STM32H723ZGT6.Chip;
         new SyntheticDmaCheckAdcStreamNode("adc_bad_mask", h723, masterId: 5, supportedMask: 1UL << 1) { RingFrames = 64 }
     ]), "OSCFG_DMA_DOMAIN");
 
-    // (b) Static .bss ring with DMA master that cannot reach default AXI_SRAM (.bss) -> single OSCFG_DMA_DOMAIN (IValidatedStorageNode dedup)
+    // (b) Default-RAM ring with DMA master that cannot reach default AXI_SRAM -> single OSCFG_DMA_DOMAIN
     string? unreachErr = null;
     try
     {
@@ -546,10 +546,10 @@ var h723 = STM32H723ZGT6.Chip;
     Check(unreachErr is not null &&
           unreachErr.Contains("OSCFG_DMA_DOMAIN", StringComparison.Ordinal) &&
           unreachErr.Contains("cannot reach default RAM window", StringComparison.Ordinal),
-        $"Expected OSCFG_DMA_DOMAIN unreachable .bss error, got: {unreachErr ?? "<none>"}");
+        $"Expected OSCFG_DMA_DOMAIN unreachable default-RAM error, got: {unreachErr ?? "<none>"}");
     int errCount = unreachErr!.Split("OSCFG_DMA_DOMAIN", StringSplitOptions.None).Length - 1;
     Check(errCount == 1,
-        $"IValidatedStorageNode must deduplicate AdcStream ring storage diagnostics to 1 OSCFG_DMA_DOMAIN error, got {errCount}:\n{unreachErr}");
+        $"Single-diagnostic ownership must deduplicate AdcStream ring storage diagnostics to 1 OSCFG_DMA_DOMAIN error, got {errCount}:\n{unreachErr}");
 }
 
 Console.WriteLine("AdcFamilyChecks passed.");
@@ -623,10 +623,10 @@ sealed class ReservedAdcMainBoard : BoardDefinition
         Dtb = DtbPartition.Flash(0x080E0000, 32 * 1024),
         AlsoSupport =
         [
-            Tim.Support(1),
-            Adc.Support(1),
-            AdcChannel.Support(2),
-            AdcStream.Support(1, ringBytes: 1024)
+            Tim.Support(),
+            Adc.Support(),
+            AdcChannel.Support(),
+            AdcStream.Support()
         ],
         OptionalAliases =
         [

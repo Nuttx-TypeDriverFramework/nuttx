@@ -5,6 +5,7 @@
 
 #include "host_runtime.h"
 
+#include <drivers/typed/core/internal.h>
 #include <drivers/typed/core/thread_internal.h>
 #include <errno.h>
 #include <host_fault_inject.h>
@@ -17,6 +18,7 @@
 #include <nuttx/spinlock.h>
 #include <nuttx/wdog.h>
 #include <stdalign.h>
+#include <stdlib.h>
 #include <string.h>
 
 #ifndef ETIMEDOUT
@@ -47,6 +49,9 @@ static _Thread_local uint32_t g_tls_mutex_lock_hits;
 static _Thread_local int      g_tls_wd_start_err;
 static _Thread_local uint32_t g_tls_wd_start_count;
 static _Thread_local uint32_t g_tls_wd_start_hits;
+static _Thread_local uint32_t g_tls_zalloc_skip;
+static _Thread_local uint32_t g_tls_zalloc_fail_count;
+static _Thread_local uint32_t g_tls_zalloc_hits;
 static host_sem_post_after_hook_fn g_host_sem_post_after_hook;
 
 void host_fault_inject_reset(void)
@@ -63,6 +68,9 @@ void host_fault_inject_reset(void)
   g_tls_wd_start_err = 0;
   g_tls_wd_start_count = 0u;
   g_tls_wd_start_hits = 0u;
+  g_tls_zalloc_skip = 0u;
+  g_tls_zalloc_fail_count = 0u;
+  g_tls_zalloc_hits = 0u;
   __atomic_store_n(&g_host_sem_post_after_hook, NULL, __ATOMIC_RELEASE);
 }
 
@@ -90,6 +98,13 @@ void host_fault_inject_wd_start_err(int err, uint32_t count)
   g_tls_wd_start_count = count;
 }
 
+void host_fault_inject_zalloc_fail(uint32_t skip, uint32_t count)
+{
+  g_tls_zalloc_skip = skip;
+  g_tls_zalloc_fail_count = count;
+  g_tls_zalloc_hits = 0u;
+}
+
 void host_fault_inject_set_sem_post_after_hook(host_sem_post_after_hook_fn fn)
 {
   __atomic_store_n(&g_host_sem_post_after_hook, fn, __ATOMIC_RELEASE);
@@ -113,6 +128,39 @@ uint32_t host_fault_inject_mutex_lock_hits(void)
 uint32_t host_fault_inject_wd_start_hits(void)
 {
   return g_tls_wd_start_hits;
+}
+
+uint32_t host_fault_inject_zalloc_hits(void)
+{
+  return g_tls_zalloc_hits;
+}
+
+void *os_typed_malloc(size_t size)
+{
+  return malloc(size);
+}
+
+void *os_typed_zalloc(size_t size)
+{
+  if (g_tls_zalloc_fail_count > 0u)
+    {
+      if (g_tls_zalloc_skip > 0u)
+        {
+          g_tls_zalloc_skip--;
+        }
+      else
+        {
+          g_tls_zalloc_fail_count--;
+          g_tls_zalloc_hits++;
+          return NULL;
+        }
+    }
+  return calloc(1u, size);
+}
+
+void os_typed_free(void *ptr)
+{
+  free(ptr);
 }
 
 static bool host_fault_consume_sem_init(int *out_err)

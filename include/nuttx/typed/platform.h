@@ -116,25 +116,12 @@ typedef struct os_family_entry
   uint16_t family_field_count;
   uint8_t flags;
   uint32_t dev_align;
-  uint8_t *dev_pool;
   uint32_t dev_stride;
-  uint32_t dev_capacity;
   void (*reset)(void);
   void (*post_boot)(void);
   const struct os_console_transport_ops *console_ops;
   const char *(*posix_bridge_path)(const struct os_device_desc *dev);
 } os_family_entry;
-
-typedef struct os_storage_pool_desc
-{
-  const char *name;
-  const char *memory_domain;
-  uint8_t *buffer;
-  uint32_t bytes;
-  uint32_t align;
-  uint64_t master_mask;
-  os_family_kind family;
-} os_storage_pool_desc;
 
 typedef struct os_driver_entry
 {
@@ -142,9 +129,6 @@ typedef struct os_driver_entry
   const os_driver *driver;
   const os_dtb_field_desc *hw_fields;
   uint16_t hw_field_count;
-  uint8_t  *priv_pool;
-  uint32_t  priv_pool_cap;
-  uint32_t  priv_stride;
   os_family_kind family;
 } os_driver_entry;
 
@@ -204,17 +188,9 @@ typedef struct os_platform_boot_desc
   uint32_t provider_count;
   const os_family_entry *families;
   uint32_t family_count;
-  const os_storage_pool_desc *storage_pools;
-  uint32_t storage_pool_count;
   const os_memory_window *memory_windows;
   uint32_t memory_window_count;
   const os_onchip_heap_table_header *onchip_heaps;
-  os_device_desc *devices;
-  uint32_t device_capacity;
-  os_resource *resource_pool;
-  uint32_t resource_capacity;
-  uint8_t *config_arena;
-  uint32_t config_arena_bytes;
   os_alias_entry *aliases;
   uint32_t alias_count;
   uint64_t system_clock_hz;

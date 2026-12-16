@@ -4198,7 +4198,6 @@ typedef struct s10_console_uart_hw
 } s10_console_uart_hw;
 
 static s10_console_uart_hw g_s10_uart_hw;
-static os_uart_dev g_s10_uart_devs[1];
 static os_uart_family_config_t g_s10_uart_fcfg;
 static _Alignas(32) uint8_t g_s10_rx_ring[256];
 static uint32_t g_s10_in_open;
@@ -4361,10 +4360,7 @@ static smp_thread_ret_t SMP_THREAD_CALL s10_rx_push_thread(void *arg)
 
 static int test_s10_console_smp_lowputc_handoff_poll(void)
 {
-  static os_device_desc s_devs[2];
-  static os_resource s_res[4];
   static os_alias_entry s_aliases[1];
-  static _Alignas(8) uint8_t s_arena[512];
   static uint8_t s_fdt_blob[1536];
   static const uint8_t k_zero_fp[OS_DTB_FINGERPRINT_BYTES] = { 0u };
   static const os_driver_entry k_drvs[] =
@@ -4380,9 +4376,7 @@ static int test_s10_console_smp_lowputc_handoff_poll(void)
       .family_config_align = 1u,
       .flags = OS_FAMILY_FLAG_SESSION_PARKED | OS_FAMILY_FLAG_CONSOLE_CAPABLE,
       .dev_align = (uint32_t)_Alignof(os_uart_dev),
-      .dev_pool = (uint8_t *)g_s10_uart_devs,
       .dev_stride = (uint32_t)sizeof(os_uart_dev),
-      .dev_capacity = 1u,
       .reset = os_uart_family_reset,
       .console_ops = &g_os_uart_console_ops
     }
@@ -4398,9 +4392,6 @@ static int test_s10_console_smp_lowputc_handoff_poll(void)
   os_console_host_reset();
   os_uart_family_reset();
   os_platform_reset();
-  memset(g_s10_uart_devs, 0, sizeof(g_s10_uart_devs));
-  memset(s_devs, 0, sizeof(s_devs));
-  memset(s_res, 0, sizeof(s_res));
   memset(s_aliases, 0, sizeof(s_aliases));
   memset(&bdesc, 0, sizeof(bdesc));
 
@@ -4444,12 +4435,6 @@ static int test_s10_console_smp_lowputc_handoff_poll(void)
   bdesc.driver_count = 1u;
   bdesc.families = k_fams;
   bdesc.family_count = 1u;
-  bdesc.devices = s_devs;
-  bdesc.device_capacity = 2u;
-  bdesc.resource_pool = s_res;
-  bdesc.resource_capacity = 4u;
-  bdesc.config_arena = s_arena;
-  bdesc.config_arena_bytes = sizeof(s_arena);
   bdesc.aliases = s_aliases;
   bdesc.alias_count = 0u;
   bdesc.system_clock_hz = UINT64_C(64000000);

@@ -18,10 +18,8 @@ public interface IEthPhyNode : IDeviceNode
 {
 }
 
-public sealed class EthFamily : DeviceCountFamilyPackageBase
+public sealed class EthFamily : FamilyPackageBase
 {
-    public const string DevicesBudgetKey = "devices";
-
     public const byte MinDescCount = 2;
     public const byte MaxDescCount = 16;
     public const byte DefaultTxDescCount = 4;
@@ -69,8 +67,6 @@ public sealed class EthFamily : DeviceCountFamilyPackageBase
 
     public override string CFamilyEnumMacro => "OS_FAMILY_ETH";
 
-    protected override string DisplayName => "ETH";
-
     public override string? ResetFunction => "os_eth_family_reset";
 
     public override int TeardownOrder => 26;
@@ -89,7 +85,6 @@ public sealed class EthFamily : DeviceCountFamilyPackageBase
 
     public static DriverSupport Support(
         DriverRef driver,
-        uint maxDevices = 1,
         IReadOnlyList<string>? extraConfigSymbols = null,
         [CallerFilePath] string file = "",
         [CallerMemberName] string member = "")
@@ -100,14 +95,6 @@ public sealed class EthFamily : DeviceCountFamilyPackageBase
             throw new ArgumentException(
                 $"Driver '{driver.Symbol}' belongs to family '{driver.Family.Name}', expected '{Ref.Name}'.",
                 nameof(driver));
-        }
-
-        if (maxDevices == 0u)
-        {
-            throw new ArgumentOutOfRangeException(
-                nameof(maxDevices),
-                maxDevices,
-                "OSCFG_CONFIG_MISSING: ETH DriverSupport maxDevices must be greater than 0.");
         }
 
         IReadOnlyList<string> resolvedExtras = ["OS_DMA"];
@@ -121,21 +108,10 @@ public sealed class EthFamily : DeviceCountFamilyPackageBase
 
         return new DriverSupport(
             driver,
-            maxDevices,
-            new Dictionary<string, uint>(StringComparer.Ordinal) { [DevicesBudgetKey] = maxDevices },
             resolvedExtras,
             new SourceRef(file, member),
             driver.SupportsDma ? [TransportMode.Dma] : null);
     }
-
-    public static FamilyCapacity Max(
-        uint devices,
-        [CallerFilePath] string file = "",
-        [CallerMemberName] string member = "") =>
-        new(
-            Ref,
-            new Dictionary<string, uint>(StringComparer.Ordinal) { [DevicesBudgetKey] = devices },
-            new SourceRef(file, member));
 
     public static bool IsEthFamily(FamilyRef? f) =>
         IsFamilyName(f, "eth");

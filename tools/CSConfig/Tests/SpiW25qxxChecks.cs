@@ -343,8 +343,8 @@ var multiProfile = LoadW25TestBoard(
             Dtb = DtbPartition.Flash(0x080E0000, 16 * 1024),
             AlsoSupport =
             [
-                Spi.Support(maxDevices: 1, transport: TransportMode.Dma),
-                W25qxx.Support(maxDevices: 1)
+                Spi.Support(transport: TransportMode.Dma),
+                W25qxx.Support()
             ],
             OptionalAliases = [("storage", MtdFamily.Ref)]
         };
@@ -408,8 +408,8 @@ try
 
     Check(fwC.Contains("#include <arch/chip/stm32h7_spi.h>", StringComparison.Ordinal), "typed_firmware.c must include stm32h7_spi.h");
     Check(fwC.Contains("#include <w25qxx/w25qxx.h>", StringComparison.Ordinal), "typed_firmware.c must include w25qxx/w25qxx.h");
-    Check(fwC.Contains("g_os_spi_devs[1u]", StringComparison.Ordinal), "typed_firmware.c must allocate g_os_spi_devs[1u]");
-    Check(fwC.Contains("g_os_mtd_devs[1u]", StringComparison.Ordinal), "typed_firmware.c must allocate g_os_mtd_devs[1u]");
+    Check(!fwC.Contains("g_os_spi_devs", StringComparison.Ordinal), "typed_firmware.c must not allocate static g_os_spi_devs");
+    Check(!fwC.Contains("g_os_mtd_devs", StringComparison.Ordinal), "typed_firmware.c must not allocate static g_os_mtd_devs");
     Check(!fwC.Contains("dma_nc_", StringComparison.Ordinal), "ADR-005 typed_firmware.c must emit zero dma_nc_ sections");
     Check(devH.Contains("#define OS_ALIAS_STORAGE (&g_os_alias_storage)", StringComparison.Ordinal), "devices.h must emit OS_ALIAS_STORAGE");
     Check(File.Exists(Path.Combine(genDir, "board.dtb")) &&

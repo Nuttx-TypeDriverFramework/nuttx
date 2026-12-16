@@ -57,7 +57,38 @@ public static class CValueValidation
         _ => kind
     };
 
-    public static bool TryValidateStrictUtf8String(string? value, [NotNullWhen(false)] out string? error)
+    public static bool TryValidateStrictUtf8String([NotNullWhen(true)] string? value, [NotNullWhen(false)] out string? error) =>
+        TryValidateStrictUtf8Core(value, allowMultilineWhitespace: true, out error);
+
+    public static bool TryValidateSingleLineStrictUtf8([NotNullWhen(true)] string? value, [NotNullWhen(false)] out string? error) =>
+        TryValidateStrictUtf8Core(value, allowMultilineWhitespace: false, out error);
+
+    public static bool TryNormalizeOptionalSingleLineStrictUtf8(
+        string? raw,
+        out string? trimmed,
+        [NotNullWhen(false)] out string? error)
+    {
+        if (raw is null)
+        {
+            trimmed = null;
+            error = null;
+            return true;
+        }
+
+        if (!TryValidateSingleLineStrictUtf8(raw, out error))
+        {
+            trimmed = null;
+            return false;
+        }
+
+        trimmed = string.IsNullOrWhiteSpace(raw) ? null : raw.Trim();
+        return true;
+    }
+
+    private static bool TryValidateStrictUtf8Core(
+        string? value,
+        bool allowMultilineWhitespace,
+        [NotNullWhen(false)] out string? error)
     {
         if (value is null)
         {
@@ -73,7 +104,10 @@ public static class CValueValidation
                 error = "contains embedded NUL character.";
                 return false;
             }
-            if (c < 0x20 && c is not ('\t' or '\n' or '\r'))
+            bool isDisallowedControl = allowMultilineWhitespace
+                ? (c < 0x20 && c is not ('\t' or '\n' or '\r'))
+                : (c < 0x20 || c == 0x7F);
+            if (isDisallowedControl)
             {
                 error = string.Create(CultureInfo.InvariantCulture, $"contains disallowed ASCII control character (0x{(int)c:X2}).");
                 return false;

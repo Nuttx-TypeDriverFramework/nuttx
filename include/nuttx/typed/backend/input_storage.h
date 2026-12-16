@@ -22,7 +22,7 @@ struct os_input_dev
   os_input_family_config_t config;
   os_input_info            info;
 
-  /* DTB-sliced static event ring (zero heap, 8-byte aligned) */
+  /* DTB-allocated event ring (8-byte aligned CRefStorage slice) */
   os_input_event          *ring;
   uint32_t                 ring_cap;
   uint32_t                 ring_head;

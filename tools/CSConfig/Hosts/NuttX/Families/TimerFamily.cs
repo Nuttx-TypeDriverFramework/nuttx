@@ -60,10 +60,9 @@ public interface ITimerNode : IDeviceNode
     bool ChBInverted { get; }
 }
 
-public sealed class TimerFamily : DeviceCountFamilyPackageBase
+public sealed class TimerFamily : FamilyPackageBase
 {
     public const string FamilyKind = "timer";
-    public const string DevicesBudgetKey = "devices";
 
     private const string TimerPublicHeader = "<nuttx/typed/timer.h>";
     private const string TimerBackendHeader = "<nuttx/typed/backend/timer.h>";
@@ -105,8 +104,6 @@ public sealed class TimerFamily : DeviceCountFamilyPackageBase
     public override FamilyRef Family => Ref;
 
     public override string CFamilyEnumMacro => "OS_FAMILY_TIMER";
-
-    protected override string DisplayName => "Timer";
 
     public override bool IsSessionParked => true;
 
@@ -183,7 +180,6 @@ public sealed class TimerFamily : DeviceCountFamilyPackageBase
 
     public static DriverSupport Support(
         DriverRef driver,
-        uint maxDevices = 1,
         IReadOnlyList<string>? extraConfigSymbols = null,
         [CallerFilePath] string file = "",
         [CallerMemberName] string member = "")
@@ -196,30 +192,11 @@ public sealed class TimerFamily : DeviceCountFamilyPackageBase
                 nameof(driver));
         }
 
-        if (maxDevices == 0u)
-        {
-            throw new ArgumentOutOfRangeException(
-                nameof(maxDevices),
-                maxDevices,
-                "OSCFG_CONFIG_MISSING: Timer DriverSupport maxDevices must be greater than 0.");
-        }
-
         return new DriverSupport(
             driver,
-            maxDevices,
-            new Dictionary<string, uint>(StringComparer.Ordinal) { [DevicesBudgetKey] = maxDevices },
             extraConfigSymbols,
             new SourceRef(file, member));
     }
-
-    public static FamilyCapacity Max(
-        uint devices,
-        [CallerFilePath] string file = "",
-        [CallerMemberName] string member = "") =>
-        new(
-            Ref,
-            new Dictionary<string, uint>(StringComparer.Ordinal) { [DevicesBudgetKey] = devices },
-            new SourceRef(file, member));
 
     public static bool IsTimerFamily(FamilyRef? f) =>
         IsFamilyName(f, FamilyKind);

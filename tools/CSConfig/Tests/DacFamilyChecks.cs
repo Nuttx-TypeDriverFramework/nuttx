@@ -85,7 +85,7 @@ using ST.STM32.STM32H7.STM32H743;
                fwC.Contains("OS_FAMILY_DAC", StringComparison.Ordinal) &&
                fwC.Contains("OS_FAMILY_FLAG_SESSION_PARKED", StringComparison.Ordinal) &&
                fwC.Contains("os_dac_family_reset", StringComparison.Ordinal) &&
-               fwC.Contains("g_os_dac_devs[1u]", StringComparison.Ordinal) &&
+               !fwC.Contains("g_os_dac_devs", StringComparison.Ordinal) &&
                fwC.Contains("<nuttx/typed/backend/dac_storage.h>", StringComparison.Ordinal) &&
                fwC.Contains("OS_FIELD(os_dac_family_config_t, output_modes_packed, U32)", StringComparison.Ordinal),
             "typed_firmware.c missing expected OS_FAMILY_DAC emission.");
@@ -123,8 +123,8 @@ using ST.STM32.STM32H7.STM32H743;
 
         Assert(fwC.Contains("stm32h7_dac_driver", StringComparison.Ordinal) &&
                fwC.Contains("st,stm32h7-dac", StringComparison.Ordinal) &&
-               fwC.Contains("g_os_dac_devs[1u]", StringComparison.Ordinal) &&
-               fwC.Contains("g_os_drv_priv_stm32h7_dac_driver[1u]", StringComparison.Ordinal) &&
+               !fwC.Contains("g_os_dac_devs", StringComparison.Ordinal) &&
+               !fwC.Contains("g_os_drv_priv_", StringComparison.Ordinal) &&
                fwC.Contains("OS_FIELD(stm32h7_dac_driver_config_t, channel_count, U32)", StringComparison.Ordinal) &&
                fwC.Contains("OS_FIELD_ARRAY(stm32h7_dac_driver_config_t, channels", StringComparison.Ordinal),
             "H743 typed_firmware.c missing stm32h7_dac_driver or companion channel_count schema emission.");
@@ -786,8 +786,8 @@ sealed class H743AlsoSupportDacMainBoard : BoardDefinition
         Dtb = DtbPartition.Flash(0x081E0000UL, 0x20000UL),
         AlsoSupport =
         [
-            Tim.Support(maxDevices: 1),
-            Dac.Support(maxDevices: 1, withDma: true)
+            Tim.Support(),
+            Dac.Support(withDma: true)
         ],
         OptionalAliases = [("dac", DacFamily.Ref)]
     };

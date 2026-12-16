@@ -71,32 +71,32 @@
 | `<nuttx/typed/backend/uart.h>` | Backend contract for uart (`os_uart_rx_mode`, `os_uart_delimiter`, `os_uart_family_config_t`). |
 | `<nuttx/typed/backend/usb_dev.h>` | Backend contract for usb dev (`os_usb_dev_family_config_t`, `os_usb_dev_port`, `os_usb_udc_backend`). |
 | `<nuttx/typed/backend/wdt.h>` | Backend contract for wdt (`os_wdt_family_config_t`, `os_wdt_hw_timing`, `os_wdt_backend_ops`). |
-| `<nuttx/typed/backend/adc_storage.h>` | Static storage definition `struct os_adc_dev` (restricted to generated `typed_firmware.c` and ADC family runtime). |
-| `<nuttx/typed/backend/adc_stream_storage.h>` | Static storage definition `struct os_adc_stream_dev` (restricted to generated `typed_firmware.c` and ADC_STREAM family runtime). |
-| `<nuttx/typed/backend/block_storage.h>` | Static storage definition `struct os_block_port` (restricted to generated `typed_firmware.c` and BLOCK family runtime). |
-| `<nuttx/typed/backend/can_storage.h>` | Static storage definition `struct os_can_dev` (restricted to generated `typed_firmware.c` and CAN family runtime). |
-| `<nuttx/typed/backend/crc_storage.h>` | Static storage definition `struct os_crc_dev` (restricted to generated `typed_firmware.c` and CRC family runtime). |
-| `<nuttx/typed/backend/dac_storage.h>` | Static storage definition `struct os_dac_dev` (restricted to generated `typed_firmware.c` and DAC family runtime). |
-| `<nuttx/typed/backend/display_storage.h>` | Static storage definition `os_display_slot_op` (restricted to generated `typed_firmware.c` and DISPLAY family runtime). |
-| `<nuttx/typed/backend/eth_storage.h>` | Static storage definition `struct os_eth_dev` (restricted to generated `typed_firmware.c` and ETH family runtime). |
-| `<nuttx/typed/backend/gfx2d_storage.h>` | Static storage definition `struct os_gfx2d_dev` (restricted to generated `typed_firmware.c` and GFX2D family runtime). |
-| `<nuttx/typed/backend/gpio_storage.h>` | Static storage definition `struct os_gpio_dev` (restricted to generated `typed_firmware.c` and GPIO family runtime). |
-| `<nuttx/typed/backend/i2c_storage.h>` | Static storage definition `struct os_i2c_bus` (restricted to generated `typed_firmware.c` and I2C family runtime). |
-| `<nuttx/typed/backend/input_storage.h>` | Static storage definition `struct os_input_dev` (restricted to generated `typed_firmware.c` and INPUT family runtime). |
-| `<nuttx/typed/backend/jpeg_storage.h>` | Static storage definition `struct os_jpeg_dev` (restricted to generated `typed_firmware.c` and JPEG family runtime). |
-| `<nuttx/typed/backend/mtd_storage.h>` | Static storage definition `struct os_mtd_port` (restricted to generated `typed_firmware.c` and MTD family runtime). |
-| `<nuttx/typed/backend/pwm_storage.h>` | Static storage definition `struct os_pwm_dev` (restricted to generated `typed_firmware.c` and PWM family runtime). |
-| `<nuttx/typed/backend/rng_storage.h>` | Static storage definition `struct os_rng_dev` (restricted to generated `typed_firmware.c` and RNG family runtime). |
-| `<nuttx/typed/backend/rtc_storage.h>` | Static storage definition `os_rtc_dev` (restricted to generated `typed_firmware.c` and RTC family runtime). |
-| `<nuttx/typed/backend/spi_storage.h>` | Static storage definition `struct os_spi_bus` (restricted to generated `typed_firmware.c` and SPI family runtime). |
-| `<nuttx/typed/backend/timer_storage.h>` | Static storage definition `struct os_timer_dev` (restricted to generated `typed_firmware.c` and TIMER family runtime). |
-| `<nuttx/typed/backend/uart_storage.h>` | Static storage definition `struct os_uart_port` (restricted to generated `typed_firmware.c` and UART family runtime). |
-| `<nuttx/typed/backend/usb_bulk_storage.h>` | Static storage definition `os_usb_bulk_family_config_t` (restricted to generated `typed_firmware.c` and USB_BULK family runtime). |
-| `<nuttx/typed/backend/usb_dev_storage.h>` | Static storage definition `os_usb_dev_phase` (restricted to generated `typed_firmware.c` and USB_DEV family runtime). |
-| `<nuttx/typed/backend/usb_msc_storage.h>` | Static storage definition `os_usb_msc_family_config_t` (restricted to generated `typed_firmware.c` and USB_MSC family runtime). |
-| `<nuttx/typed/backend/usb_net_storage.h>` | Static storage definition `os_usb_net_family_config_t` (restricted to generated `typed_firmware.c` and USB_NET family runtime). |
-| `<nuttx/typed/backend/usb_serial_storage.h>` | Static storage definition `os_usb_serial_family_config_t` (restricted to generated `typed_firmware.c` and USB_SERIAL family runtime). |
-| `<nuttx/typed/backend/wdt_storage.h>` | Static storage definition `struct os_wdt_dev` (restricted to generated `typed_firmware.c` and WDT family runtime). |
+| `<nuttx/typed/backend/adc_storage.h>` | Runtime device layout definition `struct os_adc_dev` (restricted to generated `typed_firmware.c` and ADC family runtime). |
+| `<nuttx/typed/backend/adc_stream_storage.h>` | Runtime device layout definition `struct os_adc_stream_dev` (restricted to generated `typed_firmware.c` and ADC_STREAM family runtime). |
+| `<nuttx/typed/backend/block_storage.h>` | Runtime device layout definition `struct os_block_port` (restricted to generated `typed_firmware.c` and BLOCK family runtime). |
+| `<nuttx/typed/backend/can_storage.h>` | Runtime device layout definition `struct os_can_dev` (restricted to generated `typed_firmware.c` and CAN family runtime). |
+| `<nuttx/typed/backend/crc_storage.h>` | Runtime device layout definition `struct os_crc_dev` (restricted to generated `typed_firmware.c` and CRC family runtime). |
+| `<nuttx/typed/backend/dac_storage.h>` | Runtime device layout definition `struct os_dac_dev` (restricted to generated `typed_firmware.c` and DAC family runtime). |
+| `<nuttx/typed/backend/display_storage.h>` | Runtime device layout definition `os_display_slot_op` (restricted to generated `typed_firmware.c` and DISPLAY family runtime). |
+| `<nuttx/typed/backend/eth_storage.h>` | Runtime device layout definition `struct os_eth_dev` (restricted to generated `typed_firmware.c` and ETH family runtime). |
+| `<nuttx/typed/backend/gfx2d_storage.h>` | Runtime device layout definition `struct os_gfx2d_dev` (restricted to generated `typed_firmware.c` and GFX2D family runtime). |
+| `<nuttx/typed/backend/gpio_storage.h>` | Runtime device layout definition `struct os_gpio_dev` (restricted to generated `typed_firmware.c` and GPIO family runtime). |
+| `<nuttx/typed/backend/i2c_storage.h>` | Runtime device layout definition `struct os_i2c_bus` (restricted to generated `typed_firmware.c` and I2C family runtime). |
+| `<nuttx/typed/backend/input_storage.h>` | Runtime device layout definition `struct os_input_dev` (restricted to generated `typed_firmware.c` and INPUT family runtime). |
+| `<nuttx/typed/backend/jpeg_storage.h>` | Runtime device layout definition `struct os_jpeg_dev` (restricted to generated `typed_firmware.c` and JPEG family runtime). |
+| `<nuttx/typed/backend/mtd_storage.h>` | Runtime device layout definition `struct os_mtd_port` (restricted to generated `typed_firmware.c` and MTD family runtime). |
+| `<nuttx/typed/backend/pwm_storage.h>` | Runtime device layout definition `struct os_pwm_dev` (restricted to generated `typed_firmware.c` and PWM family runtime). |
+| `<nuttx/typed/backend/rng_storage.h>` | Runtime device layout definition `struct os_rng_dev` (restricted to generated `typed_firmware.c` and RNG family runtime). |
+| `<nuttx/typed/backend/rtc_storage.h>` | Runtime device layout definition `os_rtc_dev` (restricted to generated `typed_firmware.c` and RTC family runtime). |
+| `<nuttx/typed/backend/spi_storage.h>` | Runtime device layout definition `struct os_spi_bus` (restricted to generated `typed_firmware.c` and SPI family runtime). |
+| `<nuttx/typed/backend/timer_storage.h>` | Runtime device layout definition `struct os_timer_dev` (restricted to generated `typed_firmware.c` and TIMER family runtime). |
+| `<nuttx/typed/backend/uart_storage.h>` | Runtime device layout definition `struct os_uart_port` (restricted to generated `typed_firmware.c` and UART family runtime). |
+| `<nuttx/typed/backend/usb_bulk_storage.h>` | Runtime device layout definition `os_usb_bulk_family_config_t` (restricted to generated `typed_firmware.c` and USB_BULK family runtime). |
+| `<nuttx/typed/backend/usb_dev_storage.h>` | Runtime device layout definition `os_usb_dev_phase` (restricted to generated `typed_firmware.c` and USB_DEV family runtime). |
+| `<nuttx/typed/backend/usb_msc_storage.h>` | Runtime device layout definition `os_usb_msc_family_config_t` (restricted to generated `typed_firmware.c` and USB_MSC family runtime). |
+| `<nuttx/typed/backend/usb_net_storage.h>` | Runtime device layout definition `os_usb_net_family_config_t` (restricted to generated `typed_firmware.c` and USB_NET family runtime). |
+| `<nuttx/typed/backend/usb_serial_storage.h>` | Runtime device layout definition `os_usb_serial_family_config_t` (restricted to generated `typed_firmware.c` and USB_SERIAL family runtime). |
+| `<nuttx/typed/backend/wdt_storage.h>` | Runtime device layout definition `struct os_wdt_dev` (restricted to generated `typed_firmware.c` and WDT family runtime). |
 
 ## `<nuttx/typed/adc.h>`
 
@@ -337,7 +337,7 @@ Public typed dma API (`os_dma_dir`, `os_dma_heap_tier`, `os_dma_alloc_policy`).
 Public typed driver API (`os_driver`).
 
 - **Types**: `os_driver`
-- **Macros**: `OS_DRIVER_CONFIG_TYPE(sym, cfg_type)`, `OS_DRIVER_DECLARE(sym, cfg_type)`, `OS_DRIVER_DECLARE_NO_CONFIG(sym)`, `OS_DRIVER(sym, cfg_type, probe_fn)`, `OS_DRIVER_NO_CONFIG(sym, probe_fn)`, `OS_DRIVER_WITH_PRIV(sym, cfg_type, priv_type, probe_fn)`
+- **Macros**: `OS_DRIVER_FLAG_NO_OVERLAY`, `OS_DRIVER_CONFIG_TYPE(sym, cfg_type)`, `OS_DRIVER_DECLARE(sym, cfg_type)`, `OS_DRIVER_DECLARE_NO_CONFIG(sym)`, `OS_DRIVER(sym, cfg_type, probe_fn)`, `OS_DRIVER_NO_CONFIG(sym, probe_fn)`, `OS_DRIVER_WITH_PRIV(sym, cfg_type, priv_type, probe_fn)`, `OS_DRIVER_NO_MMIO_EX(sym, cfg_type, probe_fn, flags_val, max_irqs_val)`, `OS_DRIVER_EX(sym, cfg_type, probe_fn, flags_val, max_irqs_val, mmio_fn)`, `OS_DRIVER_WITH_PRIV_NO_MMIO_EX(sym, cfg_type, priv_type, probe_fn, flags_val, max_irqs_val)`, `OS_DRIVER_WITH_PRIV_EX(sym, cfg_type, priv_type, probe_fn, flags_val, max_irqs_val, mmio_fn)`
 
 ## `<nuttx/typed/eth.h>`
 
@@ -492,8 +492,8 @@ Public typed mtd API (`os_mtd`, `os_mtd_alias`, `os_mtd_caps`).
 
 Public typed platform API (`os_dtb_bytes`, `os_boot_flags`, `os_dtb_field_kind`).
 
-- **Types**: `os_dtb_bytes`, `os_boot_flags`, `os_dtb_field_kind`, `os_dtb_field_desc`, `os_family_entry`, `os_storage_pool_desc`, `os_driver_entry`, `os_provider_entry`, `os_device_state`, `os_device_desc`, `os_device_alias`, `os_alias_entry`, `os_platform_boot_desc`
-- **Macros**: `OS_DTB_FDT_MAGIC`, `OS_DTB_FORMAT_VERSION`, `OS_DTB_FINGERPRINT_BYTES`, `OS_DTB_BYTES_MAX_LEN`, `OS_FAMILY_FLAG_SESSION_PARKED`, `OS_FAMILY_FLAG_CONSOLE_CAPABLE`
+- **Types**: `os_dtb_bytes`, `os_boot_flags`, `os_dtb_field_kind`, `os_dtb_field_desc`, `os_family_entry`, `os_driver_entry`, `os_provider_entry`, `os_device_state`, `os_device_desc`, `os_device_alias`, `os_alias_entry`, `os_platform_boot_desc`
+- **Macros**: `OS_DTB_FDT_MAGIC`, `OS_DTB_FORMAT_VERSION`, `OS_DTB_FINGERPRINT_BYTES`, `OS_DTB_CLOCK_HASH_BYTES`, `OS_DTB_BYTES_MAX_LEN`, `OS_PLATFORM_OVERLAY_MAX_BYTES`, `OS_PLATFORM_OVERLAY_MAX_DEVICES`, `OS_FAMILY_FLAG_SESSION_PARKED`, `OS_FAMILY_FLAG_CONSOLE_CAPABLE`
 - **Functions**:
   - `os_dtb_valid(const uint8_t *blob, uint32_t max_bytes, const uint8_t expected_fingerprint[OS_DTB_FINGERPRINT_BYTES])`
   - `os_dtb_check(const uint8_t *blob, uint32_t max_bytes, const uint8_t expected_fingerprint[OS_DTB_FINGERPRINT_BYTES], uint32_t *out_boot_flags)`
@@ -506,6 +506,7 @@ Public typed platform API (`os_dtb_bytes`, `os_boot_flags`, `os_dtb_field_kind`)
   - `os_platform_set_board_late_hook(os_platform_board_late_fn fn)`
   - `os_board_late_hook(void)`
   - `os_platform_boot_late(const uint8_t *partition_blob, uint32_t partition_bytes, const os_platform_boot_desc *boot_desc)`
+  - `os_platform_apply_dtb(const uint8_t *blob, uint32_t blob_bytes)`
   - `os_platform_memory_windows(uint32_t *out_count)`
   - `os_platform_note_boot_flags(uint32_t flags)`
   - `os_platform_get_boot_flags(void)`
@@ -515,10 +516,13 @@ Public typed platform API (`os_dtb_bytes`, `os_boot_flags`, `os_dtb_field_kind`)
   - `os_platform_device_count(void)`
   - `os_platform_device_at(uint32_t index)`
   - `os_platform_find_by_name(const char *name)`
+  - `os_platform_alias_count(void)`
+  - `os_platform_alias_at(uint32_t index, os_alias_entry *out_entry)`
   - `os_platform_find_family(os_family_kind family)`
   - `os_platform_chosen_console(void)`
   - `os_platform_chosen_console_ops(void)`
   - `os_platform_last_boot_error(void)`
+  - `os_platform_last_overlay_error(char *buf, size_t cap)`
   - `os_device_state_load_acq(const os_device_desc *dev)`
   - `os_platform_resolve_alias(const char *alias_name, bool optional, os_family_kind expected_family, const os_device_desc **out_dev)`
   - `os_platform_resolve_path(const char *path, os_family_kind expected_family, const os_device_desc **out_dev)`
@@ -544,7 +548,7 @@ Public typed platform API (`os_dtb_bytes`, `os_boot_flags`, `os_dtb_field_kind`)
 Public typed provider API (`os_resource_kind`, `os_provider`, `os_resource`).
 
 - **Types**: `os_resource_kind`, `os_provider`, `os_resource`, `os_clock_provider`, `os_pin_provider`, `os_irq_listener`, `os_irq_provider`, `os_dma_token`, `os_dma_provider`
-- **Macros**: `OS_PROVIDER_CONFIG_TYPE(sym, cfg_type)`, `OS_CLOCK_PROVIDER_DECLARE(sym, cfg_type)`, `OS_PIN_PROVIDER_DECLARE(sym, cfg_type)`, `OS_IRQ_PROVIDER_DECLARE(sym, cfg_type)`, `OS_DMA_PROVIDER_DECLARE(sym, cfg_type)`, `OS_CLOCK_PROVIDER(sym, cfg_type, enable_fn, disable_fn, rate_fn)`, `OS_PIN_PROVIDER(sym, cfg_type, apply_fn, release_fn)`, `OS_IRQ_PROVIDER(sym, cfg_type, enable_fn, disable_fn, attach_fn)`, `OS_IRQ_PROVIDER_SMP(sym, cfg_type, enable_fn, disable_fn, attach_fn, sync_fn)`, `OS_DMA_PROVIDER(sym, cfg_type, reserve_fn, release_fn)`
+- **Macros**: `OS_PROVIDER_CONFIG_TYPE(sym, cfg_type)`, `OS_CLOCK_PROVIDER_DECLARE(sym, cfg_type)`, `OS_PIN_PROVIDER_DECLARE(sym, cfg_type)`, `OS_IRQ_PROVIDER_DECLARE(sym, cfg_type)`, `OS_DMA_PROVIDER_DECLARE(sym, cfg_type)`, `OS_CLOCK_PROVIDER(sym, cfg_type, enable_fn, disable_fn, rate_fn)`, `OS_CLOCK_PROVIDER_VALIDATE(sym, cfg_type, enable_fn, disable_fn, rate_fn, validate_fn)`, `OS_CLOCK_PROVIDER_EX(sym, cfg_type, enable_fn, disable_fn, rate_fn, validate_fn, conflicts_fn)`, `OS_PIN_PROVIDER(sym, cfg_type, apply_fn, release_fn)`, `OS_PIN_PROVIDER_EX(sym, cfg_type, apply_fn, release_fn, validate_fn, conflicts_fn)`, `OS_IRQ_PROVIDER(sym, cfg_type, enable_fn, disable_fn, attach_fn)`, `OS_IRQ_PROVIDER_EX(sym, cfg_type, enable_fn, disable_fn, attach_fn, validate_fn, conflicts_fn)`, `OS_IRQ_PROVIDER_SMP(sym, cfg_type, enable_fn, disable_fn, attach_fn, sync_fn)`, `OS_IRQ_PROVIDER_SMP_EX(sym, cfg_type, enable_fn, disable_fn, attach_fn, sync_fn, validate_fn, conflicts_fn)`, `OS_DMA_PROVIDER(sym, cfg_type, reserve_fn, release_fn)`, `OS_DMA_PROVIDER_EX(sym, cfg_type, reserve_fn, release_fn, validate_fn, conflicts_fn)`
 
 ## `<nuttx/typed/pwm.h>`
 
@@ -1279,164 +1283,164 @@ Backend contract for wdt (`os_wdt_family_config_t`, `os_wdt_hw_timing`, `os_wdt_
 
 ## `<nuttx/typed/backend/adc_storage.h>`
 
-Static storage definition `struct os_adc_dev` (restricted to generated `typed_firmware.c` and ADC family runtime).
+Runtime device layout definition `struct os_adc_dev` (restricted to generated `typed_firmware.c` and ADC family runtime).
 
 - **Types**: `struct os_adc_dev`
 
 ## `<nuttx/typed/backend/adc_stream_storage.h>`
 
-Static storage definition `struct os_adc_stream_dev` (restricted to generated `typed_firmware.c` and ADC_STREAM family runtime).
+Runtime device layout definition `struct os_adc_stream_dev` (restricted to generated `typed_firmware.c` and ADC_STREAM family runtime).
 
 - **Types**: `struct os_adc_stream_dev`
 
 ## `<nuttx/typed/backend/block_storage.h>`
 
-Static storage definition `struct os_block_port` (restricted to generated `typed_firmware.c` and BLOCK family runtime).
+Runtime device layout definition `struct os_block_port` (restricted to generated `typed_firmware.c` and BLOCK family runtime).
 
 - **Types**: `struct os_block_port`, `os_block_dev`
 
 ## `<nuttx/typed/backend/can_storage.h>`
 
-Static storage definition `struct os_can_dev` (restricted to generated `typed_firmware.c` and CAN family runtime).
+Runtime device layout definition `struct os_can_dev` (restricted to generated `typed_firmware.c` and CAN family runtime).
 
 - **Types**: `struct os_can_dev`
 
 ## `<nuttx/typed/backend/crc_storage.h>`
 
-Static storage definition `struct os_crc_dev` (restricted to generated `typed_firmware.c` and CRC family runtime).
+Runtime device layout definition `struct os_crc_dev` (restricted to generated `typed_firmware.c` and CRC family runtime).
 
 - **Types**: `struct os_crc_dev`
 - **Macros**: `CONFIG_OS_CRC_SLICE_BYTES`
 
 ## `<nuttx/typed/backend/dac_storage.h>`
 
-Static storage definition `struct os_dac_dev` (restricted to generated `typed_firmware.c` and DAC family runtime).
+Runtime device layout definition `struct os_dac_dev` (restricted to generated `typed_firmware.c` and DAC family runtime).
 
 - **Types**: `struct os_dac_dev`
 
 ## `<nuttx/typed/backend/display_storage.h>`
 
-Static storage definition `os_display_slot_op` (restricted to generated `typed_firmware.c` and DISPLAY family runtime).
+Runtime device layout definition `os_display_slot_op` (restricted to generated `typed_firmware.c` and DISPLAY family runtime).
 
 - **Types**: `os_display_slot_op`, `os_display_layer_slot`, `os_display_layer_state`, `struct os_display_dev`
 
 ## `<nuttx/typed/backend/eth_storage.h>`
 
-Static storage definition `struct os_eth_dev` (restricted to generated `typed_firmware.c` and ETH family runtime).
+Runtime device layout definition `struct os_eth_dev` (restricted to generated `typed_firmware.c` and ETH family runtime).
 
 - **Types**: `struct os_eth_dev`
 
 ## `<nuttx/typed/backend/gfx2d_storage.h>`
 
-Static storage definition `struct os_gfx2d_dev` (restricted to generated `typed_firmware.c` and GFX2D family runtime).
+Runtime device layout definition `struct os_gfx2d_dev` (restricted to generated `typed_firmware.c` and GFX2D family runtime).
 
 - **Types**: `struct os_gfx2d_dev`
 - **Macros**: `CONFIG_OS_GFX2D_BATCH_CHUNK`
 
 ## `<nuttx/typed/backend/gpio_storage.h>`
 
-Static storage definition `struct os_gpio_dev` (restricted to generated `typed_firmware.c` and GPIO family runtime).
+Runtime device layout definition `struct os_gpio_dev` (restricted to generated `typed_firmware.c` and GPIO family runtime).
 
 - **Types**: `struct os_gpio_dev`
 
 ## `<nuttx/typed/backend/i2c_storage.h>`
 
-Static storage definition `struct os_i2c_bus` (restricted to generated `typed_firmware.c` and I2C family runtime).
+Runtime device layout definition `struct os_i2c_bus` (restricted to generated `typed_firmware.c` and I2C family runtime).
 
 - **Types**: `struct os_i2c_bus`, `os_i2c_dev`
 
 ## `<nuttx/typed/backend/input_storage.h>`
 
-Static storage definition `struct os_input_dev` (restricted to generated `typed_firmware.c` and INPUT family runtime).
+Runtime device layout definition `struct os_input_dev` (restricted to generated `typed_firmware.c` and INPUT family runtime).
 
 - **Types**: `struct os_input_dev`
 - **Macros**: `OS_INPUT_SYNC_STORAGE_WORDS`
 
 ## `<nuttx/typed/backend/jpeg_storage.h>`
 
-Static storage definition `struct os_jpeg_dev` (restricted to generated `typed_firmware.c` and JPEG family runtime).
+Runtime device layout definition `struct os_jpeg_dev` (restricted to generated `typed_firmware.c` and JPEG family runtime).
 
 - **Types**: `struct os_jpeg_dev`
 
 ## `<nuttx/typed/backend/mtd_storage.h>`
 
-Static storage definition `struct os_mtd_port` (restricted to generated `typed_firmware.c` and MTD family runtime).
+Runtime device layout definition `struct os_mtd_port` (restricted to generated `typed_firmware.c` and MTD family runtime).
 
 - **Types**: `struct os_mtd_port`, `os_mtd_dev`
 - **Macros**: `OS_MTD_SYNC_STORAGE_WORDS`
 
 ## `<nuttx/typed/backend/pwm_storage.h>`
 
-Static storage definition `struct os_pwm_dev` (restricted to generated `typed_firmware.c` and PWM family runtime).
+Runtime device layout definition `struct os_pwm_dev` (restricted to generated `typed_firmware.c` and PWM family runtime).
 
 - **Types**: `struct os_pwm_dev`
 
 ## `<nuttx/typed/backend/rng_storage.h>`
 
-Static storage definition `struct os_rng_dev` (restricted to generated `typed_firmware.c` and RNG family runtime).
+Runtime device layout definition `struct os_rng_dev` (restricted to generated `typed_firmware.c` and RNG family runtime).
 
 - **Types**: `struct os_rng_dev`
 - **Macros**: `CONFIG_OS_RNG_SLICE_BYTES`
 
 ## `<nuttx/typed/backend/rtc_storage.h>`
 
-Static storage definition `os_rtc_dev` (restricted to generated `typed_firmware.c` and RTC family runtime).
+Runtime device layout definition `os_rtc_dev` (restricted to generated `typed_firmware.c` and RTC family runtime).
 
 - **Types**: `os_rtc_dev`
 
 ## `<nuttx/typed/backend/spi_storage.h>`
 
-Static storage definition `struct os_spi_bus` (restricted to generated `typed_firmware.c` and SPI family runtime).
+Runtime device layout definition `struct os_spi_bus` (restricted to generated `typed_firmware.c` and SPI family runtime).
 
 - **Types**: `struct os_spi_bus`, `os_spi_dev`
 
 ## `<nuttx/typed/backend/timer_storage.h>`
 
-Static storage definition `struct os_timer_dev` (restricted to generated `typed_firmware.c` and TIMER family runtime).
+Runtime device layout definition `struct os_timer_dev` (restricted to generated `typed_firmware.c` and TIMER family runtime).
 
 - **Types**: `struct os_timer_dev`
 - **Macros**: `OS_TIMER_SYNC_STORAGE_WORDS`
 
 ## `<nuttx/typed/backend/uart_storage.h>`
 
-Static storage definition `struct os_uart_port` (restricted to generated `typed_firmware.c` and UART family runtime).
+Runtime device layout definition `struct os_uart_port` (restricted to generated `typed_firmware.c` and UART family runtime).
 
 - **Types**: `struct os_uart_port`, `os_uart_dev`
 
 ## `<nuttx/typed/backend/usb_bulk_storage.h>`
 
-Static storage definition `os_usb_bulk_family_config_t` (restricted to generated `typed_firmware.c` and USB_BULK family runtime).
+Runtime device layout definition `os_usb_bulk_family_config_t` (restricted to generated `typed_firmware.c` and USB_BULK family runtime).
 
 - **Types**: `os_usb_bulk_family_config_t`, `struct os_usb_bulk_port`, `os_usb_bulk_instance`
 
 ## `<nuttx/typed/backend/usb_dev_storage.h>`
 
-Static storage definition `os_usb_dev_phase` (restricted to generated `typed_firmware.c` and USB_DEV family runtime).
+Runtime device layout definition `os_usb_dev_phase` (restricted to generated `typed_firmware.c` and USB_DEV family runtime).
 
 - **Types**: `os_usb_dev_phase`, `os_usb_ep0_stage`, `os_usb_ep_slot`, `struct os_usb_dev_port`, `os_usb_dev_instance`
 
 ## `<nuttx/typed/backend/usb_msc_storage.h>`
 
-Static storage definition `os_usb_msc_family_config_t` (restricted to generated `typed_firmware.c` and USB_MSC family runtime).
+Runtime device layout definition `os_usb_msc_family_config_t` (restricted to generated `typed_firmware.c` and USB_MSC family runtime).
 
 - **Types**: `os_usb_msc_family_config_t`, `struct os_usb_msc_port`, `os_usb_msc_instance`
 
 ## `<nuttx/typed/backend/usb_net_storage.h>`
 
-Static storage definition `os_usb_net_family_config_t` (restricted to generated `typed_firmware.c` and USB_NET family runtime).
+Runtime device layout definition `os_usb_net_family_config_t` (restricted to generated `typed_firmware.c` and USB_NET family runtime).
 
 - **Types**: `os_usb_net_family_config_t`, `os_usb_net_rx_dgram`, `struct os_usb_net_port`, `os_usb_net_instance`
 - **Macros**: `CONFIG_OS_USB_NET_MAX_RX_DATAGRAMS`, `OS_USB_NET_MAX_RX_DATAGRAMS`
 
 ## `<nuttx/typed/backend/usb_serial_storage.h>`
 
-Static storage definition `os_usb_serial_family_config_t` (restricted to generated `typed_firmware.c` and USB_SERIAL family runtime).
+Runtime device layout definition `os_usb_serial_family_config_t` (restricted to generated `typed_firmware.c` and USB_SERIAL family runtime).
 
 - **Types**: `os_usb_serial_family_config_t`, `struct os_usb_serial_port`, `os_usb_serial_instance`
 
 ## `<nuttx/typed/backend/wdt_storage.h>`
 
-Static storage definition `struct os_wdt_dev` (restricted to generated `typed_firmware.c` and WDT family runtime).
+Runtime device layout definition `struct os_wdt_dev` (restricted to generated `typed_firmware.c` and WDT family runtime).
 
 - **Types**: `struct os_wdt_dev`, `os_wdt_dev`
 - **Macros**: `OS_WDT_SYNC_STORAGE_WORDS`

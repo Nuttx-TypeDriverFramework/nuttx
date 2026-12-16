@@ -4,17 +4,12 @@ using CSConfig.Hardware;
 
 namespace CSConfig.NuttX.Families.Usb;
 
-public sealed class UsbMscFamily : StoragePoolFamilyPackageBase
+public sealed class UsbMscFamily : FamilyPackageBase
 {
-    public const string DevicesBudgetKey = "devices";
-    public const string StorageBytesBudgetKey = "storageBytes";
-
     public const uint SectorBytes = 512u;
     public const uint DefaultIoBufSectors = 8u;
     public const uint MaxIoBufSectors = 128u;
     public const uint DefaultIoBufBytes = DefaultIoBufSectors * SectorBytes;
-    public const uint DefaultStorageBytesPerDevice =
-        DefaultIoBufBytes + UsbDescriptorLimits.HsMaxPacketSize;
 
     private static readonly CType FamilyConfigStructType =
         new("os_usb_msc_family_config_t", "<nuttx/typed/backend/usb_msc_storage.h>");
@@ -61,20 +56,9 @@ public sealed class UsbMscFamily : StoragePoolFamilyPackageBase
 
     public override string CFamilyEnumMacro => "OS_FAMILY_USB_MSC";
 
-    protected override string DisplayName => "USB MSC";
-
-    protected override string StorageBudgetKey => StorageBytesBudgetKey;
-
-    protected override string StoragePoolSymbol => "g_os_usb_msc_storage_pool";
-
-    protected override string SubsetDeviceNoun => "usb_msc function(s)";
-
     public override string? ResetFunction => "os_usb_msc_family_reset";
 
     public override int TeardownOrder => 43;
-
-    protected override uint GetDefaultStorageBytesPerDevice(uint effectiveAlign) =>
-        DefaultStorageBytesPerDevice;
 
     public override string? DescribeDevice(IDeviceNode node)
     {
@@ -92,17 +76,13 @@ public sealed class UsbMscFamily : StoragePoolFamilyPackageBase
     }
 
     public static DriverSupport Support(
-        uint maxDevices = 1,
-        uint? storageBytes = null,
         IReadOnlyList<string>? extraConfigSymbols = null,
         [CallerFilePath] string file = "",
         [CallerMemberName] string member = "") =>
-        Support(BuiltInDriver, maxDevices, storageBytes, extraConfigSymbols, file, member);
+        Support(BuiltInDriver, extraConfigSymbols, file, member);
 
     public static DriverSupport Support(
         DriverRef driver,
-        uint maxDevices = 1,
-        uint? storageBytes = null,
         IReadOnlyList<string>? extraConfigSymbols = null,
         [CallerFilePath] string file = "",
         [CallerMemberName] string member = "")
@@ -114,30 +94,6 @@ public sealed class UsbMscFamily : StoragePoolFamilyPackageBase
                 $"Driver '{driver.Symbol}' belongs to family '{driver.Family.Name}', expected '{Ref.Name}'.",
                 nameof(driver));
         }
-
-        if (maxDevices == 0u)
-        {
-            throw new ArgumentOutOfRangeException(
-                nameof(maxDevices),
-                maxDevices,
-                "OSCFG_CONFIG_MISSING: maxDevices must be greater than 0.");
-        }
-
-        ulong effectiveBytes64 = storageBytes is uint sb
-            ? sb
-            : (ulong)maxDevices * DefaultStorageBytesPerDevice;
-        if (effectiveBytes64 > uint.MaxValue)
-        {
-            throw new ArgumentOutOfRangeException(
-                storageBytes.HasValue ? nameof(storageBytes) : nameof(maxDevices),
-                $"OSCFG_DMA_DOMAIN: Computed USB MSC storage size ({effectiveBytes64} bytes) exceeds 32-bit pool limit.");
-        }
-
-        var budgets = new Dictionary<string, uint>(StringComparer.Ordinal)
-        {
-            [DevicesBudgetKey] = maxDevices,
-            [StorageBytesBudgetKey] = (uint)effectiveBytes64
-        };
 
         var mergedExtra = new List<string> { BlockFamily.Ref.ConfigSymbol };
         if (extraConfigSymbols is not null)
@@ -151,24 +107,8 @@ public sealed class UsbMscFamily : StoragePoolFamilyPackageBase
 
         return new DriverSupport(
             driver,
-            maxDevices,
-            budgets,
             mergedExtra,
             new SourceRef(file, member));
-    }
-
-    public static FamilyCapacity Max(
-        uint? devices = null,
-        uint? storageBytes = null,
-        [CallerFilePath] string file = "",
-        [CallerMemberName] string member = "")
-    {
-        var limits = new Dictionary<string, uint>(StringComparer.Ordinal);
-        if (devices is uint d)
-            limits[DevicesBudgetKey] = d;
-        if (storageBytes is uint sb)
-            limits[StorageBytesBudgetKey] = sb;
-        return new FamilyCapacity(Ref, limits, new SourceRef(file, member));
     }
 
     public static bool IsUsbMscFamily(FamilyRef? f) =>

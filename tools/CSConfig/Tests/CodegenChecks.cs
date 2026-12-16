@@ -328,7 +328,7 @@ static void TestIncludeCollector()
     Assert(bytesOnlyCollector.FormatDirectives() == "#include <stdint.h>\n",
         $"IncludeCollector.Add(CBytes) must emit only <stdint.h>, got:\n{bytesOnlyCollector.FormatDirectives()}");
 
-    // DriverRef.PrivStateType header is collected only when includeStorageHeader is true.
+    // FamilyRef.StorageHeader is collected only when includeStorageHeader is true.
     var testFam = new FamilyRef(
         "testfam",
         "TEST_FAM",
@@ -336,21 +336,20 @@ static void TestIncludeCollector()
         new CType("test_fam_cfg", "<test/fam.h>"),
         "<test/fam.h>",
         "<test/fam_storage.h>");
-    var testDrvWithPriv = new DriverRef(
+    var testDrv = new DriverRef(
         "test_drv",
         "vendor,test-drv",
         "<test/drv.h>",
         "TEST_DRV",
-        testFam,
-        PrivStateType: new CType("test_drv_priv_storage", "<test/drv_priv.h>"));
+        testFam);
     var drvPubOnly = new IncludeCollector();
-    drvPubOnly.Add(testDrvWithPriv, includeStorageHeader: false);
-    Assert(!drvPubOnly.FormatDirectives().Contains("<test/drv_priv.h>", StringComparison.Ordinal),
-        "IncludeCollector must not emit PrivStateType header when includeStorageHeader is false.");
-    var drvWithPriv = new IncludeCollector();
-    drvWithPriv.Add(testDrvWithPriv, includeStorageHeader: true);
-    Assert(drvWithPriv.FormatDirectives().Contains("<test/drv_priv.h>", StringComparison.Ordinal),
-        "IncludeCollector must emit PrivStateType header when includeStorageHeader is true.");
+    drvPubOnly.Add(testDrv, includeStorageHeader: false);
+    Assert(!drvPubOnly.FormatDirectives().Contains("<test/fam_storage.h>", StringComparison.Ordinal),
+        "IncludeCollector must not emit FamilyRef.StorageHeader when includeStorageHeader is false.");
+    var drvWithStorage = new IncludeCollector();
+    drvWithStorage.Add(testDrv, includeStorageHeader: true);
+    Assert(drvWithStorage.FormatDirectives().Contains("<test/fam_storage.h>", StringComparison.Ordinal),
+        "IncludeCollector must emit FamilyRef.StorageHeader when includeStorageHeader is true.");
 
     AssertThrows<InvalidDataException>(() => collector.Add("<unclosed.h"), "Malformed angle include must throw.");
     AssertThrows<InvalidDataException>(() => collector.Add("bad\nline.h"), "Newline in include must throw.");
@@ -1062,7 +1061,11 @@ sealed class TestChip : IChip
     public string Name => "TopoChipX1";
     public string Architecture => "arm";
     public IReadOnlyDictionary<string, string> Identity { get; } = new Dictionary<string, string> { ["ARCH"] = "arm" };
-    public IReadOnlyList<MemoryWindow> MemoryWindows { get; } = [new("SRAM", 0x20000000, 0x20000000, 0x20000, 0x3, MemoryAccess.ReadWrite, CachePolicy.WriteBack, 32)];
+    public IReadOnlyList<MemoryWindow> MemoryWindows { get; } =
+    [
+        new("SRAM", 0x20000000, 0x20000000, 0x20000, 0x3, MemoryAccess.ReadWrite, CachePolicy.WriteBack, 32),
+        new("D2_SRAM1", 0x30000000, 0x30000000, 0x20000, 0x3, MemoryAccess.ReadWrite, CachePolicy.WriteBack, 32)
+    ];
     public IReadOnlyList<IProviderNode> Providers { get; } = [];
 }
 

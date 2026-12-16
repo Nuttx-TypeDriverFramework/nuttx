@@ -89,7 +89,8 @@ using CSConfig.NuttX.Families;
                fwC.Contains("OS_FAMILY_CRC", StringComparison.Ordinal) &&
                fwC.Contains("OS_FAMILY_FLAG_SESSION_PARKED", StringComparison.Ordinal) &&
                fwC.Contains("os_crc_family_reset", StringComparison.Ordinal) &&
-               fwC.Contains("g_os_crc_devs[1u]", StringComparison.Ordinal) &&
+               !fwC.Contains("g_os_crc_devs", StringComparison.Ordinal) &&
+               fwC.Contains(".dev_stride = (uint32_t)sizeof(os_crc_dev)", StringComparison.Ordinal) &&
                fwC.Contains("<nuttx/typed/backend/crc_storage.h>", StringComparison.Ordinal) &&
                fwC.Contains("OS_FIELD(os_crc_family_config_t, flags, U32)", StringComparison.Ordinal),
             "typed_firmware.c missing expected OS_FAMILY_CRC emission.");
@@ -124,7 +125,7 @@ using CSConfig.NuttX.Families;
     }
 }
 
-// 4. Positive AlsoSupport pre-reservation & explicit CrcFamily.Max()
+// 4. Positive AlsoSupport driver inclusion & dynamic derived scaling without static pools
 {
     var profile = HardwareProfile.From(
         new AlsoSupportCrcMainBoard(),
@@ -135,15 +136,22 @@ using CSConfig.NuttX.Families;
     {
         PlatformArtifacts.Write(temp.FullName, profile);
         string fwC = File.ReadAllText(Path.Combine(temp.FullName, "generated", "typed", "typed_firmware.c"));
-        Assert(fwC.Contains("g_os_crc_devs[2u]", StringComparison.Ordinal) &&
+        Assert(!fwC.Contains("g_os_crc_devs", StringComparison.Ordinal) &&
+               fwC.Contains("fake_crc_driver", StringComparison.Ordinal) &&
                profile.ConfigRequirements.Any(r => r.Symbol == "OS_CRC" && r.Required) &&
                !profile.ConfigRequirements.Any(r => r.Symbol == "OS_DMA" && r.Required),
-            "AlsoSupport + CrcFamily.Max(2) must reserve g_os_crc_devs[2u] and require OS_CRC without OS_DMA.");
+            "AlsoSupport must register fake_crc_driver dynamically and require OS_CRC without OS_DMA.");
     }
     finally
     {
         temp.Delete(recursive: true);
     }
+
+    var scaledProfile = HardwareProfile.From(
+        new CrcMainBoard(),
+        [(new TwoCrcDerivedBoard(), "devicetree/derived/two_crc.cs")]);
+    Assert(scaledProfile.DerivedBoards.Count == 1,
+        "Derived board with more CRC instances than main board must succeed under dynamic allocation.");
 }
 
 // 5. Negative gates
@@ -153,59 +161,14 @@ using CSConfig.NuttX.Families;
         () => CrcFamily.Support(FakeNonCrcDisplayNode.DisplayDriver),
         "SupportWrongFamily");
 
-    // 5b. CrcFamily.Support rejects maxDevices == 0
-    AssertThrows<ArgumentOutOfRangeException>(
-        () => CrcFamily.Support(FakeCrcNode.CrcDriver, maxDevices: 0),
-        "SupportZeroDevices");
-
-    // 5c. Non-zero reserved flags -> OSCFG_VALUE_RANGE
+    // 5b. Non-zero reserved flags -> OSCFG_VALUE_RANGE
     ExpectOscfgError(
         () => HardwareProfile.From(new CustomCrcBoard([new FakeCrcNode("crc0", flags: 1u)])),
         "OSCFG_VALUE_RANGE",
         "reserved flags",
         "NonZeroFlags");
 
-    // 5d. MergeCapacity ulong overflow protection -> OSCFG_VALUE_RANGE (no unhandled OverflowException)
-    {
-        var ctx = new ValidationContext();
-        var merged = CrcFamily.Package.MergeCapacity(
-            mainDevices: [new FakeCrcNode("crc0")],
-            alsoSupport: [CrcFamily.Support(FakeCrcNode.CrcDriver, maxDevices: uint.MaxValue)],
-            explicitCapacities: [],
-            ctx: ctx);
-        Assert(ctx.Errors.Any(e => e.Category == "OSCFG_VALUE_RANGE") &&
-               merged[CrcFamily.DevicesBudgetKey] == uint.MaxValue,
-            "MergeCapacity must report OSCFG_VALUE_RANGE on uint32 overflow rather than throwing OverflowException.");
-    }
-
-    // 5e. Explicit capacity smaller than main board usage -> OSCFG_CONFIG_MISSING
-    ExpectOscfgError(
-        () => HardwareProfile.From(new CustomCrcBoard(
-            [new FakeCrcNode("crc0"), new FakeCrcNode("crc1", instanceId: 1u)],
-            capacities: [CrcFamily.Max(devices: 1)])),
-        "OSCFG_CONFIG_MISSING",
-        "cannot be less than",
-        "CapacityTooSmall");
-
-    // 5f. Unknown capacity budget key -> OSCFG_CONFIG_MISSING
-    ExpectOscfgError(
-        () => HardwareProfile.From(new CustomCrcBoard(
-            [new FakeCrcNode("crc0")],
-            capacities: [new FamilyCapacity(CrcFamily.Ref, new Dictionary<string, uint> { ["bogus"] = 2u })])),
-        "OSCFG_CONFIG_MISSING",
-        "Unknown CRC capacity budget key",
-        "UnknownBudgetKey");
-
-    // 5g. Derived board exceeding firmware capacity -> OSCFG_CONFIG_MISSING
-    ExpectOscfgError(
-        () => HardwareProfile.From(
-            new CrcMainBoard(),
-            [(new TwoCrcDerivedBoard(), "devicetree/derived/two_crc.cs")]),
-        "OSCFG_CONFIG_MISSING",
-        "exceeding firmware capacity",
-        "DerivedExceedsCapacity");
-
-    // 5h. Duplicate hardware peripheral resource conflict
+    // 5c. Duplicate hardware peripheral resource conflict
     ExpectOscfgError(
         () => HardwareProfile.From(new CustomCrcBoard(
             [new FakeCrcNode("crc0", instanceId: 0u), new FakeCrcNode("crc1", instanceId: 0u)])),
@@ -213,7 +176,7 @@ using CSConfig.NuttX.Families;
         "CRC_0",
         "DuplicatePeripheralResource");
 
-    // 5i. Invalid C device identifier name -> OSCFG_TOPOLOGY
+    // 5d. Invalid C device identifier name -> OSCFG_TOPOLOGY
     ExpectOscfgError(
         () => HardwareProfile.From(new CustomCrcBoard([new FakeCrcNode("0bad-crc")])),
         "OSCFG_TOPOLOGY",
@@ -424,8 +387,7 @@ sealed class AlsoSupportCrcMainBoard : BoardDefinition
     public override FirmwareDecl Firmware => new()
     {
         Dtb = DtbPartition.Flash(0x080E0000UL, 0x20000UL),
-        AlsoSupport = [CrcFamily.Support(FakeCrcNode.CrcDriver, maxDevices: 1)],
-        Capacity = [CrcFamily.Max(devices: 2)],
+        AlsoSupport = [CrcFamily.Support(FakeCrcNode.CrcDriver)],
         OptionalAliases = [("crc", CrcFamily.Ref)]
     };
 }
@@ -436,16 +398,13 @@ sealed class AlsoSupportCrcDerivedBoard : DerivedBoard<AlsoSupportCrcMainBoard>
     public override Aliases Aliases => [Alias.Bind("crc", "crc0")];
 }
 
-sealed class CustomCrcBoard(
-    IReadOnlyList<IDeviceNode> devices,
-    IReadOnlyList<FamilyCapacity>? capacities = null) : BoardDefinition
+sealed class CustomCrcBoard(IReadOnlyList<IDeviceNode> devices) : BoardDefinition
 {
     public override IChip Chip => FakeCrcChip.Instance;
     public override IClockPlan Clock => new FakeCrcClockPlan();
     public override IEnumerable<IDeviceNode> Devices => devices;
     public override FirmwareDecl Firmware => new()
     {
-        Dtb = DtbPartition.Flash(0x080E0000UL, 0x20000UL),
-        Capacity = capacities ?? []
+        Dtb = DtbPartition.Flash(0x080E0000UL, 0x20000UL)
     };
 }

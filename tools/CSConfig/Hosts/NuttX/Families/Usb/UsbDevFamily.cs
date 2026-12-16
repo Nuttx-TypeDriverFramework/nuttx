@@ -4,11 +4,8 @@ using CSConfig.Hardware;
 
 namespace CSConfig.NuttX.Families.Usb;
 
-public sealed class UsbDevFamily : StoragePoolFamilyPackageBase
+public sealed class UsbDevFamily : FamilyPackageBase
 {
-    public const string DevicesBudgetKey = "devices";
-    public const string StorageBytesBudgetKey = "storageBytes";
-
     public const uint MinSetupDmaBufBytes = 32u;
     public const uint DefaultEp0BufBytes = 256u;
     public const uint MinEp0BufBytes = 64u;
@@ -16,9 +13,6 @@ public sealed class UsbDevFamily : StoragePoolFamilyPackageBase
 
     public static uint ComputeSetupDmaBufBytes(uint cacheLineBytes) =>
         Math.Max(MinSetupDmaBufBytes, Math.Max(ChipCacheGeometry.MinDmaAlignBytes, cacheLineBytes));
-
-    public static uint ComputeDefaultStorageBytesPerDevice(uint cacheLineBytes) =>
-        checked(ComputeSetupDmaBufBytes(cacheLineBytes) + DefaultEp0BufBytes);
 
     private static readonly CType FamilyConfigStructType =
         new("os_usb_dev_family_config_t", "<nuttx/typed/backend/usb_dev.h>");
@@ -60,24 +54,11 @@ public sealed class UsbDevFamily : StoragePoolFamilyPackageBase
 
     public override string CFamilyEnumMacro => "OS_FAMILY_USB_DEV";
 
-    protected override string DisplayName => "USB device";
-
-    protected override string StorageBudgetKey => StorageBytesBudgetKey;
-
-    protected override string StoragePoolSymbol => "g_os_usb_dev_storage_pool";
-
-    protected override string SubsetDeviceNoun => "usb_dev controller(s)";
-
-    protected override string ZeroDeviceNoun => "USB devices";
-
     public override bool IsSessionParked => true;
 
     public override string? ResetFunction => "os_usb_dev_family_reset";
 
     public override int TeardownOrder => 32;
-
-    protected override uint GetDefaultStorageBytesPerDevice(uint effectiveAlign) =>
-        ComputeDefaultStorageBytesPerDevice(effectiveAlign);
 
     public override IReadOnlyList<IDeviceNode> CompilePlatformDevices(
         IReadOnlyList<IDeviceNode> devices,
@@ -105,9 +86,7 @@ public sealed class UsbDevFamily : StoragePoolFamilyPackageBase
 
     public static DriverSupport Support(
         DriverRef driver,
-        uint maxDevices = 1,
         TransportMode transport = TransportMode.Irq,
-        uint? storageBytes = null,
         IReadOnlyList<string>? extraConfigSymbols = null,
         [CallerFilePath] string file = "",
         [CallerMemberName] string member = "")
@@ -120,14 +99,6 @@ public sealed class UsbDevFamily : StoragePoolFamilyPackageBase
                 nameof(driver));
         }
 
-        if (maxDevices == 0u)
-        {
-            throw new ArgumentOutOfRangeException(
-                nameof(maxDevices),
-                maxDevices,
-                "OSCFG_CONFIG_MISSING: maxDevices must be greater than 0.");
-        }
-
         if (transport is not (TransportMode.Irq or TransportMode.Dma))
         {
             throw new ArgumentOutOfRangeException(
@@ -135,13 +106,6 @@ public sealed class UsbDevFamily : StoragePoolFamilyPackageBase
                 transport,
                 "OSCFG_CONFIG_MISSING: USB device transport must be TransportMode.Irq or TransportMode.Dma.");
         }
-
-        var budgets = new Dictionary<string, uint>(StringComparer.Ordinal)
-        {
-            [DevicesBudgetKey] = maxDevices
-        };
-        if (storageBytes is uint sb)
-            budgets[StorageBytesBudgetKey] = sb;
 
         List<string>? resolvedExtras = extraConfigSymbols is { Count: > 0 }
             ? new List<string>(extraConfigSymbols)
@@ -155,37 +119,20 @@ public sealed class UsbDevFamily : StoragePoolFamilyPackageBase
 
         return new DriverSupport(
             driver,
-            maxDevices,
-            budgets,
             resolvedExtras,
             new SourceRef(file, member),
             [transport]);
-    }
-
-    public static FamilyCapacity Max(
-        uint? devices = null,
-        uint? storageBytes = null,
-        [CallerFilePath] string file = "",
-        [CallerMemberName] string member = "")
-    {
-        var limits = new Dictionary<string, uint>(StringComparer.Ordinal);
-        if (devices is uint d)
-            limits[DevicesBudgetKey] = d;
-        if (storageBytes is uint sb)
-            limits[StorageBytesBudgetKey] = sb;
-        return new FamilyCapacity(Ref, limits, new SourceRef(file, member));
     }
 
     public static bool IsUsbDevFamily(FamilyRef? f) =>
         IsFamilyName(f, "usb_dev");
 }
 
-public abstract record UsbDevNodeBase : DeviceNode, IUsbDeviceNode, IBindableDeviceNode, IDmaTransportNode, IValidatedStorageNode
+public abstract record UsbDevNodeBase : DeviceNode, IUsbDeviceNode, IBindableDeviceNode, IDmaTransportNode
 {
     private IChip? boundChip;
     private StorageRequest? setupDmaStorage;
     private StorageRequest? ep0Storage;
-    private (DeviceNode Owner, StorageRequest Setup, StorageRequest Ep0)? lastValidatedStorage;
 
     protected UsbDevNodeBase(
         string name,
@@ -216,18 +163,11 @@ public abstract record UsbDevNodeBase : DeviceNode, IUsbDeviceNode, IBindableDev
         return this with { CompiledTopology = topology };
     }
 
-    public bool IsStorageValidated(StorageRequest request) =>
-        lastValidatedStorage is { } s &&
-        ReferenceEquals(s.Owner, this) &&
-        (Equals(s.Setup, request) || Equals(s.Ep0, request));
-
     public virtual IDeviceNode Bind(NodeBindContext ctx)
     {
         var clone = ctx.IsRemapOnly ? this with { } : this with { CompiledTopology = null };
         if (ctx.Chip is not null)
             clone.boundChip = ctx.Chip;
-        if (!ctx.IsRemapOnly)
-            clone.lastValidatedStorage = null;
         return clone;
     }
 
@@ -315,7 +255,6 @@ public abstract record UsbDevNodeBase : DeviceNode, IUsbDeviceNode, IBindableDev
     public override void Validate(ValidationContext ctx)
     {
         ArgumentNullException.ThrowIfNull(ctx);
-        lastValidatedStorage = null;
 
         FamilyDmaValidation.ValidateStandaloneDeviceName(ctx, Source, Name);
 
@@ -364,7 +303,6 @@ public abstract record UsbDevNodeBase : DeviceNode, IUsbDeviceNode, IBindableDev
 
                 ulong masterMask = (TxDmaMasterId.Value < 64u ? (1UL << (int)TxDmaMasterId.Value) : 0UL) |
                                    (RxDmaMasterId.Value < 64u ? (1UL << (int)RxDmaMasterId.Value) : 0UL);
-                lastValidatedStorage = (this, SetupDmaStorage, Ep0Storage);
                 FamilyDmaValidation.ValidateBufferPoolReachability(
                     ctx, Source, $"USB device '{Name}'", "EP0/Setup DMA buffer",
                     Chip, MemoryWindows, BufferMemoryDomain, masterMask,
@@ -380,9 +318,8 @@ public abstract record UsbDevNodeBase : DeviceNode, IUsbDeviceNode, IBindableDev
                     $"USB device '{Name}' uses TransportMode.Irq and must not bind DMA master IDs.");
             }
 
-            if (!string.IsNullOrWhiteSpace(BufferMemoryDomain))
+            if (BufferMemoryDomain is not null)
             {
-                lastValidatedStorage = (this, SetupDmaStorage, Ep0Storage);
                 FamilyDmaValidation.ValidateBufferPoolReachability(
                     ctx, Source, $"USB device '{Name}'", "EP0/Setup buffer",
                     Chip, MemoryWindows, BufferMemoryDomain, 0UL, "CPU",

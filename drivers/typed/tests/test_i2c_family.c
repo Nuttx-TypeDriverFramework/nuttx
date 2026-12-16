@@ -1838,10 +1838,6 @@ static int test_i2c_dtb_boot_alias_and_path(void)
 {
   static fdt_buf fb;
   static uint8_t dtb_blob[4096];
-  static os_i2c_bus i2c_pool[2];
-  static os_device_desc dev_pool[4];
-  static os_resource res_pool[8];
-  static _Alignas(16) uint8_t arena[4096];
   uint32_t crc_off = 0u;
   uint32_t dtb_size;
 
@@ -1863,10 +1859,8 @@ static int test_i2c_dtb_boot_alias_and_path(void)
       .family_fields = g_i2c_fam_fields,
       .family_field_count = 4u,
       .flags = OS_FAMILY_FLAG_SESSION_PARKED,
-      .dev_pool = (uint8_t *)i2c_pool,
       .dev_align = _Alignof(os_i2c_bus),
       .dev_stride = sizeof(os_i2c_bus),
-      .dev_capacity = 2u,
       .reset = os_i2c_family_reset
     }
   };
@@ -1888,10 +1882,6 @@ static int test_i2c_dtb_boot_alias_and_path(void)
   g_i2c_clk_enables = 0u;
   g_i2c_clk_disables = 0u;
   memset(&fb, 0, sizeof(fb));
-  memset(i2c_pool, 0, sizeof(i2c_pool));
-  memset(dev_pool, 0, sizeof(dev_pool));
-  memset(res_pool, 0, sizeof(res_pool));
-  memset(arena, 0, sizeof(arena));
 
   fb_begin(&fb, "");
   fb_prop_u32(&fb, "format-version", OS_DTB_FORMAT_VERSION);
@@ -1971,12 +1961,6 @@ static int test_i2c_dtb_boot_alias_and_path(void)
   boot_desc.provider_count = 1u;
   boot_desc.families = families;
   boot_desc.family_count = 1u;
-  boot_desc.devices = dev_pool;
-  boot_desc.device_capacity = 4u;
-  boot_desc.resource_pool = res_pool;
-  boot_desc.resource_capacity = 8u;
-  boot_desc.config_arena = arena;
-  boot_desc.config_arena_bytes = sizeof(arena);
   boot_desc.aliases = aliases;
   boot_desc.alias_count = 2u;
   memcpy(boot_desc.expected_fingerprint, k_i2c_test_fp, OS_DTB_FINGERPRINT_BYTES);

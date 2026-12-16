@@ -161,11 +161,11 @@ var h723 = STM32H723ZGT6.Chip;
               hw.GetProperty("allow_xip_execute").GetProperty("value").GetUInt32() == 0u,
             "dtb_flash hw-config values mismatch.");
 
-        Check(fwC.Contains("static os_mtd_dev g_os_mtd_devs[2u];", StringComparison.Ordinal) &&
-              fwC.Contains("static stm32h7_internal_flash_priv_storage g_os_drv_priv_stm32h7_internal_flash_driver[1u];", StringComparison.Ordinal) &&
+        Check(!fwC.Contains("g_os_mtd_devs", StringComparison.Ordinal) &&
+              !fwC.Contains("g_os_drv_priv_", StringComparison.Ordinal) &&
               fwC.Contains("&stm32h7_internal_flash_driver", StringComparison.Ordinal) &&
               fwC.Contains("FLASH_R_BASE", StringComparison.Ordinal),
-            "typed_firmware.c must emit g_os_mtd_devs[2u], priv pool [1u], driver entry, and FLASH_R_BASE.");
+            "typed_firmware.c must omit static pools while emitting driver entry and FLASH_R_BASE.");
     }
     finally
     {
@@ -184,9 +184,10 @@ var h723 = STM32H723ZGT6.Chip;
     {
         PlatformArtifacts.Write(temp.FullName, profile);
         string fwC = File.ReadAllText(Path.Combine(temp.FullName, "generated", "typed", "typed_firmware.c"));
-        Check(fwC.Contains("static stm32h7_internal_flash_priv_storage g_os_drv_priv_stm32h7_internal_flash_driver[2u];", StringComparison.Ordinal) &&
-              fwC.Contains("static os_mtd_dev g_os_mtd_devs[2u];", StringComparison.Ordinal),
-            "Multi-partition H743 must size priv pool to [2u] and g_os_mtd_devs to [2u].");
+        Check(!fwC.Contains("g_os_drv_priv_", StringComparison.Ordinal) &&
+              !fwC.Contains("g_os_mtd_devs", StringComparison.Ordinal) &&
+              fwC.Contains("&stm32h7_internal_flash_driver", StringComparison.Ordinal),
+            "Multi-partition H743 must register stm32h7_internal_flash_driver with zero static pools.");
     }
     finally
     {
