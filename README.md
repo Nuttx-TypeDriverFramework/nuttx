@@ -70,38 +70,48 @@ public sealed class IcsStm32H723ZgBoard : BoardDefinition
     public override IEnumerable<IDeviceNode> Devices =>
     [
         // 敲下 H723. 即弹出真实封装引脚与外设，无需查 AF 编号
-        Stm32H7Uart.Create(
-            "uart0", H723, ClockPlan, H723.USART1, tx: H723.PA9, rx: H723.PA10,
-            line: UartFamily.Line(115200), rxMode: UartRx.Raw(),
-            txTransport: TransportMode.Dma, rxTransport: TransportMode.Dma,
-            rxDma: H723.DMA1.Stream0, txDma: H723.DMA1.Stream1),
+        new Uart("uart0", H723.USART1)
+        {
+            Tx = H723.PA9, Rx = H723.PA10,
+            RxIo = Io.Dma(H723.DMA1.Stream0), TxIo = Io.Dma(H723.DMA1.Stream1),
+        },
 
-        // 4-bit microSD 卡槽，同时可选桥接 /dev/sd0 直接挂载标准 FAT 文件系统
-        Stm32H7Sdmmc.Create4Bit(
-            "sd0", H723, ClockPlan, H723.SDMMC2,
-            ck: H723.PD6, cmd: H723.PA0,
-            d0: H723.PB14, d1: H723.PB15, d2: H723.PG11, d3: H723.PG12,
-            cd: H723.PD12, cdActiveLow: true, maxHz: 50_000_000u,
-            transport: TransportMode.Dma, vfsPath: "/dev/sd0"),
+        // 4-bit microSD 卡槽（纯硬件声明；/dev/sd0 VFS 挂载策略统一在 Chosen 中声明）
+        new Sdmmc("sd0", H723.SDMMC2)
+        {
+            Ck = H723.PD6, Cmd = H723.PA0,
+            Data = [H723.PB14, H723.PB15, H723.PG11, H723.PG12],
+            CardDetect = H723.PD12.ActiveLow(),
+            Media = SdmmcMediaPolicy.SdOnly,
+        },
+
+        Gpio.Led("led0", H723.PE3.ActiveHigh()),
     ];
 
-    public override Aliases Aliases => new()
+    public override Aliases Aliases =>
+    [
+        Alias.Required("debug", "uart0"),
+        Alias.Required("modbus", "uart1"),
+        Alias.Required("sdcard", "sd0"),
+        .. Alias.OptionalSelf("led0"),
+    ];
+
+    public override Chosen Chosen => new()
     {
-        ["debug"]  = "uart0",
-        ["modbus"] = "uart1",
-        ["sdcard"] = "sd0",
+        Console = "uart0",
+        Policies = [PosixVfs.Block("sd0"), PosixClock.SyncFrom("rtc0")],
     };
 
     public override FirmwareDecl Firmware => new()
     {
-        Dtb = DtbPartition.Flash(address: 0x080E0000, size: 32 * 1024),
-        // 预留主板未用到的驱动，让未来的衍生板无需重编固件即可直接使用
+        Dtb = DtbPartition.Flash(address: 0x080E0000, size: 64 * 1024),
+        // 预留主板未用到的驱动（动态 os_dtb_bundle 零静态池上限），供未来衍生板直接复用
         AlsoSupport =
         [
-            Stm32H7Spi.Support(maxDevices: 1, transport: TransportMode.Dma),
-            W25qxx.Support(maxDevices: 1)
+            Spi.Support(transport: TransportMode.Dma),
+            W25qxx.Support(),
         ],
-        OptionalAliases = [("storage", MtdFamily.Ref)]
+        OptionalAliases = [("storage", MtdFamily.Ref)],
     };
 }
 ```
@@ -123,26 +133,28 @@ public sealed class IcsStm32H723ZgBoardB : DerivedBoard<IcsStm32H723ZgBoard>
 {
     public override string Name => "ics-stm32h723zg-b";
 
-    public override IEnumerable<IDeviceNode> Devices
-    {
-        get
+    public override IEnumerable<IDeviceNode> Devices =>
+    [
+        Base.Device("uart0"),
+        Base.Device("uart1"),
+        Base.Device("sd0"),
+        new Spi("spi4", H723.SPI4)
         {
-            var spi4 = Stm32H7Spi.Create(
-                "spi4", H723, ClockPlan, H723.SPI4,
-                sck: H723.PE2, miso: H723.PE5, mosi: H723.PE6,
-                maxHz: 20_000_000, transport: TransportMode.Dma,
-                rxDma: H723.DMA1.Stream4, txDma: H723.DMA1.Stream5);
+            Sck = H723.PE2, Miso = H723.PE5, Mosi = H723.PE6,
+            Transfer = Io.Dma(rx: H723.DMA1.Stream4, tx: H723.DMA1.Stream5),
+            Devices = [new W25qxx("flash0") { Cs = H723.PE4.ActiveLow() }],
+        },
+    ];
 
-            return [ Base.Device("uart0"), Base.Device("uart1"), Base.Device("sd0"),
-                     spi4, W25qxx.Create("flash0", spi4, cs: H723.PE4, maxHz: 20_000_000) ];
-        }
-    }
+    public override Aliases Aliases =>
+    [
+        Alias.Bind("debug", "uart1"),
+        Alias.Bind("modbus", "uart0"),
+        Alias.Bind("sdcard", "sd0"),
+        Alias.Bind("storage", "flash0"),
+    ];
 
-    public override Aliases Aliases => new()
-    {
-        ["debug"] = "uart1", ["modbus"] = "uart0",
-        ["sdcard"] = "sd0",  ["storage"] = "flash0"
-    };
+    public override Chosen Chosen => new() { Console = "uart0", Policies = [PosixVfs.Block("sd0")] };
 }
 ```
 
@@ -206,7 +218,8 @@ workspace/
     ├── ICS/                 # 板包（厂商域）：board.cs + derived/*.cs + csconfig（标准板零手写 .c 胶水）
     ├── Memory/              # 片外器件包（功能域）：24Cxx I2C EEPROM、W25Qxx NOR Flash（零 MCU 依赖，挂任意芯片总线）
     ├── Network/             # 片外器件包（功能域）：YT8512H RMII 以太网 PHY 与外置网络器件
-    └── Panels/              # 片外器件包（功能域）：RGB 屏预设与 GT9xx / FT5446U 电容触摸驱动
+    ├── Panels/              # 片外器件包（功能域）：RGB 屏预设与 GT9xx / FT5446U 电容触摸驱动
+    └── DotNet/              # 服务模块包：可选 C# NativeAOT 强类型驱动 SDK（封装 26 族外设、DTB 与多域内存）
 ```
 
 ```mermaid
@@ -229,11 +242,11 @@ flowchart LR
 
 | 维度 | 当前已落地状态 |
 |---|---|
-| **实板验证平台** | **STM32H723ZGT6**（`modules/ICS/boards/ics-stm32h723zg` 主板 + 衍生板 `board_b` 共享同一份固件镜像） |
-| **强类型外设族** | **`os_uart`**（循环 DMA/IRQ + `/dev/console`）、**`os_spi`**（多从机并发总线）、**`os_mtd`**（`W25Qxx` NOR Flash）、**`os_block`**（SDMMC + `/dev/sd0` FAT 文件系统）、**`os_usb_dev`** 四合一复合设备（`CDC-ACM` 串口、`WinUSB` 高速块传输、`CDC-NCM` 虚拟网卡直连 POSIX Socket、`MSC` 读卡器） |
-| **DMA 与 Cache 安全** | 全片保持可缓存内存布局，框架托管 DMA + D-Cache 一致性与自动 Bounce；`Poll` / `Irq` / `Dma` 在 `board.cs` 中静态声明 |
-| **设备树与安全启动** | 纯标准 FDT（`0xd00dfeed`），带 CRC32 与固件指纹校验，异常自动安全回退至固件内嵌默认 DTB |
-| **Host 工具链（`CSConfig`）** | 单进程配置求解、硬件校验、代码与 DTB 生成、CLI（`decode-dtb` 转可读 JSON）与 WPF 图形化 `menuconfig` |
+| **实板验证平台** | **STM32H723ZGT6**（`ICS.stm32h723zg` + 衍生板 `board_b` 共享同一份固件镜像）与 **STM32H743XIH6**（`ICS.stm32h743xi`，含 RGB LTDC、DMA2D、JPEG、SDRAM、GT9xx 触摸） |
+| **强类型外设族（26 族）** | `GPIO`、`UART`、`SPI`、`I2C`、`CAN/FDCAN`、`PWM`、`ADC`、`ADC_STREAM`、`DAC`、`TIMER`、`RTC`、`WDT`、`CRC`、`RNG`、`MTD`、`BLOCK/SDMMC`（含自动挂载）、`ETH`、`DISPLAY`、`GFX2D`、`JPEG`、`INPUT`、`USB_DEV` 四合一复合设备（`USB_SERIAL`/`USB_BULK`/`USB_MSC`/`USB_NET`），配套 `os_waitset` 多路复用 |
+| **DMA 与多域内存管理** | 全片保持可缓存内存布局，框架托管 DMA + D-Cache 一致性与自动 Bounce；支持多域命名/分级堆（Post-Link 自动推导片上空闲 RAM 堆 + 运行期动态挂/卸片外 SDRAM 堆） |
+| **设备树与运行期叠加** | 纯标准 FDT（`0xd00dfeed`）+ 动态 `os_dtb_bundle`（零静态设备池），支持 CRC32 与固件指纹校验、故障自动回退默认 DTB，以及运行期一次性增量 Overlay（`os_platform_apply_dtb` + Board-SDK DLL `compile-dtb`） |
+| **Host 工具链（`CSConfig`）** | 单进程配置求解、硬件校验、代码与 DTB 生成、CLI（`decode-dtb` / `compile-dtb`）与 WPF 图形化 `menuconfig` |
 
 ---
 

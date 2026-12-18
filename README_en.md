@@ -70,38 +70,48 @@ public sealed class IcsStm32H723ZgBoard : BoardDefinition
     public override IEnumerable<IDeviceNode> Devices =>
     [
         // Type "H723." in your IDE -> autocomplete lists only pins actually bonded on this package
-        Stm32H7Uart.Create(
-            "uart0", H723, ClockPlan, H723.USART1, tx: H723.PA9, rx: H723.PA10,
-            line: UartFamily.Line(115200), rxMode: UartRx.Raw(),
-            txTransport: TransportMode.Dma, rxTransport: TransportMode.Dma,
-            rxDma: H723.DMA1.Stream0, txDma: H723.DMA1.Stream1),
+        new Uart("uart0", H723.USART1)
+        {
+            Tx = H723.PA9, Rx = H723.PA10,
+            RxIo = Io.Dma(H723.DMA1.Stream0), TxIo = Io.Dma(H723.DMA1.Stream1),
+        },
 
-        // 4-bit microSD slot, optionally bridged to /dev/sd0 for standard FAT filesystem
-        Stm32H7Sdmmc.Create4Bit(
-            "sd0", H723, ClockPlan, H723.SDMMC2,
-            ck: H723.PD6, cmd: H723.PA0,
-            d0: H723.PB14, d1: H723.PB15, d2: H723.PG11, d3: H723.PG12,
-            cd: H723.PD12, cdActiveLow: true, maxHz: 50_000_000u,
-            transport: TransportMode.Dma, vfsPath: "/dev/sd0"),
+        // 4-bit microSD slot (pure hardware; /dev/sd0 POSIX VFS policy is declared in Chosen)
+        new Sdmmc("sd0", H723.SDMMC2)
+        {
+            Ck = H723.PD6, Cmd = H723.PA0,
+            Data = [H723.PB14, H723.PB15, H723.PG11, H723.PG12],
+            CardDetect = H723.PD12.ActiveLow(),
+            Media = SdmmcMediaPolicy.SdOnly,
+        },
+
+        Gpio.Led("led0", H723.PE3.ActiveHigh()),
     ];
 
-    public override Aliases Aliases => new()
+    public override Aliases Aliases =>
+    [
+        Alias.Required("debug", "uart0"),
+        Alias.Required("modbus", "uart1"),
+        Alias.Required("sdcard", "sd0"),
+        .. Alias.OptionalSelf("led0"),
+    ];
+
+    public override Chosen Chosen => new()
     {
-        ["debug"]  = "uart0",
-        ["modbus"] = "uart1",
-        ["sdcard"] = "sd0",
+        Console = "uart0",
+        Policies = [PosixVfs.Block("sd0"), PosixClock.SyncFrom("rtc0")],
     };
 
     public override FirmwareDecl Firmware => new()
     {
-        Dtb = DtbPartition.Flash(address: 0x080E0000, size: 32 * 1024),
-        // Pre-reserve drivers for future derived boards without compiling separate firmware
+        Dtb = DtbPartition.Flash(address: 0x080E0000, size: 64 * 1024),
+        // Pre-reserve drivers for future derived boards (dynamic os_dtb_bundle, zero static pool caps)
         AlsoSupport =
         [
-            Stm32H7Spi.Support(maxDevices: 1, transport: TransportMode.Dma),
-            W25qxx.Support(maxDevices: 1)
+            Spi.Support(transport: TransportMode.Dma),
+            W25qxx.Support(),
         ],
-        OptionalAliases = [("storage", MtdFamily.Ref)]
+        OptionalAliases = [("storage", MtdFamily.Ref)],
     };
 }
 ```
@@ -123,26 +133,28 @@ public sealed class IcsStm32H723ZgBoardB : DerivedBoard<IcsStm32H723ZgBoard>
 {
     public override string Name => "ics-stm32h723zg-b";
 
-    public override IEnumerable<IDeviceNode> Devices
-    {
-        get
+    public override IEnumerable<IDeviceNode> Devices =>
+    [
+        Base.Device("uart0"),
+        Base.Device("uart1"),
+        Base.Device("sd0"),
+        new Spi("spi4", H723.SPI4)
         {
-            var spi4 = Stm32H7Spi.Create(
-                "spi4", H723, ClockPlan, H723.SPI4,
-                sck: H723.PE2, miso: H723.PE5, mosi: H723.PE6,
-                maxHz: 20_000_000, transport: TransportMode.Dma,
-                rxDma: H723.DMA1.Stream4, txDma: H723.DMA1.Stream5);
+            Sck = H723.PE2, Miso = H723.PE5, Mosi = H723.PE6,
+            Transfer = Io.Dma(rx: H723.DMA1.Stream4, tx: H723.DMA1.Stream5),
+            Devices = [new W25qxx("flash0") { Cs = H723.PE4.ActiveLow() }],
+        },
+    ];
 
-            return [ Base.Device("uart0"), Base.Device("uart1"), Base.Device("sd0"),
-                     spi4, W25qxx.Create("flash0", spi4, cs: H723.PE4, maxHz: 20_000_000) ];
-        }
-    }
+    public override Aliases Aliases =>
+    [
+        Alias.Bind("debug", "uart1"),
+        Alias.Bind("modbus", "uart0"),
+        Alias.Bind("sdcard", "sd0"),
+        Alias.Bind("storage", "flash0"),
+    ];
 
-    public override Aliases Aliases => new()
-    {
-        ["debug"] = "uart1", ["modbus"] = "uart0",
-        ["sdcard"] = "sd0",  ["storage"] = "flash0"
-    };
+    public override Chosen Chosen => new() { Console = "uart0", Policies = [PosixVfs.Block("sd0")] };
 }
 ```
 
@@ -206,7 +218,8 @@ workspace/
     ├── ICS/                 # Board package (vendor tier): board.cs + derived/*.cs + csconfig (zero hand-written .c glue)
     ├── Memory/              # External device package (functional domain): 24Cxx I2C EEPROM & W25Qxx NOR Flash (zero MCU dependency)
     ├── Network/             # External device package (functional domain): YT8512H RMII Ethernet PHY & external network devices
-    └── Panels/              # External device package (functional domain): RGB panel presets & GT9xx / FT5446U touch drivers
+    ├── Panels/              # External device package (functional domain): RGB panel presets & GT9xx / FT5446U touch drivers
+    └── DotNet/              # Service package: optional C# NativeAOT Typed Driver SDK (26 peripheral families, DTB & multi-domain memory)
 ```
 
 ```mermaid
@@ -229,11 +242,11 @@ flowchart LR
 
 | Category | Current Status |
 |---|---|
-| **Verified Silicon** | **STM32H723ZGT6** (`modules/ICS/boards/ics-stm32h723zg` + derived `board_b` sharing one firmware image) |
-| **Typed Peripheral Families** | **`os_uart`** (circular DMA/IRQ + `/dev/console`), **`os_spi`** (multi-slave bus), **`os_mtd`** (`W25Qxx` NOR Flash), **`os_block`** (SDMMC + `/dev/sd0` FAT VFS), **`os_usb_dev`** 4-in-1 Composite (`CDC-ACM` serial, `WinUSB` bulk, `CDC-NCM` Ethernet → POSIX sockets, `MSC` card reader) |
-| **DMA & Cache Safety** | Fully cacheable memory layout, kernel-managed DMA + D-Cache coherency + automatic bounce; `Poll` / `Irq` / `Dma` selected in `board.cs` |
-| **DeviceTree & Boot** | Pure standard FDT (`0xd00dfeed`) with CRC32 + firmware fingerprint verification and automatic fallback to embedded default DTB |
-| **Host Toolchain (`CSConfig`)** | Single-process config solver, hardware validator, code/DTB emitter, CLI (`decode-dtb` → JSON), and WPF `menuconfig` |
+| **Verified Silicon** | **STM32H723ZGT6** (`ICS.stm32h723zg` + derived `board_b` sharing one firmware image) & **STM32H743XIH6** (`ICS.stm32h743xi` with RGB LTDC, DMA2D, JPEG, SDRAM, GT9xx touch) |
+| **Typed Peripheral Families (26)** | `GPIO`, `UART`, `SPI`, `I2C`, `CAN/FDCAN`, `PWM`, `ADC`, `ADC_STREAM`, `DAC`, `TIMER`, `RTC`, `WDT`, `CRC`, `RNG`, `MTD`, `BLOCK/SDMMC` (+ automount), `ETH`, `DISPLAY`, `GFX2D`, `JPEG`, `INPUT`, `USB_DEV` 4-in-1 Composite (`USB_SERIAL`/`USB_BULK`/`USB_MSC`/`USB_NET`), plus `os_waitset` multiplexing |
+| **DMA & Multi-Domain Memory** | Fully cacheable memory layout, kernel-managed DMA + D-Cache coherency + automatic bounce; named/tiered multi-domain heaps (Post-Link on-chip free RAM derivation + runtime SDRAM heap registration) |
+| **DeviceTree & Runtime Overlay** | Pure standard FDT (`0xd00dfeed`) + dynamic `os_dtb_bundle` (zero static device pools), CRC32 + firmware fingerprint verification, automatic default DTB fallback, and one-shot runtime overlay (`os_platform_apply_dtb` + Board-SDK DLL `compile-dtb`) |
+| **Host Toolchain (`CSConfig`)** | Single-process config solver, hardware validator, code/DTB emitter, CLI (`decode-dtb` / `compile-dtb`), and WPF `menuconfig` |
 
 ---
 
