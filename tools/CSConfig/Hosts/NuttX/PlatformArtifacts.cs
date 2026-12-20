@@ -132,6 +132,12 @@ public static class PlatformArtifacts
                 Path.Combine(staging, "onchip_heap_spec.json"),
                 OnChipHeapSpecEmitter.Emit(bundle.Profile),
                 Utf8NoBom);
+            File.WriteAllText(
+                Path.Combine(staging, "active_modules.txt"),
+                bundle.Profile.ActiveModules.Count > 0
+                    ? string.Join("\n", bundle.Profile.ActiveModules) + "\n"
+                    : string.Empty,
+                Utf8NoBom);
             File.WriteAllBytes(Path.Combine(staging, "board.dtb"), bundle.MainDtb);
             File.WriteAllText(Path.Combine(staging, "board-dtb.hex"), bundle.MainHex, Utf8NoBom);
 

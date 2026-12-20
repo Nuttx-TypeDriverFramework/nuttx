@@ -172,11 +172,14 @@ public abstract class BoardDefinition
 {
     private readonly object snapshotLock = new();
     private (IDeviceNode[]? Roots, Dictionary<string, IDeviceNode> ByName, HashSet<string> Ambiguous)? cachedSnapshot;
+    private bool modulesSnapshotCached;
+    private IModuleNode[]? cachedModulesSnapshot;
 
     public virtual string Name => GetType().Name;
     public abstract IChip Chip { get; }
     public abstract IClockPlan Clock { get; }
     public abstract IEnumerable<IDeviceNode> Devices { get; }
+    public virtual IEnumerable<IModuleNode> Modules => [];
     public virtual Aliases Aliases => Aliases.Empty;
     public virtual Chosen Chosen => new();
     public virtual IReadOnlyList<MemoryWindow> ExternalMemoryWindows => [];
@@ -189,6 +192,26 @@ public abstract class BoardDefinition
     /// <c>null</c>, preserving fail-closed validation) without mutating any node.
     /// </summary>
     public IReadOnlyList<IDeviceNode>? GetDeclaredDevices() => EnsureSnapshot().Roots;
+
+    /// <summary>
+    /// Evaluates <see cref="Modules"/> at most once per <see cref="BoardDefinition"/> instance
+    /// (exceptions are NOT cached) and returns the raw module array (or <c>null</c> when
+    /// <see cref="Modules"/> returned <c>null</c>, preserving fail-closed validation).
+    /// </summary>
+    public IReadOnlyList<IModuleNode>? GetDeclaredModules()
+    {
+        lock (snapshotLock)
+        {
+            if (modulesSnapshotCached)
+                return cachedModulesSnapshot;
+
+            var raw = Modules;
+            IModuleNode[]? snapshot = raw is null ? null : raw.ToArray();
+            cachedModulesSnapshot = snapshot;
+            modulesSnapshotCached = true;
+            return snapshot;
+        }
+    }
 
     private (IDeviceNode[]? Roots, Dictionary<string, IDeviceNode> ByName, HashSet<string> Ambiguous) EnsureSnapshot()
     {
@@ -355,6 +378,7 @@ public abstract class DerivedBoard<TBase> : BoardDefinition where TBase : BoardD
     public override IChip Chip => Base.Chip;
     public sealed override IClockPlan Clock => Base.Clock;
     public override IEnumerable<IDeviceNode> Devices => Base.GetDeclaredDevices()!;
+    public override IEnumerable<IModuleNode> Modules => Base.GetDeclaredModules()!;
     public override Aliases Aliases => Base.Aliases.ToBindings();
     public override Chosen Chosen => Base.Chosen;
     public override IReadOnlyList<MemoryWindow> ExternalMemoryWindows => Base.ExternalMemoryWindows;

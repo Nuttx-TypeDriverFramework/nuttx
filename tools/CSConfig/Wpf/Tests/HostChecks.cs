@@ -148,7 +148,7 @@ internal static class HostChecks
     sealed class StubWorkspaceService(string sourceRoot) : IWorkspaceService
     {
         public IWorkspaceSession Open(string workspaceDirectory) => throw new NotSupportedException();
-        public IWorkspaceSession ConfigureSelected(string workspaceDirectory, string inputsJsonPath, bool resetOnProfileChange = false) => throw new NotSupportedException();
+        public IWorkspaceSession ConfigureSelected(string workspaceDirectory, string inputsJsonPath, bool resetOnProfileChange = false, string? boardDllPath = null) => throw new NotSupportedException();
         public IWorkspaceSession OpenForUserFile(string userConfigPath) => throw new NotSupportedException();
         public IDisposable LockPublication(string workspaceDirectory) => new NoopDisposable();
         public string FormatMissingProjectMessage(ProjectIdentity project, string issue) => issue;

@@ -94,8 +94,8 @@ public static class BoardTreeLoader
 
     private static void RequireModuleKind(JsonElement obj, string expectedKind, string manifestPath)
     {
-        if (obj.TryGetProperty("formatVersion", out _) || obj.TryGetProperty("version", out _))
-            throw new InvalidDataException($"Manifest {manifestPath} must not contain legacy 'formatVersion' or redundant 'version'.");
+        if (obj.TryGetProperty("formatVersion", out _))
+            throw new InvalidDataException($"Manifest {manifestPath} must not contain legacy 'formatVersion'.");
         if (TryGetNonEmptyString(obj, "id") == null)
             throw new InvalidDataException($"Manifest {manifestPath} is missing canonical 'id'.");
         string? kind = TryGetNonEmptyString(obj, "kind");
@@ -116,13 +116,6 @@ public static class BoardTreeLoader
         return Directory.Exists(convention) ? convention : null;
     }
 
-    private static string ParseDependencyId(string raw)
-    {
-        string trimmed = raw.Trim();
-        int space = trimmed.IndexOf(' ');
-        return space > 0 ? trimmed[..space] : trimmed;
-    }
-
     public static Assembly LoadDeviceAssembly(string moduleManifestPath)
     {
         string manifest = Path.GetFullPath(moduleManifestPath);
@@ -130,8 +123,8 @@ public static class BoardTreeLoader
             ?? throw new InvalidDataException($"Invalid device manifest path: {manifest}");
         using var doc = JsonDocument.Parse(File.ReadAllBytes(manifest));
         var root = doc.RootElement;
-        if (root.TryGetProperty("formatVersion", out _) || root.TryGetProperty("version", out _))
-            throw new InvalidDataException($"Manifest {manifest} must not contain legacy 'formatVersion' or redundant 'version'.");
+        if (root.TryGetProperty("formatVersion", out _))
+            throw new InvalidDataException($"Manifest {manifest} must not contain legacy 'formatVersion'.");
         string devId = TryGetNonEmptyString(root, "id")
             ?? throw new InvalidDataException($"Manifest {manifest} is missing canonical 'id'.");
         string? hostDir = ResolveOptionalDir(modRoot, root, "hostDir", "host")
@@ -191,7 +184,7 @@ public static class BoardTreeLoader
         selectedModuleRoots.Add(("modules/" + socModId, socRoot));
         selectedModuleRoots.Add(("modules/" + boardModId, boardRoot));
 
-        var deviceAssemblies = LoadDependentDeviceAssemblies(boardManifest, socManifest, boardJson, socJson, extraModuleManifests, selectedModuleRoots);
+        var deviceAssemblies = LoadDependentDeviceAssemblies(boardManifest, socManifest, extraModuleManifests, selectedModuleRoots);
 
         var pathCmp = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
         IEnumerable<string> mainCsSources = CollectFiles(authorDir, "*.cs", excludeSubdir: "derived").Append(authorFile);
@@ -248,6 +241,302 @@ public static class BoardTreeLoader
             sourceRootDirectory: boardRoot,
             selectedModuleRoots: selectedModuleRoots,
             sdkAssemblies: sdkAssemblies);
+    }
+
+    public static HardwareProfile LoadFromBoardAssembly(
+        string boardDllPath,
+        SelectedProject? project = null,
+        string? linkerScript = null,
+        IReadOnlyList<(string LogicalPrefix, string DirectoryPath)>? selectedModuleRoots = null)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(boardDllPath);
+        string fullPath = Path.GetFullPath(boardDllPath);
+        if (!File.Exists(fullPath))
+            throw new FileNotFoundException($"Board DeviceTree assembly not found: {fullPath}", fullPath);
+
+        string boardDir = Path.GetDirectoryName(fullPath) ?? Directory.GetCurrentDirectory();
+        string boardFileName = Path.GetFileName(fullPath);
+
+        var (boardAssembly, _) = SdkAssemblyLoadContext.LoadBoardProjectAssembly(HostAlc, fullPath);
+
+        Type[] boardCandidates = StandaloneDtbCompiler.GetAssemblyTypesOrThrow(
+                boardAssembly,
+                boardFileName,
+                nameof(BoardDefinition))
+            .Where(t => !t.IsAbstract && !t.IsInterface && !t.ContainsGenericParameters && typeof(BoardDefinition).IsAssignableFrom(t))
+            .ToArray();
+
+        Type[] mainTypes = boardCandidates.Where(t => !BoardDefinition.IsDerivedBoardType(t)).ToArray();
+        if (mainTypes.Length != 1)
+        {
+            throw new InvalidDataException(
+                $"{boardFileName}:BoardDefinition OSCFG_TOPOLOGY: Expected exactly one main BoardDefinition in board assembly '{boardFileName}', found {mainTypes.Length}.");
+        }
+
+        CheckNoConfigNameReflection(mainTypes[0], boardFileName);
+        var mainBoard = InstantiateBoard(mainTypes[0], boardFileName, boardDir);
+
+        var derivedBoards = new List<(BoardDefinition Board, string SourceFile)>();
+        foreach (var derivedType in boardCandidates
+                     .Where(BoardDefinition.IsDerivedBoardType)
+                     .OrderBy(t => t.FullName, StringComparer.Ordinal))
+        {
+            CheckNoConfigNameReflection(derivedType, boardFileName);
+            derivedBoards.Add((InstantiateBoard(derivedType, boardFileName, boardDir), boardFileName));
+        }
+
+        SdkAssemblyArtifact[] sdkAssemblies = [new SdkAssemblyArtifact(boardFileName, fullPath)];
+
+        return HardwareProfile.From(
+            mainBoard,
+            derivedBoards,
+            boardId: null,
+            linkerScript: linkerScript,
+            project: project,
+            mainSourceFile: boardFileName,
+            sourceRootDirectory: boardDir,
+            selectedModuleRoots: selectedModuleRoots,
+            sdkAssemblies: sdkAssemblies);
+    }
+
+    /// <summary>
+    /// Traverses the actual instantiated objects of a <see cref="BoardDefinition"/> and any
+    /// derived boards (chip, declared devices + nested children/references, system/service
+    /// modules + referenced devices, and <see cref="FirmwareDecl.AlsoSupport"/> entries) and
+    /// returns the sorted, deduplicated set of active module IDs (D4, D22, D26).
+    /// Referenced assemblies that were never instantiated via <c>new</c> are NOT included.
+    /// </summary>
+    public static IReadOnlyList<string> CollectActiveModuleIds(
+        BoardDefinition board,
+        IEnumerable<BoardDefinition>? derivedBoards = null)
+    {
+        ArgumentNullException.ThrowIfNull(board);
+
+        var activeIds = new HashSet<string>(StringComparer.Ordinal);
+        var visitedDevices = new HashSet<IDeviceNode>(ReferenceEqualityComparer.Instance);
+        var visitedModules = new HashSet<IModuleNode>(ReferenceEqualityComparer.Instance);
+        var visitedBoards = new HashSet<BoardDefinition>(ReferenceEqualityComparer.Instance);
+        var assemblyModuleMap = new Dictionary<Assembly, string>(ReferenceEqualityComparer.Instance);
+        var boardAssemblies = new HashSet<Assembly>(ReferenceEqualityComparer.Instance) { board.GetType().Assembly };
+        if (derivedBoards is not null)
+        {
+            foreach (var d in derivedBoards)
+            {
+                if (d is not null)
+                    boardAssemblies.Add(d.GetType().Assembly);
+            }
+        }
+
+        void RecordObject(object? instance, bool allowAssemblyFallback)
+        {
+            if (instance is null)
+                return;
+
+            if (instance is IModuleNode modNode && !string.IsNullOrWhiteSpace(modNode.ModuleId))
+            {
+                activeIds.Add(modNode.ModuleId.Trim());
+                return;
+            }
+
+            var type = instance.GetType();
+            if (type.GetCustomAttribute<CSConfigModuleAttribute>(inherit: true) is { ModuleId.Length: > 0 } typeAttr)
+            {
+                activeIds.Add(typeAttr.ModuleId);
+                if (!boardAssemblies.Contains(type.Assembly))
+                    assemblyModuleMap.TryAdd(type.Assembly, typeAttr.ModuleId);
+                return;
+            }
+
+            if (!allowAssemblyFallback || boardAssemblies.Contains(type.Assembly))
+                return;
+
+            if (assemblyModuleMap.TryGetValue(type.Assembly, out string? mappedModuleId))
+            {
+                activeIds.Add(mappedModuleId);
+                return;
+            }
+
+            string? asmName = type.Assembly.GetName().Name;
+            if (string.IsNullOrWhiteSpace(asmName) || SdkAssemblyLoadContext.IsHostOrCoreAssemblyName(asmName))
+                return;
+
+            if (asmName.EndsWith(".soc", StringComparison.OrdinalIgnoreCase))
+                asmName = asmName[..^4];
+            else if (asmName.EndsWith(".device", StringComparison.OrdinalIgnoreCase))
+                asmName = asmName[..^7];
+
+            if (asmName.Length > 0)
+                activeIds.Add(asmName);
+        }
+
+        void VisitDevice(IDeviceNode? node)
+        {
+            if (node is null || !visitedDevices.Add(node))
+                return;
+
+            RecordObject(node, allowAssemblyFallback: true);
+
+            try
+            {
+                if (node.Driver?.ModuleId is { Length: > 0 } drvModId)
+                    activeIds.Add(drvModId.Trim());
+            }
+            catch
+            {
+                // Ignore malformed Driver getter; validation pipeline reports diagnostics.
+            }
+
+            if (node is IHasChildDevices container)
+            {
+                try
+                {
+                    if (container.ChildDevices is { } children)
+                    {
+                        foreach (var child in children)
+                            VisitDevice(child);
+                    }
+                }
+                catch
+                {
+                    // Ignore malformed ChildDevices getter so sibling devices still get collected.
+                }
+            }
+
+            if (node is IBindableDeviceNode bindable)
+            {
+                try
+                {
+                    if (bindable.DeclaredReferences is { } refs)
+                    {
+                        foreach (var refDev in refs)
+                            VisitDevice(refDev);
+                    }
+                }
+                catch
+                {
+                    // Ignore malformed DeclaredReferences getter so sibling devices still get collected.
+                }
+            }
+        }
+
+        void VisitModule(IModuleNode? mod)
+        {
+            if (mod is null || !visitedModules.Add(mod))
+                return;
+
+            RecordObject(mod, allowAssemblyFallback: true);
+
+            if (mod is IKernelModuleNode kernel)
+            {
+                try
+                {
+                    RecordObject(kernel.Chip, allowAssemblyFallback: true);
+                }
+                catch
+                {
+                    // Ignore malformed Kernel.Chip getter.
+                }
+            }
+            else if (mod is IServiceModuleNode svc)
+            {
+                try
+                {
+                    VisitModule(svc.Kernel);
+                }
+                catch
+                {
+                    // Ignore malformed Service.Kernel getter.
+                }
+
+                try
+                {
+                    if (svc.ReferencedDevices is { } refDevs)
+                    {
+                        foreach (var refDev in refDevs)
+                            VisitDevice(refDev);
+                    }
+                }
+                catch
+                {
+                    // Ignore malformed ReferencedDevices getter.
+                }
+            }
+        }
+
+        void VisitBoard(BoardDefinition currentBoard)
+        {
+            if (!visitedBoards.Add(currentBoard))
+                return;
+
+            RecordObject(currentBoard, allowAssemblyFallback: false);
+
+            try
+            {
+                RecordObject(currentBoard.Chip, allowAssemblyFallback: true);
+            }
+            catch
+            {
+                // Ignore malformed Chip getter; validation pipeline reports diagnostics.
+            }
+
+            try
+            {
+                if (currentBoard.GetDeclaredDevices() is { } devices)
+                {
+                    foreach (var dev in devices)
+                        VisitDevice(dev);
+                }
+            }
+            catch
+            {
+                // Ignore malformed Devices getter; validation pipeline reports diagnostics.
+            }
+
+            try
+            {
+                if (currentBoard.GetDeclaredModules() is { } modules)
+                {
+                    foreach (var mod in modules)
+                        VisitModule(mod);
+                }
+            }
+            catch
+            {
+                // Ignore malformed Modules getter; validation pipeline reports diagnostics.
+            }
+
+            try
+            {
+                if (currentBoard.Firmware?.AlsoSupport is { } alsoSupport)
+                {
+                    foreach (var sup in alsoSupport)
+                    {
+                        if (sup?.Driver is { } drv)
+                        {
+                            if (!string.IsNullOrWhiteSpace(drv.ModuleId))
+                                activeIds.Add(drv.ModuleId.Trim());
+                            RecordObject(drv, allowAssemblyFallback: true);
+                        }
+                    }
+                }
+            }
+            catch
+            {
+                // Ignore malformed Firmware.AlsoSupport getter; validation pipeline reports diagnostics.
+            }
+        }
+
+        VisitBoard(board);
+        if (derivedBoards is not null)
+        {
+            foreach (var derived in derivedBoards)
+            {
+                if (derived is not null)
+                    VisitBoard(derived);
+            }
+        }
+
+        return activeIds.OrderBy(static id => id, StringComparer.Ordinal).ToArray();
     }
 
     private static BoardDefinition InstantiateBoard(Type boardType, string sourceFile, string boardRoot)
@@ -539,8 +828,6 @@ public static class BoardTreeLoader
     private static IReadOnlyList<LoadedDeviceAssembly> LoadDependentDeviceAssemblies(
         string boardManifest,
         string socManifest,
-        JsonElement boardJson,
-        JsonElement socJson,
         IReadOnlyList<string>? extraModuleManifests,
         List<(string LogicalPrefix, string DirectoryPath)> selectedModuleRoots)
     {
@@ -552,54 +839,6 @@ public static class BoardTreeLoader
             {
                 if (!string.IsNullOrWhiteSpace(m) && File.Exists(m))
                     candidateManifests.Add(Path.GetFullPath(m));
-            }
-        }
-        else if (boardJson.TryGetProperty("depends", out var deps) && deps.ValueKind == JsonValueKind.Array && deps.GetArrayLength() > 1)
-        {
-            var neededIds = new HashSet<string>(StringComparer.Ordinal);
-            string? socId = TryGetNonEmptyString(socJson, "id");
-            foreach (var dep in deps.EnumerateArray())
-            {
-                if (dep.ValueKind == JsonValueKind.String && dep.GetString() is { Length: > 0 } raw)
-                {
-                    string depId = ParseDependencyId(raw);
-                    if (depId != socId)
-                        neededIds.Add(depId);
-                }
-            }
-
-            if (neededIds.Count > 0)
-            {
-                var searchRoots = new List<string>();
-                string? socModulesParent = TryResolveModulesRoot(socManifest);
-                if (socModulesParent != null && Directory.Exists(socModulesParent))
-                {
-                    searchRoots.Add(socModulesParent);
-                }
-                else if (NuttXSidecarProvider.TryResolveDefaultRepoRoot() is { } repoRoot)
-                {
-                    string defaultModulesDir = Path.Combine(repoRoot, "modules");
-                    if (Directory.Exists(defaultModulesDir))
-                        searchRoots.Add(defaultModulesDir);
-                }
-
-                foreach (string root in searchRoots)
-                {
-                    foreach (string mf in CollectFiles(root, "module.json"))
-                    {
-                        try
-                        {
-                            using var doc = JsonDocument.Parse(File.ReadAllBytes(mf));
-                            if (TryGetNonEmptyString(doc.RootElement, "id") is { } id && neededIds.Remove(id))
-                            {
-                                candidateManifests.Add(Path.GetFullPath(mf));
-                            }
-                        }
-                        catch { }
-                    }
-                    if (neededIds.Count == 0)
-                        break;
-                }
             }
         }
 
@@ -948,27 +1187,6 @@ public static class BoardTreeLoader
 
         string typePart = string.Join("+", nested);
         return nsParts.Count > 0 ? $"{string.Join(".", nsParts)}.{typePart}" : typePart;
-    }
-
-    private static string? TryResolveModulesRoot(string manifestPath)
-    {
-        if (string.IsNullOrWhiteSpace(manifestPath))
-            return null;
-
-        for (DirectoryInfo? cur = Directory.GetParent(Path.GetFullPath(manifestPath)); cur != null; cur = cur.Parent)
-        {
-            if (File.Exists(Path.Combine(cur.FullName, "csconfig-package.json")) && cur.Parent != null)
-                return cur.Parent.FullName;
-
-            if (string.Equals(cur.Name, "modules", StringComparison.OrdinalIgnoreCase))
-                return cur.FullName;
-
-            string candidateModules = Path.Combine(cur.FullName, "modules");
-            if (Directory.Exists(candidateModules) && File.Exists(Path.Combine(cur.FullName, "nuttx", "CSConfig.cs")))
-                return candidateModules;
-        }
-
-        return null;
     }
 
     private static bool IsAlwaysPrunedDirName(string name) =>

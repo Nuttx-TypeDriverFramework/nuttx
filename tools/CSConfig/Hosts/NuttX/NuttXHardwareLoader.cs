@@ -59,7 +59,7 @@ public sealed class NuttXHardwareLoader : IHardwareLoader
             : new NuttXLoadedHardware(
                 profile,
                 ws.Profile,
-                NuttXSidecarProvider.DiscoverPromptlessDriverSymbols(null, ws.GetModuleSidecarRoots()));
+                NuttXSidecarProvider.DiscoverPromptlessDriverSymbols(null, ws.GetModuleSidecarRoots(profile)));
     }
 
     private static string? TryResolveTypedDriversDir(IEnumerable<string?> hintPaths)

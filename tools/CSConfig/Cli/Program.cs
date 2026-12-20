@@ -60,10 +60,11 @@ internal static class Program
             var workspaceOpt = new Option<string>("--workspace", "-w") { Description = "Workspace build directory to initialize.", Required = true };
             var inputsOpt = new Option<string>("--inputs") { Description = "Resolved package inputs JSON file path.", Required = true };
             var resetOpt = new Option<bool>("--reset-on-profile-change", "--reset-on-board-change") { Description = "Reset workspace artifacts if previously configured for a different profile." };
+            var boardDllOpt = new Option<string?>("--board-dll") { Description = "Pre-compiled customer board DeviceTree assembly (.dll); skips Roslyn source compilation and activates only instantiated modules." };
 
             var cmd = new Command("configure-selected", "Initialize a CSConfig workspace from resolved inputs.")
             {
-                workspaceOpt, inputsOpt, resetOpt
+                workspaceOpt, inputsOpt, resetOpt, boardDllOpt
             };
             cmd.SetAction(RunSafely(parseResult =>
             {
@@ -71,7 +72,8 @@ internal static class Program
                 var session = host.Workspace.ConfigureSelected(
                     parseResult.GetValue(workspaceOpt)!,
                     parseResult.GetValue(inputsOpt)!,
-                    parseResult.GetValue(resetOpt));
+                    parseResult.GetValue(resetOpt),
+                    parseResult.GetValue(boardDllOpt));
                 Console.WriteLine($"CSConfig {session.Profile} in {session.WorkspaceDirectory}");
             }));
             rootCommand.Add(cmd);
@@ -453,10 +455,13 @@ internal static class Program
 
         // 10. compile-dtb
         {
-            var sourceOpt = new Option<string>("--source", "-s")
+            var sourceOpt = new Option<string?>("--source", "-s")
             {
-                Description = "C# BoardDefinition (early-boot) or OverlayDefinition (when --base-board is set) source file.",
-                Required = true
+                Description = "C# BoardDefinition (early-boot) or OverlayDefinition (when --base-board is set) source file."
+            };
+            var boardDllOpt = new Option<string?>("--board-dll")
+            {
+                Description = "Pre-compiled BoardDefinition assembly (.dll) to compile directly to a standard FDT .dtb without Roslyn compilation."
             };
             var baseBoardOpt = new Option<string?>("--base-board")
             {
@@ -483,35 +488,62 @@ internal static class Program
 
             var cmd = new Command(
                 "compile-dtb",
-                "Compile a standalone early-boot board DTB or an incremental runtime overlay DTB against published Board-SDK DLLs.")
+                "Compile a standalone early-boot board DTB (from C# source or pre-compiled board DLL) or an incremental runtime overlay DTB against published Board-SDK DLLs.")
             {
-                sourceOpt, baseBoardOpt, sdkOpt, refOpt, outputOpt, emitBoardDllOpt
+                sourceOpt, boardDllOpt, baseBoardOpt, sdkOpt, refOpt, outputOpt, emitBoardDllOpt
             };
             cmd.SetAction(RunSafely(parseResult =>
             {
-                string source = parseResult.GetValue(sourceOpt)!;
+                string? source = parseResult.GetValue(sourceOpt);
+                string? boardDll = parseResult.GetValue(boardDllOpt);
                 string? baseBoard = parseResult.GetValue(baseBoardOpt);
                 string? sdkDir = parseResult.GetValue(sdkOpt);
                 string[] refs = parseResult.GetValue(refOpt) ?? [];
                 string output = parseResult.GetValue(outputOpt)!;
                 string? emitBoardDll = parseResult.GetValue(emitBoardDllOpt);
 
-                if (!string.IsNullOrWhiteSpace(baseBoard) && !string.IsNullOrWhiteSpace(emitBoardDll))
+                bool hasSource = !string.IsNullOrWhiteSpace(source);
+                bool hasBoardDll = !string.IsNullOrWhiteSpace(boardDll);
+                if (hasSource == hasBoardDll)
                 {
                     throw new ArgumentException(
-                        "Options '--base-board' and '--emit-board-dll' cannot be combined; overlay mode compiles an OverlayDefinition, not a base BoardDefinition.");
+                        "Specify exactly one of '--source' or '--board-dll'.");
                 }
 
                 IHostAdapter? host = TryHost(parseResult);
                 IDtbCompilePolicy? policy = host?.FirmwareGenerator.CreateDtbCompilePolicy();
-                var result = StandaloneDtbCompiler.Compile(new DtbCompileRequest(
-                    SourcePath: source,
-                    OutputDtbPath: output,
-                    BaseBoardDllPath: baseBoard,
-                    SdkDirectory: sdkDir,
-                    ExtraReferenceDlls: refs,
-                    EmitBoardDllPath: emitBoardDll,
-                    Policy: policy));
+
+                DtbCompileResult result;
+                if (hasBoardDll)
+                {
+                    if (!string.IsNullOrWhiteSpace(baseBoard) ||
+                        !string.IsNullOrWhiteSpace(emitBoardDll) ||
+                        !string.IsNullOrWhiteSpace(sdkDir) ||
+                        refs.Length > 0)
+                    {
+                        throw new ArgumentException(
+                            "Option '--board-dll' cannot be combined with '--base-board', '--emit-board-dll', '--sdk', or '--ref'.");
+                    }
+
+                    result = StandaloneDtbCompiler.CompileFromBoardAssembly(boardDll!, output, policy);
+                }
+                else
+                {
+                    if (!string.IsNullOrWhiteSpace(baseBoard) && !string.IsNullOrWhiteSpace(emitBoardDll))
+                    {
+                        throw new ArgumentException(
+                            "Options '--base-board' and '--emit-board-dll' cannot be combined; overlay mode compiles an OverlayDefinition, not a base BoardDefinition.");
+                    }
+
+                    result = StandaloneDtbCompiler.Compile(new DtbCompileRequest(
+                        SourcePath: source!,
+                        OutputDtbPath: output,
+                        BaseBoardDllPath: baseBoard,
+                        SdkDirectory: sdkDir,
+                        ExtraReferenceDlls: refs,
+                        EmitBoardDllPath: emitBoardDll,
+                        Policy: policy));
+                }
 
                 string modeLabel = result.IsOverlay ? "overlay" : "board";
                 Console.WriteLine($"Compiled {modeLabel} DTB ({result.DtbBytes.Length} bytes) -> {result.OutputDtbPath}");

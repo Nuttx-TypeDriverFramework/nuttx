@@ -1,5 +1,7 @@
 using System.Collections.Concurrent;
 using System.Reflection;
+using System.Reflection.Metadata;
+using System.Reflection.PortableExecutable;
 using System.Runtime.CompilerServices;
 using System.Runtime.Loader;
 using System.Security.Cryptography;
@@ -55,16 +57,25 @@ public sealed class SdkAssemblyLoadContext : AssemblyLoadContext
 
     private static readonly ConcurrentDictionary<CacheKey, (SdkAssemblyLoadContext Alc, Assembly Assembly)> CachedSingle = new();
     private readonly AssemblyLoadContext parentHostAlc;
+    private readonly AssemblyDependencyResolver? dependencyResolver;
+    private readonly string? probeDirectory;
     private readonly ConcurrentDictionary<string, Assembly> pinnedBySimpleName = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, Assembly> loadedExtraByHash = new(StringComparer.Ordinal);
 
     private SdkAssemblyLoadContext(
         string name,
         AssemblyLoadContext parentHostAlc,
-        IEnumerable<Assembly>? pinnedAssemblies = null)
+        IEnumerable<Assembly>? pinnedAssemblies = null,
+        string? componentAssemblyPath = null)
         : base(name, isCollectible: false)
     {
         this.parentHostAlc = parentHostAlc ?? Default;
+        if (!string.IsNullOrWhiteSpace(componentAssemblyPath))
+        {
+            string fullComponentPath = Path.GetFullPath(componentAssemblyPath);
+            dependencyResolver = new AssemblyDependencyResolver(fullComponentPath);
+            probeDirectory = Path.GetDirectoryName(fullComponentPath);
+        }
         if (pinnedAssemblies is not null)
         {
             foreach (var asm in pinnedAssemblies)
@@ -127,28 +138,74 @@ public sealed class SdkAssemblyLoadContext : AssemblyLoadContext
         if (pinnedBySimpleName.TryGetValue(simpleName, out var pinned))
             return pinned;
 
+        if (dependencyResolver is not null)
+        {
+            if (IsRuntimeCoreAssembly(simpleName))
+                return null;
+
+            // Unify already-loaded host/shared contract assemblies (e.g. CSConfig.Hardware, CSConfig.NuttX)
+            // with the parent ALC so BoardDefinition / IChip / IDeviceNode type identities match.
+            if (TryResolveFromParentHost(assemblyName, simpleName, includeDefaultLoadedScan: true) is { } hostAsm)
+                return hostAsm;
+
+            if (dependencyResolver.ResolveAssemblyToPath(assemblyName) is { Length: > 0 } resolvedPath &&
+                File.Exists(resolvedPath))
+            {
+                return LoadFromPathWithoutLock(resolvedPath);
+            }
+
+            if (!string.IsNullOrWhiteSpace(probeDirectory))
+            {
+                string siblingPath = Path.Combine(probeDirectory, simpleName + ".dll");
+                if (File.Exists(siblingPath))
+                    return LoadFromPathWithoutLock(siblingPath);
+            }
+
+            return null;
+        }
+
         if (!ReferenceEquals(parentHostAlc, Default))
+        {
+            return TryResolveFromParentHost(assemblyName, simpleName, includeDefaultLoadedScan: false);
+        }
+
+        return null;
+    }
+
+    private Assembly? TryResolveFromParentHost(
+        AssemblyName assemblyName,
+        string simpleName,
+        bool includeDefaultLoadedScan)
+    {
+        if (includeDefaultLoadedScan || !ReferenceEquals(parentHostAlc, Default))
         {
             foreach (var loaded in parentHostAlc.Assemblies)
             {
                 if (string.Equals(loaded.GetName().Name, simpleName, StringComparison.OrdinalIgnoreCase))
                     return loaded;
             }
+        }
 
-            if (!IsRuntimeCoreAssembly(simpleName))
+        if (!ReferenceEquals(parentHostAlc, Default) && !IsRuntimeCoreAssembly(simpleName))
+        {
+            try
             {
-                try
-                {
-                    return parentHostAlc.LoadFromAssemblyName(assemblyName);
-                }
-                catch (Exception ex) when (ex is FileNotFoundException or FileLoadException or BadImageFormatException or IOException)
-                {
-                    // Fall through to Default ALC.
-                }
+                return parentHostAlc.LoadFromAssemblyName(assemblyName);
+            }
+            catch (Exception ex) when (ex is FileNotFoundException or FileLoadException or BadImageFormatException or IOException)
+            {
+                // Fall through to component dependency resolver / Default ALC.
             }
         }
 
         return null;
+    }
+
+    private Assembly LoadFromPathWithoutLock(string path)
+    {
+        byte[] bytes = File.ReadAllBytes(path);
+        using var ms = new MemoryStream(bytes, writable: false);
+        return LoadFromStream(ms);
     }
 
     private static bool IsRuntimeCoreAssembly(string simpleName) =>
@@ -156,6 +213,89 @@ public sealed class SdkAssemblyLoadContext : AssemblyLoadContext
         simpleName.StartsWith("System.", StringComparison.OrdinalIgnoreCase) ||
         string.Equals(simpleName, "mscorlib", StringComparison.OrdinalIgnoreCase) ||
         string.Equals(simpleName, "netstandard", StringComparison.OrdinalIgnoreCase);
+
+    public static bool IsHostOrCoreAssemblyName(string simpleName) =>
+        IsRuntimeCoreAssembly(simpleName) ||
+        simpleName.StartsWith("Microsoft.", StringComparison.OrdinalIgnoreCase) ||
+        simpleName.StartsWith("CSConfig.", StringComparison.OrdinalIgnoreCase) ||
+        string.Equals(simpleName, "CSConfig", StringComparison.OrdinalIgnoreCase);
+
+    private static IReadOnlyList<string> CollectDependencyDllHashes(string fullBoardDllPath, byte[] boardBytes)
+    {
+        var pathCmp = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+        string? boardDir = Path.GetDirectoryName(fullBoardDllPath);
+        var resolver = new AssemblyDependencyResolver(fullBoardDllPath);
+        var seen = new HashSet<string>(pathCmp) { fullBoardDllPath };
+        var queue = new Queue<string>();
+        var hashes = new List<(string Path, string Hash)>();
+
+        void TryEnqueuePath(string? candidate)
+        {
+            if (string.IsNullOrWhiteSpace(candidate) || !File.Exists(candidate))
+                return;
+            string full = Path.GetFullPath(candidate);
+            string simple = Path.GetFileNameWithoutExtension(full);
+            if (IsHostOrCoreAssemblyName(simple))
+                return;
+            if (seen.Add(full))
+                queue.Enqueue(full);
+        }
+
+        void ScanPeReferences(byte[] peBytes)
+        {
+            try
+            {
+                using var ms = new MemoryStream(peBytes, writable: false);
+                using var pe = new PEReader(ms);
+                if (!pe.HasMetadata)
+                    return;
+                var reader = pe.GetMetadataReader();
+                foreach (var handle in reader.AssemblyReferences)
+                {
+                    var asmRef = reader.GetAssemblyReference(handle);
+                    string refName = reader.GetString(asmRef.Name);
+                    if (string.IsNullOrWhiteSpace(refName) || IsHostOrCoreAssemblyName(refName))
+                        continue;
+
+                    string? resolved = resolver.ResolveAssemblyToPath(new AssemblyName(refName));
+                    if (!string.IsNullOrWhiteSpace(resolved) && File.Exists(resolved))
+                    {
+                        TryEnqueuePath(resolved);
+                    }
+                    else if (!string.IsNullOrWhiteSpace(boardDir))
+                    {
+                        TryEnqueuePath(Path.Combine(boardDir, refName + ".dll"));
+                    }
+                }
+            }
+            catch (Exception ex) when (ex is BadImageFormatException or InvalidOperationException or IOException)
+            {
+                // Ignore non-managed or unreadable PE binaries.
+            }
+        }
+
+        ScanPeReferences(boardBytes);
+
+        if (!string.IsNullOrWhiteSpace(boardDir) && Directory.Exists(boardDir))
+        {
+            foreach (string sibling in Directory.EnumerateFiles(boardDir, "*.dll", SearchOption.TopDirectoryOnly))
+                TryEnqueuePath(sibling);
+        }
+
+        while (queue.Count > 0)
+        {
+            string depPath = queue.Dequeue();
+            byte[] depBytes = File.ReadAllBytes(depPath);
+            hashes.Add((depPath, ComputeBytesHash(depBytes)));
+            ScanPeReferences(depBytes);
+        }
+
+        hashes.Sort((a, b) => pathCmp.Compare(a.Path, b.Path));
+        var parts = new string[hashes.Count];
+        for (int i = 0; i < hashes.Count; i++)
+            parts[i] = $"{hashes[i].Path}={hashes[i].Hash}";
+        return parts;
+    }
 
     public static string ComputeBytesHash(ReadOnlySpan<byte> bytes) =>
         Convert.ToHexStringLower(SHA256.HashData(bytes));
@@ -233,6 +373,40 @@ public sealed class SdkAssemblyLoadContext : AssemblyLoadContext
         {
             var alc = new SdkAssemblyLoadContext($"BoardAlc-{boardHash[..Math.Min(12, boardHash.Length)]}", k.ParentHostAlc, pinned);
             var asm = alc.LoadFromAssemblyPath(fullPath);
+            alc.PinAssembly(asm);
+            return (alc, asm);
+        });
+        return (entry.Assembly, entry.Alc);
+    }
+
+    public static (Assembly BoardAssembly, SdkAssemblyLoadContext BoardAlc) LoadBoardProjectAssembly(
+        AssemblyLoadContext parentHostAlc,
+        string boardDllPath)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(boardDllPath);
+        string fullPath = Path.GetFullPath(boardDllPath);
+        if (!File.Exists(fullPath))
+            throw new FileNotFoundException($"Board assembly not found: {fullPath}", fullPath);
+
+        byte[] boardBytes = File.ReadAllBytes(fullPath);
+        string dllHash = ComputeBytesHash(boardBytes);
+        string depsPath = Path.ChangeExtension(fullPath, ".deps.json");
+        string depsHash = File.Exists(depsPath) ? ComputeBytesHash(File.ReadAllBytes(depsPath)) : string.Empty;
+        IReadOnlyList<string> depHashes = CollectDependencyDllHashes(fullPath, boardBytes);
+        var hashParts = new List<string>(3 + depHashes.Count) { fullPath, dllHash, depsHash };
+        hashParts.AddRange(depHashes);
+        string compositeHash = ComputeCompositeHash("board-project-dll", hashParts);
+
+        var key = new CacheKey(parentHostAlc ?? Default, "board-project", compositeHash);
+        var entry = CachedSingle.GetOrAdd(key, k =>
+        {
+            var alc = new SdkAssemblyLoadContext(
+                $"BoardProjAlc-{compositeHash[..Math.Min(12, compositeHash.Length)]}",
+                k.ParentHostAlc,
+                pinnedAssemblies: null,
+                componentAssemblyPath: fullPath);
+            using var ms = new MemoryStream(boardBytes, writable: false);
+            var asm = alc.LoadFromStream(ms);
             alc.PinAssembly(asm);
             return (alc, asm);
         });

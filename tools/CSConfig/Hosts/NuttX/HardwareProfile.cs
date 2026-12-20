@@ -62,6 +62,8 @@ public sealed class HardwareProfile
     public IReadOnlyDictionary<string, NuttXConfigSymbol> ConfigSymbols { get; }
     public IReadOnlyList<ConfigRequirement> ConfigRequirements { get; }
     internal IReadOnlyList<string> ExtraFirmwareSymbols { get; }
+    public IReadOnlyList<string> ActiveModules { get; }
+    public bool HasDeclaredModules { get; }
     internal IReadOnlyList<(string LogicalPrefix, string DirectoryPath)> SelectedModuleRoots { get; }
     public IReadOnlyList<SdkAssemblyArtifact> SdkAssemblies { get; }
     public IReadOnlyList<ValidationDiagnostic> Warnings { get; }
@@ -93,6 +95,8 @@ public sealed class HardwareProfile
         IReadOnlyDictionary<string, NuttXConfigSymbol> configSymbols,
         IReadOnlyList<ConfigRequirement> configRequirements,
         IReadOnlyList<string> extraFirmwareSymbols,
+        IReadOnlyList<string> activeModules,
+        bool hasDeclaredModules,
         IReadOnlyList<(string LogicalPrefix, string DirectoryPath)> selectedModuleRoots,
         IReadOnlyList<SdkAssemblyArtifact> sdkAssemblies,
         IReadOnlyList<ValidationDiagnostic> warnings,
@@ -108,6 +112,8 @@ public sealed class HardwareProfile
         ConfigSymbols = configSymbols;
         ConfigRequirements = configRequirements;
         ExtraFirmwareSymbols = extraFirmwareSymbols;
+        ActiveModules = activeModules;
+        HasDeclaredModules = hasDeclaredModules;
         SelectedModuleRoots = selectedModuleRoots;
         SdkAssemblies = sdkAssemblies;
         Warnings = warnings;
@@ -630,6 +636,13 @@ public sealed class HardwareProfile
             ctx.ThrowIfErrors();
         }
 
+        var activeModules = BoardTreeLoader.CollectActiveModuleIds(
+            mainBoard,
+            loadedDerived.Select(static d => d.Board));
+        bool hasDeclaredModules =
+            (mainBoard.GetDeclaredModules()?.Count ?? 0) > 0 ||
+            loadedDerived.Any(static d => (d.Board.GetDeclaredModules()?.Count ?? 0) > 0);
+
         return new HardwareProfile(
             mainBoard,
             mainPlatform,
@@ -640,6 +653,8 @@ public sealed class HardwareProfile
             symbols,
             requirements,
             extraFirmwareSymbols,
+            activeModules,
+            hasDeclaredModules,
             selectedModuleRoots ?? [],
             sdkAssemblies ?? [],
             ctx.Warnings,
@@ -738,6 +753,12 @@ public sealed class HardwareProfile
         foreach (var req in ConfigRequirements)
         {
             AppendText(sha, $"req:{req.Symbol}:{req.DefaultValue}:{req.Required}");
+        }
+
+        AppendText(sha, $"has-declared-modules:{HasDeclaredModules}");
+        foreach (string modId in ActiveModules)
+        {
+            AppendText(sha, $"active-mod:{modId}");
         }
 
         foreach (var derived in DerivedBoards)

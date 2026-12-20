@@ -28,7 +28,8 @@ public sealed record DriverRef(
     ulong SupportedMasterMask = 0UL,
     bool SupportsPoll = true,
     bool SupportsIrq = true,
-    bool SupportsDma = true)
+    bool SupportsDma = true,
+    string? ModuleId = null)
 {
     public CType ConfigType => new($"{Symbol}_config_t", Header);
 

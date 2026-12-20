@@ -1251,7 +1251,7 @@ ConvertedConfig LoadSyntheticTuningVisibility(IHardwareFacts facts) => Converted
     }
 }
 
-// [Macro U6-F1] Zero baked CSConfig.RepoRoot metadata & non-throwing relocated project script resolution.
+// [Macro U6-F1] Zero baked CSConfig.RepoRoot metadata.
 {
     var repoRootAttrs = typeof(ConfigWorkspace).Assembly
         .GetCustomAttributes(typeof(AssemblyMetadataAttribute), inherit: false)
@@ -1260,28 +1260,6 @@ ConvertedConfig LoadSyntheticTuningVisibility(IHardwareFacts facts) => Converted
         .ToArray();
     Check(repoRootAttrs.Length == 0,
         $"U6-F1: CSConfig.NuttX assembly must not bake CSConfig.RepoRoot metadata (found {repoRootAttrs.Length}).");
-
-    var resolveScriptMethod = typeof(ConfigWorkspace).GetMethod(
-        "ResolveProjectInitScript",
-        BindingFlags.Static | BindingFlags.NonPublic)
-        ?? throw new InvalidDataException("U6-F1: Missing ConfigWorkspace.ResolveProjectInitScript method.");
-
-    string savedCwd = Directory.GetCurrentDirectory();
-    var isolatedCwd = Directory.CreateTempSubdirectory("csconfig-u6f1-cwd-");
-    try
-    {
-        Directory.SetCurrentDirectory(isolatedCwd.FullName);
-        string resolvedScript = (string)(resolveScriptMethod.Invoke(null, null)
-            ?? throw new InvalidDataException("U6-F1: ResolveProjectInitScript returned null."));
-        Check(File.Exists(resolvedScript) &&
-              string.Equals(Path.GetFileName(resolvedScript), "project.py", StringComparison.OrdinalIgnoreCase),
-            $"U6-F1: ResolveProjectInitScript from isolated temp cwd returned invalid script '{resolvedScript}'.");
-    }
-    finally
-    {
-        Directory.SetCurrentDirectory(savedCwd);
-        TryDeleteDirectory(isolatedCwd.FullName);
-    }
 }
 
 // [Macro U6-F3] SidecarCompiler.LoadModulesFromDllPath must verify SHA-256 of immutableCacheDllPath

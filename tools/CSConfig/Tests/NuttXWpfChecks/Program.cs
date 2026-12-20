@@ -22,6 +22,11 @@ internal static class Program
     {
         _ = new Application { ShutdownMode = ShutdownMode.OnExplicitShutdown };
         SynchronizationContext.SetSynchronizationContext(new DispatcherSynchronizationContext());
+        if (args is ["--board-dll-check"])
+        {
+            BoardAssemblyChecks.Run(ResolveCliDll());
+            return 0;
+        }
         if (args is ["--workspace-check", var a, var b, var captures])
         {
             WorkspaceChecks.Run(a, b, captures);
@@ -532,6 +537,7 @@ internal static class Program
         sourceLines(hostChoice, "choice", ".Choice<HostPlatform>(");
         snap("wpf-sidecar-choice");
         exported("#define CONFIG_HOST_MACOS 1", "#define CONFIG_LIBDSP_PRECISION 2");
+        BoardAssemblyChecks.Run(ResolveCliDll());
         Console.WriteLine("NuttXWpfChecks passed.");
         window.Hide();
     }

@@ -55,7 +55,7 @@ public interface IWorkspaceSession
 public interface IWorkspaceService
 {
     IWorkspaceSession Open(string workspaceDirectory);
-    IWorkspaceSession ConfigureSelected(string workspaceDirectory, string inputsJsonPath, bool resetOnProfileChange = false);
+    IWorkspaceSession ConfigureSelected(string workspaceDirectory, string inputsJsonPath, bool resetOnProfileChange = false, string? boardDllPath = null);
     IWorkspaceSession OpenForUserFile(string userConfigPath);
     ConvertedConfig LoadCatalog(string? sourceRoot = null, string? baselinePath = null);
     IDisposable LockPublication(string workspaceDirectory);

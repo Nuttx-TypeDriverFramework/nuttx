@@ -349,6 +349,7 @@ public sealed class BoardPlatform : IPlatform
         IDeviceNode[]? devices = null;
         var origToBound = new Dictionary<IDeviceNode, IDeviceNode>(ReferenceEqualityComparer.Instance);
         var devicesSrc = new SourceRef(effectiveSourceFile, nameof(BoardDefinition.Devices));
+
         try
         {
             var rawDevices = board.GetDeclaredDevices();
@@ -367,6 +368,9 @@ public sealed class BoardPlatform : IPlatform
             HardwareDiagnostics.NormalizeDiagnosticException(ex, devicesSrc, sourceRootDirectory, ctx);
             hasFatalError = true;
         }
+
+        if (!ValidateDeclaredModules(board, boardName, chip, declaredDevices, effectiveSourceFile, sourceRootDirectory, ctx))
+            hasFatalError = true;
 
         if (declaredDevices is not null && chip is not null)
         {
@@ -1338,5 +1342,192 @@ public sealed class BoardPlatform : IPlatform
             errors.Add($"Total memory windows ({validated.Count}) exceed sanity limit (256).");
 
         return validated;
+    }
+
+    private static bool ValidateDeclaredModules(
+        BoardDefinition board,
+        string boardName,
+        IChip? boardChip,
+        IReadOnlyList<IDeviceNode>? declaredDevices,
+        string effectiveSourceFile,
+        string? sourceRootDirectory,
+        ValidationContext ctx)
+    {
+        int errorsBefore = ctx.Errors.Count;
+        string displayBoardName = string.IsNullOrWhiteSpace(boardName) ? board.GetType().Name : boardName;
+        var modulesSrc = new SourceRef(effectiveSourceFile, nameof(BoardDefinition.Modules));
+        IReadOnlyList<IModuleNode>? modules;
+        try
+        {
+            var rawModules = board.GetDeclaredModules();
+            if (rawModules is null)
+            {
+                ctx.Error(modulesSrc, "OSCFG_TOPOLOGY", "BoardDefinition.Modules must not be null.");
+                return false;
+            }
+            modules = rawModules;
+        }
+        catch (Exception ex) when (ex is InvalidDataException or KeyNotFoundException or ArgumentException or TargetInvocationException or TypeInitializationException)
+        {
+            HardwareDiagnostics.NormalizeDiagnosticException(ex, modulesSrc, sourceRootDirectory, ctx);
+            return false;
+        }
+
+        if (modules.Count == 0)
+            return true;
+
+        HashSet<IDeviceNode>? boardDeviceSet = null;
+        if (declaredDevices is not null)
+        {
+            boardDeviceSet = new HashSet<IDeviceNode>(ReferenceEqualityComparer.Instance);
+            void CollectBoardDevice(IDeviceNode? node)
+            {
+                if (node is null || !boardDeviceSet.Add(node))
+                    return;
+                if (node is IHasChildDevices container)
+                {
+                    try
+                    {
+                        if (container.ChildDevices is { } children)
+                        {
+                            foreach (var child in children)
+                                CollectBoardDevice(child);
+                        }
+                    }
+                    catch
+                    {
+                        // Malformed ChildDevices will be diagnosed by PlatformGraphBinder.
+                    }
+                }
+            }
+            foreach (var dev in declaredDevices)
+                CollectBoardDevice(dev);
+        }
+
+        var distinctKernels = new HashSet<IKernelModuleNode>(ReferenceEqualityComparer.Instance);
+        var distinctChips = new HashSet<IChip>(ReferenceEqualityComparer.Instance);
+        if (boardChip is not null)
+            distinctChips.Add(boardChip);
+        bool reportedChipMismatch = false;
+
+        foreach (var mod in modules)
+        {
+            if (mod is null)
+            {
+                ctx.Error(modulesSrc, "OSCFG_TOPOLOGY", "BoardDefinition.Modules must not contain null entries.");
+                continue;
+            }
+
+            SourceRef modSrc = mod.Source is { File.Length: > 0 }
+                ? mod.Source.Normalize(sourceRootDirectory)
+                : modulesSrc;
+
+            if (string.IsNullOrWhiteSpace(mod.ModuleId))
+            {
+                ctx.Error(modSrc, "OSCFG_TOPOLOGY",
+                    $"Module node of type '{mod.GetType().Name}' must declare a non-empty ModuleId.");
+            }
+            else if (mod.ModuleId.IndexOfAny([';', '\r', '\n']) >= 0)
+            {
+                ctx.Error(modSrc, "OSCFG_TOPOLOGY",
+                    $"Module node '{mod.ModuleId}' ModuleId must not contain ';', '\\r', or '\\n'.");
+            }
+
+            if (mod is IKernelModuleNode kernelNode)
+            {
+                distinctKernels.Add(kernelNode);
+                if (ValidateKernelChip(kernelNode, boardChip, distinctChips, modSrc, ctx))
+                    reportedChipMismatch = true;
+            }
+            else if (mod is IServiceModuleNode svcNode)
+            {
+                if (svcNode.Kernel is null)
+                {
+                    ctx.Error(modSrc, "OSCFG_TOPOLOGY",
+                        $"Service module '{svcNode.ModuleId}' must bind to a non-null kernel module node.");
+                }
+                else
+                {
+                    distinctKernels.Add(svcNode.Kernel);
+                    if (ValidateKernelChip(svcNode.Kernel, boardChip, distinctChips, modSrc, ctx))
+                        reportedChipMismatch = true;
+                }
+
+                if (boardDeviceSet is not null)
+                {
+                    try
+                    {
+                        var refDevices = svcNode.ReferencedDevices;
+                        if (refDevices is null)
+                        {
+                            ctx.Error(modSrc, "OSCFG_TOPOLOGY",
+                                $"Service module '{svcNode.ModuleId}' ReferencedDevices must not be null.");
+                        }
+                        else
+                        {
+                            foreach (var refDev in refDevices)
+                            {
+                                if (refDev is null)
+                                {
+                                    ctx.Error(modSrc, "OSCFG_TOPOLOGY",
+                                        $"Service module '{svcNode.ModuleId}' ReferencedDevices must not contain null entries.");
+                                }
+                                else if (!boardDeviceSet.Contains(refDev))
+                                {
+                                    ctx.Error(modSrc, "OSCFG_TOPOLOGY",
+                                        $"Service module '{svcNode.ModuleId}' references device '{refDev.Name ?? "<unnamed>"}' which is not declared in board '{displayBoardName}'.Devices.");
+                                }
+                            }
+                        }
+                    }
+                    catch (Exception ex) when (ex is InvalidDataException or KeyNotFoundException or ArgumentException or TargetInvocationException or TypeInitializationException)
+                    {
+                        HardwareDiagnostics.NormalizeDiagnosticException(ex, modSrc, sourceRootDirectory, ctx);
+                    }
+                }
+            }
+        }
+
+        if (distinctKernels.Count > 1)
+        {
+            ctx.Error(modulesSrc, "OSCFG_TOPOLOGY",
+                $"Board '{displayBoardName}' must declare at most one kernel module instance, found {distinctKernels.Count}.");
+        }
+
+        if (distinctChips.Count > 1 && !reportedChipMismatch)
+        {
+            string chipNames = string.Join(", ", distinctChips.Select(static c => c.Name).Distinct(StringComparer.Ordinal));
+            ctx.Error(modulesSrc, "OSCFG_TOPOLOGY",
+                $"Board '{displayBoardName}' must bind all system/service modules to the single board chip instance (found multiple chip instances: {chipNames}).");
+        }
+
+        return ctx.Errors.Count == errorsBefore;
+    }
+
+    private static bool ValidateKernelChip(
+        IKernelModuleNode kernelNode,
+        IChip? boardChip,
+        HashSet<IChip> distinctChips,
+        SourceRef source,
+        ValidationContext ctx)
+    {
+        if (kernelNode.Chip is null)
+        {
+            ctx.Error(source, "OSCFG_TOPOLOGY",
+                $"Kernel module '{kernelNode.ModuleId}' must bind to a non-null chip instance.");
+            return false;
+        }
+
+        if (boardChip is not null &&
+            !ReferenceEquals(kernelNode.Chip, boardChip) &&
+            !string.Equals(kernelNode.Chip.Name, boardChip.Name, StringComparison.Ordinal))
+        {
+            ctx.Error(source, "OSCFG_TOPOLOGY",
+                $"Kernel module '{kernelNode.ModuleId}' chip '{kernelNode.Chip.Name}' does not match board chip '{boardChip.Name}'.");
+            return true;
+        }
+
+        distinctChips.Add(kernelNode.Chip);
+        return false;
     }
 }

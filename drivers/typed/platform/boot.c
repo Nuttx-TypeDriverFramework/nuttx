@@ -12,6 +12,12 @@
 #include <string.h>
 #include <syslog.h>
 
+#if defined(__has_include)
+#  if __has_include(<generated/typed/sdk_versions.h>)
+#    include <generated/typed/sdk_versions.h>
+#  endif
+#endif
+
 #ifdef __NuttX__
 #  include <assert.h>
 #  include <nuttx/board.h>
@@ -86,6 +92,23 @@ static os_typed_wait_queue g_dma_op_waiters;
 static bool g_dma_op_busy;
 static dev_dma_binding *g_dma_bindings;
 static uint32_t g_dma_binding_cap;
+
+#ifdef NUTTX_SDK_COMPILER_VERSION
+static void log_sdk_versions(void)
+{
+  uint32_t i;
+
+  syslog(LOG_INFO, "[TYPED-BOOT] SDK (%s), %u module(s):\n",
+         NUTTX_SDK_COMPILER_VERSION,
+         (unsigned int)NUTTX_SDK_MODULE_VERSION_COUNT);
+  for (i = 0u; i < NUTTX_SDK_MODULE_VERSION_COUNT; i++)
+    {
+      syslog(LOG_INFO, "[TYPED-BOOT]   %s@%s\n",
+             g_nuttx_sdk_versions[i].id,
+             g_nuttx_sdk_versions[i].version);
+    }
+}
+#endif
 
 static void set_overlay_error_locked(const char *msg)
 {
@@ -1952,6 +1975,9 @@ os_result os_platform_boot_late(const uint8_t *partition_blob,
                os_platform_board_name(),
                (unsigned long long)os_platform_system_clock_hz());
       }
+#ifdef NUTTX_SDK_COMPILER_VERSION
+    log_sdk_versions();
+#endif
   }
 
   if (boot_desc->families != NULL)

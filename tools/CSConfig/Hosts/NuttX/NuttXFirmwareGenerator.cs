@@ -136,6 +136,8 @@ public sealed class NuttXFirmwareGenerator : IFirmwareGenerator
             CMakeSet("NUTTX_HARDWARE_FINGERPRINT", bundle.FingerprintHex),
             CMakeSet("NUTTX_HARDWARE_DTB_ADDRESS", string.Create(CultureInfo.InvariantCulture, $"0x{profile.MainBoard.Firmware.Dtb.Address:x8}")),
             CMakeSet("NUTTX_HARDWARE_DTB_SIZE", profile.MainBoard.Firmware.Dtb.Size.ToString(CultureInfo.InvariantCulture)),
+            CMakeSet("NUTTX_HARDWARE_ACTIVE_MODULES", string.Join(";", profile.ActiveModules)),
+            CMakeSet("NUTTX_HARDWARE_HAS_DECLARED_MODULES", profile.HasDeclaredModules ? "ON" : "OFF"),
             CMakeSet("NUTTX_HARDWARE_DERIVED_BOARDS", string.Join(";", profile.DerivedBoards
                 .Select(d => HardwareProfile.SanitizeFileName(d.Platform.BoardName))
                 .OrderBy(s => s, StringComparer.Ordinal)))

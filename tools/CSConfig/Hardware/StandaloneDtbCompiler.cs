@@ -11,6 +11,37 @@ public static class StandaloneDtbCompiler
     private static readonly StringComparer PathComparer =
         OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
 
+    public static DtbCompileResult CompileFromBoardAssembly(
+        string boardDllPath,
+        string outputDtbPath,
+        IDtbCompilePolicy? policy = null)
+    {
+        if (string.IsNullOrWhiteSpace(boardDllPath))
+            throw new ArgumentException("BoardDllPath must not be empty.", nameof(boardDllPath));
+        if (string.IsNullOrWhiteSpace(outputDtbPath))
+            throw new ArgumentException("OutputDtbPath must not be empty.", nameof(outputDtbPath));
+
+        string fullBoardDll = Path.GetFullPath(boardDllPath);
+        if (!File.Exists(fullBoardDll))
+            throw new FileNotFoundException($"Board assembly not found: {fullBoardDll}", fullBoardDll);
+
+        string boardDir = Path.GetDirectoryName(fullBoardDll) ?? Directory.GetCurrentDirectory();
+        string boardFileName = Path.GetFileName(fullBoardDll);
+        string outputFullPath = Path.GetFullPath(outputDtbPath);
+
+        AssemblyLoadContext parentHostAlc = policy?.HostLoadContext ?? AssemblyLoadContext.Default;
+        var (boardAssembly, _) = SdkAssemblyLoadContext.LoadBoardProjectAssembly(parentHostAlc, fullBoardDll);
+
+        return EmitEarlyBootBoardDtb(
+            boardAssembly,
+            boardFileName,
+            boardDir,
+            outputFullPath,
+            emitBoardFullPath: null,
+            boardPeBytes: null,
+            policy);
+    }
+
     public static DtbCompileResult Compile(DtbCompileRequest request)
     {
         ArgumentNullException.ThrowIfNull(request);
@@ -496,6 +527,25 @@ public static class StandaloneDtbCompiler
             compositeBoardHash,
             sdk.AllAssemblies);
 
+        return EmitEarlyBootBoardDtb(
+            boardAssembly,
+            sourceFileName,
+            sourceDir,
+            outputFullPath,
+            emitBoardFullPath,
+            boardPeBytes,
+            policy);
+    }
+
+    private static DtbCompileResult EmitEarlyBootBoardDtb(
+        Assembly boardAssembly,
+        string sourceFileName,
+        string sourceDir,
+        string outputFullPath,
+        string? emitBoardFullPath,
+        byte[]? boardPeBytes,
+        IDtbCompilePolicy? policy)
+    {
         Type mainBoardType = DiscoverSingleMainBoardType(boardAssembly, sourceFileName);
         BoardDefinition board = InstantiateType<BoardDefinition>(mainBoardType, "board definition", sourceFileName, sourceDir);
 
@@ -533,7 +583,7 @@ public static class StandaloneDtbCompiler
         }
 
         WriteFileAtomically(outputFullPath, dtbBytes);
-        if (emitBoardFullPath is not null)
+        if (emitBoardFullPath is not null && boardPeBytes is not null)
             WriteFileAtomically(emitBoardFullPath, boardPeBytes);
 
         return new DtbCompileResult(outputFullPath, dtbBytes, IsOverlay: false, emitBoardFullPath);
@@ -1117,7 +1167,7 @@ public static class StandaloneDtbCompiler
         }
     }
 
-    private static Type[] GetAssemblyTypesOrThrow(Assembly assembly, string sourceLabel, string memberName)
+    public static Type[] GetAssemblyTypesOrThrow(Assembly assembly, string sourceLabel, string memberName)
     {
         try
         {

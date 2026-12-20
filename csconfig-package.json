@@ -1,6 +1,6 @@
 {
-  "id": "NuttX-ICS",
-  "kind": "kernel",
-  "version": "1.0.0",
-  "displayName": "NuttX ICS"
+  "displayName": "NuttX ICS",
+  "modules": [
+    "."
+  ]
 }
