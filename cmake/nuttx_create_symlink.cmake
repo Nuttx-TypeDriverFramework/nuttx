@@ -22,14 +22,28 @@
 
 function(nuttx_create_symlink old new)
   if(IS_DIRECTORY ${old} AND CMAKE_HOST_SYSTEM_NAME MATCHES
-                             "MSYS|CYGWIN|Windows")    # For MSYS, Cygwin, or Windows, copy the directory instead of creating a symlink
+                             "MSYS|CYGWIN|Windows")
     execute_process(
       COMMAND ${CMAKE_COMMAND} -E create_symlink "${old}" "${new}"
       RESULT_VARIABLE result
-      OUTPUT_VARIABLE out
-      ERROR_VARIABLE err
+      OUTPUT_QUIET
+      ERROR_QUIET
     )
-    #execute_process(COMMAND ${CMAKE_COMMAND} -E copy_directory ${old} ${new})
+    if(NOT result EQUAL 0)
+      file(TO_NATIVE_PATH "${old}" _old_native)
+      file(TO_NATIVE_PATH "${new}" _new_native)
+      execute_process(
+        COMMAND cmd /c mklink /J "${_new_native}" "${_old_native}"
+        RESULT_VARIABLE result
+        OUTPUT_QUIET
+        ERROR_QUIET
+      )
+    endif()
+    if(NOT result EQUAL 0)
+      execute_process(
+        COMMAND ${CMAKE_COMMAND} -E copy_directory "${old}" "${new}"
+      )
+    endif()
   else()
     # https://cmake.org/cmake/help/latest/policy/CMP0205.html
     cmake_policy(PUSH)
