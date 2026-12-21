@@ -24,6 +24,126 @@ function(_nuttx_sdk_json_escape out_var raw_val)
   set(${out_var} "${_esc}" PARENT_SCOPE)
 endfunction()
 
+function(_nuttx_sdk_resolve_csconfig_tools)
+  set(_cli "${CSCONFIG_CLI_EXE}")
+  set(_wpf "${CSCONFIG_WPF_EXE}")
+  set(_host "${CSCONFIG_HOST_PLUGIN}")
+
+  if(NOT _cli AND DEFINED ENV{CSCONFIG_CLI_EXE} AND NOT "$ENV{CSCONFIG_CLI_EXE}" STREQUAL "")
+    set(_cli "$ENV{CSCONFIG_CLI_EXE}")
+  endif()
+  if(NOT _cli AND DEFINED ENV{NUTTX_CSCONFIG_CLI} AND NOT "$ENV{NUTTX_CSCONFIG_CLI}" STREQUAL "")
+    set(_cli "$ENV{NUTTX_CSCONFIG_CLI}")
+  endif()
+  if(NOT _wpf AND DEFINED ENV{CSCONFIG_WPF_EXE} AND NOT "$ENV{CSCONFIG_WPF_EXE}" STREQUAL "")
+    set(_wpf "$ENV{CSCONFIG_WPF_EXE}")
+  endif()
+  if(NOT _wpf AND DEFINED ENV{NUTTX_CSCONFIG_WPF} AND NOT "$ENV{NUTTX_CSCONFIG_WPF}" STREQUAL "")
+    set(_wpf "$ENV{NUTTX_CSCONFIG_WPF}")
+  endif()
+
+  if(WIN32)
+    set(_exe_ext ".exe")
+    if(DEFINED ENV{LOCALAPPDATA} AND NOT "$ENV{LOCALAPPDATA}" STREQUAL "")
+      set(_sdk_home "$ENV{LOCALAPPDATA}/NuttxSdk")
+    endif()
+  else()
+    set(_exe_ext "")
+    if(DEFINED ENV{HOME} AND NOT "$ENV{HOME}" STREQUAL "")
+      set(_sdk_home "$ENV{HOME}/.local/share/NuttxSdk")
+    endif()
+  endif()
+  if(DEFINED ENV{NUTTX_SDK_HOME} AND NOT "$ENV{NUTTX_SDK_HOME}" STREQUAL "")
+    set(_sdk_home "$ENV{NUTTX_SDK_HOME}")
+  endif()
+
+  set(_candidate_dirs "")
+  if(_sdk_home)
+    file(TO_CMAKE_PATH "${_sdk_home}" _sdk_home)
+    set(_props_file "${_sdk_home}/nuttx-sdk.props")
+    if(EXISTS "${_props_file}")
+      file(READ "${_props_file}" _props_text)
+      if(_props_text MATCHES "<NuttxCsConfigDir[^>]*>([^<]+)</NuttxCsConfigDir>")
+        string(STRIP "${CMAKE_MATCH_1}" _props_csconfig_dir)
+        if(_props_csconfig_dir)
+          file(TO_CMAKE_PATH "${_props_csconfig_dir}" _props_csconfig_dir)
+          list(APPEND _candidate_dirs "${_props_csconfig_dir}")
+        endif()
+      endif()
+    endif()
+    list(APPEND _candidate_dirs "${_sdk_home}/tools/csconfig")
+  endif()
+
+  if(_cli)
+    file(TO_CMAKE_PATH "${_cli}" _cli)
+    if(IS_DIRECTORY "${_cli}" AND EXISTS "${_cli}/CSConfig.Cli${_exe_ext}")
+      set(_cli "${_cli}/CSConfig.Cli${_exe_ext}")
+    endif()
+  endif()
+
+  if(NOT _cli OR NOT EXISTS "${_cli}")
+    set(_cli "")
+    foreach(_dir IN LISTS _candidate_dirs)
+      if(EXISTS "${_dir}/CSConfig.Cli${_exe_ext}")
+        set(_cli "${_dir}/CSConfig.Cli${_exe_ext}")
+        break()
+      endif()
+    endforeach()
+  endif()
+
+  if(NOT _cli)
+    find_program(_found_cli NAMES "CSConfig.Cli${_exe_ext}" CSConfig.Cli)
+    if(_found_cli)
+      set(_cli "${_found_cli}")
+    endif()
+  endif()
+
+  if(NOT _cli OR NOT EXISTS "${_cli}")
+    message(FATAL_ERROR
+      "NuttxSDK: Could not locate CSConfig.Cli${_exe_ext}.\n"
+      "Install NuttX.VsExtension or register CSConfig and CSConfig.NuttX in NuttX SDK Manager,\n"
+      "or set -DCSCONFIG_CLI_EXE=<path> / NUTTX_CSCONFIG_CLI.")
+  endif()
+
+  get_filename_component(_cli "${_cli}" REALPATH)
+  get_filename_component(_cli_dir "${_cli}" DIRECTORY)
+
+  if(_wpf)
+    file(TO_CMAKE_PATH "${_wpf}" _wpf)
+    if(IS_DIRECTORY "${_wpf}" AND EXISTS "${_wpf}/CSConfig.Wpf${_exe_ext}")
+      set(_wpf "${_wpf}/CSConfig.Wpf${_exe_ext}")
+    endif()
+  endif()
+  if(WIN32 AND (NOT _wpf OR NOT EXISTS "${_wpf}"))
+    set(_wpf "")
+    foreach(_dir IN ITEMS "${_cli_dir}" ${_candidate_dirs})
+      if(EXISTS "${_dir}/CSConfig.Wpf${_exe_ext}")
+        get_filename_component(_wpf "${_dir}/CSConfig.Wpf${_exe_ext}" REALPATH)
+        break()
+      endif()
+    endforeach()
+  endif()
+
+  if(NOT _host)
+    foreach(_dir IN ITEMS "${_cli_dir}" ${_candidate_dirs})
+      if(EXISTS "${_dir}/hosts/nuttx/CSConfig.NuttX.dll")
+        get_filename_component(_host "${_dir}/hosts/nuttx/CSConfig.NuttX.dll" REALPATH)
+        break()
+      elseif(EXISTS "${_dir}/CSConfig.NuttX.dll")
+        get_filename_component(_host "${_dir}/CSConfig.NuttX.dll" REALPATH)
+        break()
+      endif()
+    endforeach()
+    if(NOT _host)
+      set(_host "nuttx")
+    endif()
+  endif()
+
+  set(CSCONFIG_CLI_EXE "${_cli}" PARENT_SCOPE)
+  set(CSCONFIG_WPF_EXE "${_wpf}" PARENT_SCOPE)
+  set(CSCONFIG_HOST_PLUGIN "${_host}" PARENT_SCOPE)
+endfunction()
+
 function(nuttx_add_firmware)
   cmake_parse_arguments(F "" "NAME;INPUTS;CSCONFIG_DIR;GENERATED_DIR;APP_DIR" "SOURCES;SYNC_ARGS" ${ARGN})
   if(F_UNPARSED_ARGUMENTS OR F_KEYWORDS_MISSING_VALUES)
@@ -135,14 +255,11 @@ function(nuttx_add_firmware)
   set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${_outer_configure_deps})
   list(REMOVE_DUPLICATES _inputs)
 
-  if(NOT CSCONFIG_CLI_EXE)
-    include("${_core}/tools/CSConfig/ensure-host.cmake")
-    csconfig_ensure_host()
-  endif()
+  _nuttx_sdk_resolve_csconfig_tools()
 
   set(_sync_stamp "${CMAKE_CURRENT_BINARY_DIR}/${F_NAME}-inputs.stamp")
   add_custom_target("${F_NAME}-sync"
-    COMMAND "${CSCONFIG_CLI_EXE}" --host nuttx sync-build
+    COMMAND "${CSCONFIG_CLI_EXE}" --host "${CSCONFIG_HOST_PLUGIN}" sync-build
             --workspace "${_csconfig_dir}" --stamp "${_sync_stamp}" ${F_SYNC_ARGS}
     BYPRODUCTS "${_sync_stamp}"
     COMMENT "Synchronizing CSConfig software header and DeviceTree artifacts"
@@ -236,12 +353,7 @@ function(nuttx_add_project_firmware)
   set(_dtb_out_dir "${CMAKE_BINARY_DIR}/dtb")
   file(MAKE_DIRECTORY "${_csconfig_dir}")
 
-  if(NOT CSCONFIG_CLI_EXE OR NOT CSCONFIG_NUTTX_DLL)
-    get_filename_component(_sdk_nuttx_root "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/.." REALPATH)
-    include("${_sdk_nuttx_root}/tools/CSConfig/ensure-host.cmake")
-    csconfig_ensure_host()
-  endif()
-  get_filename_component(_csconfig_nuttx_bin "${CSCONFIG_NUTTX_DLL}" DIRECTORY)
+  _nuttx_sdk_resolve_csconfig_tools()
 
   find_program(_dotnet dotnet REQUIRED)
   set(_dotnet_args
@@ -249,7 +361,6 @@ function(nuttx_add_project_firmware)
     --artifacts-path "${_board_artifacts_dir}"
     -t:Build,ExportNuttxInputs
     "-p:NuttxInputsOut=${_raw_inputs_json}"
-    "-p:NuttxHostBinDir=${_csconfig_nuttx_bin}"
     --nologo -v:m)
   if(_linker_script)
     list(APPEND _dotnet_args "-p:NuttxLinkerScript=${_linker_script}")
@@ -377,7 +488,7 @@ ${_filtered_modules_json}
   file(WRITE "${_csconfig_dir}/csconfig-host.txt" "${CSCONFIG_CLI_EXE}\n")
 
   execute_process(
-    COMMAND "${CSCONFIG_CLI_EXE}" --host nuttx configure-selected
+    COMMAND "${CSCONFIG_CLI_EXE}" --host "${CSCONFIG_HOST_PLUGIN}" configure-selected
             --workspace "${_csconfig_dir}"
             --inputs "${_inputs_json}"
             --board-dll "${_board_dll}"
@@ -399,14 +510,14 @@ ${_filtered_modules_json}
 
   if(WIN32 AND DEFINED CSCONFIG_WPF_EXE AND NOT "${CSCONFIG_WPF_EXE}" STREQUAL "")
     add_custom_target(menuconfig
-      COMMAND "${CSCONFIG_WPF_EXE}" --host nuttx --workspace "${_csconfig_dir}"
+      COMMAND "${CSCONFIG_WPF_EXE}" --host "${CSCONFIG_HOST_PLUGIN}" --workspace "${_csconfig_dir}"
       USES_TERMINAL VERBATIM)
   endif()
   add_custom_target(config-header
-    COMMAND "${CSCONFIG_CLI_EXE}" --host nuttx export-header --workspace "${_csconfig_dir}"
+    COMMAND "${CSCONFIG_CLI_EXE}" --host "${CSCONFIG_HOST_PLUGIN}" export-header --workspace "${_csconfig_dir}"
     USES_TERMINAL VERBATIM)
   add_custom_target(dtb
-    COMMAND "${CSCONFIG_CLI_EXE}" --host nuttx export-devicetree
+    COMMAND "${CSCONFIG_CLI_EXE}" --host "${CSCONFIG_HOST_PLUGIN}" export-devicetree
             --workspace "${_csconfig_dir}" --dtb-out "${_dtb_out_dir}"
     USES_TERMINAL VERBATIM)
   add_custom_target(devicetree DEPENDS dtb)

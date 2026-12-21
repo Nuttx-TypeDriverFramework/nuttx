@@ -16,7 +16,9 @@ CODE_DIRS = [
     REPO_ROOT / "nuttx" / "include" / "nuttx" / "typed",
     REPO_ROOT / "nuttx" / "drivers" / "typed",
     REPO_ROOT / "nuttx" / "fs" / "inode",
-    REPO_ROOT / "nuttx" / "tools" / "CSConfig",
+    REPO_ROOT / "nuttx" / "tools" / "CSConfig" / "Convert",
+    REPO_ROOT.parent / "CSConfig",
+    REPO_ROOT.parent / "CSConfig.NuttX",
     REPO_ROOT / "modules",
     REPO_ROOT / "apps" / "testing",
 ]
@@ -105,7 +107,7 @@ def harvest_config_os_symbols() -> set[str]:
                 for m in kconfig_re.finditer(text):
                     defined.add("CONFIG_" + m.group(1))
 
-    hw_profile = REPO_ROOT / "nuttx" / "tools" / "CSConfig" / "Hosts" / "NuttX" / "HardwareProfile.cs"
+    hw_profile = REPO_ROOT.parent / "CSConfig.NuttX" / "src" / "CSConfig.NuttX" / "HardwareProfile.cs"
     if hw_profile.is_file():
         hp_text = hw_profile.read_text(encoding="utf-8", errors="ignore")
         for m in re.finditer(r'new\s*(?:NuttXConfigSymbol)?\s*\(\s*"(OS_[A-Z0-9_]+)"', hp_text):

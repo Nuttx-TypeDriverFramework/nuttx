@@ -3,5 +3,5 @@
   "kind": "kernel",
   "version": "1.0.0",
   "displayName": "NuttX RTOS Kernel",
-  "description": "Apache NuttX RTOS kernel with typed driver framework and CSConfig toolchain."
+  "description": "Apache NuttX RTOS kernel with typed driver framework."
 }
