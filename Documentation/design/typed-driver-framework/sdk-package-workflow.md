@@ -97,6 +97,8 @@ public sealed class MyProduct : BoardDefinition
 
 ## 双轨客户工程模型（D32）
 
+> 详细架构、旧 `ICS_CSharpBoardSdk` 与 `ics_out_of_tree_in_reg_mode` 的收编拆分方案、板级运行时包 `runtime-board.json` 契约及分阶段实施路线，见专项设计文档：[NuttX C# NativeAOT 应用工程与双阶段 SDK 架构设计](csharp-app-sdk-architecture.md)。
+
 VS 2026 的新建项目入口统一收敛为单一 `NuttX Project`，进入 WPF 新建向导后，在顶层明确分流两类目标用户与工程形态：
 
 | 维度 | NuttX 固件工程（`NuttX Firmware Project`） | NuttX C# 应用工程（`NuttX C# App Project`） |
