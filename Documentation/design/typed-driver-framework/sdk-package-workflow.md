@@ -92,6 +92,40 @@ public sealed class MyProduct : BoardDefinition
 | D29 | VS 2026 插件作为统一轻量入口并打出自包含 `.vsix` | 位于同一工具仓库 `D:\Project\ICS_NUTTX_NATIVEAOT_CUSTOMER\nuttx-sdk-tools\vs-extension\`，与 `sdk-manager/`、CSConfig 源码完全正交解耦（各自独立 `.slnx`，零源码引用）；作为 VS 2026 的极薄 IDE 外壳，提供一键打开 SDK 管理器、右键将资源树 DLL 编译为二进制 DTB、以及右键打开 CSConfig；发布时通过 `pack-vsix.ps1` 将 `sdk-manager` 打入自包含 `.vsix` |
 | D30 | 配置阶段与 CMake 解耦，`Open CSConfig` 零 CMake 依赖 | 打开 CSConfig 只需 `<Project>.dll` 与 `csconfig-inputs.json`，两者均由 `dotnet build -t:Build,ExportNuttxInputs` 产出，不依赖 CMake 与交叉编译器；在 VS 中右键 **Open CSConfig** 时自动按需初始化/刷新 `build/csconfig` 工作区并弹出配置界面，编译固件阶段再由 CMake 复用该工作区 |
 | D31 | 零服务器 Git 静态索引仓库与多镜像源（`nuttx-sdk-catalog`） | 官方维护零服务器纯静态 Git 仓库 `https://github.com/Nuttx-TypeDriverFramework/nuttx-sdk-catalog.git`（仅含 `README.md` 与 `catalog.json`），可直接镜像至 Gitee 或企业内网 Gitea。`catalog.json`（`schemaVersion: 1`）包含 `mirrors`（`[{ "id": "github", "name": "GitHub (Official)", "urlPrefix": "https://github.com/Nuttx-TypeDriverFramework/" }, ...]`，可按需扩展 `gitee` / 内网 `gitea` 镜像）与 `packages`（`[{ "name", "displayName", "description", "repo", "repoUrl"（可选绝对覆盖）, "tag", "modules" }]`）。**URL 解析优先级**：若包声明了绝对 `repoUrl`（如第三方厂商仓库），优先使用 `repoUrl`；否则由当前选定镜像的 `urlPrefix` + `repo` 拼接。**目录拉取容错**：SDK 管理器内置默认索引 URL 列表（默认指向 `https://raw.githubusercontent.com/Nuttx-TypeDriverFramework/nuttx-sdk-catalog/main/catalog.json`），支持多条主备 URL 自动回退及用户自定义内网 Gitea/Gitee 索引 URL。**远端下载分槽布局**：远端包默认克隆至 `<ReposDirectory>\<package>\<tag|default>\` 版本分槽目录，支持同名多版本源码并存 |
+| D32 | 双轨客户工程模型（`NuttX Firmware Project` vs `NuttX C# App Project`） | VS 2026 保持单一新建入口 `NuttX Project`，进入 WPF 新建向导后在顶层分选两类工程形态：**固件工程**面向嵌入式 C / BSP / 驱动 / 内核开发者，通过 C# 资源树 + CSConfig + C 应用经 CMake + Ninja + GCC 编译整机底座固件（`nuttx.elf/.hex/.bin` + `.dtb` + 可选底座导出符号表）；**C# 应用工程**面向零 C 门槛的纯 C# 上位机 / 服务端开发者，面向已预烧底座固件（含 NuttX 内核 + NativeAOT 运行时 + GC + 驱动）的目标板，经 ILC 生成 `.o` 并对照板包随附的**导出符号表**链接为轻量独立用户态 App ELF（秒级构建、无需重编内核、支持热部署运行） |
+| D33 | 固件工程的 VS 2026 C/C++ 智能提示（`compile_commands.json` → 伴生 Makefile `.vcxproj`） | 内层 CMake 强制开启 `CMAKE_EXPORT_COMPILE_COMMANDS=ON` 生成 `build/kernel/compile_commands.json`；工具自动提取 `-I` / `-isystem` / `-D` / `-include` 写入 `build/intellisense/nuttx-native.props`（位于 `build/` 内不污染 Git），并配一个极薄的 `ConfigurationType=Makefile` 伴生 `<ProjectName>.Native.vcxproj`（编译 100% 转发给 `cmake --build build`，与 `.csproj` 在同一 `.sln` 共存），为 C 客户补齐完整 VS C/C++ 智能提示与 F12 跨模块头文件跳转 |
+
+## 双轨客户工程模型（D32）
+
+VS 2026 的新建项目入口统一收敛为单一 `NuttX Project`，进入 WPF 新建向导后，在顶层明确分流两类目标用户与工程形态：
+
+| 维度 | NuttX 固件工程（`NuttX Firmware Project`） | NuttX C# 应用工程（`NuttX C# App Project`） |
+|---|---|---|
+| 目标用户 | 嵌入式 C 开发者、BSP / 驱动 / 内核工程师 | 纯 C# 上位机 / 服务端开发者（零 C 门槛、不编内核） |
+| 选型方式 | 选择开发板模板或芯片 | 选择已预烧厂商底座固件的目标板包（如 `ICS STM32H723 (.NET Runtime)`、`ICS STM32H743 (.NET Runtime)`） |
+| 工程内容 | 强类型 C# 资源树（`board.cs`）+ CSConfig + C 应用（`app/*.c`） | 纯 C# 应用源码 + 纯 C# NuGet 包引用（`NuttX.Typed`、`NuttX.Lvgl` 等） |
+| 底座前提 | 自身编译产出整机底座 | 目标设备已预烧底座固件（含 NuttX 内核 + NativeAOT 运行时 + GC + 驱动），板包随附**导出符号表（Exported Symbol Table）** |
+| 构建流水线 | CMake + Ninja + GCC | NativeAOT 编译器（ILC）生成 `.o` → Linker 对照底座导出符号表链接 |
+| 核心产物 | 整机底座固件（`nuttx.elf/.hex/.bin` + `.dtb` + 可选底座导出符号表） | 轻量独立用户态 App ELF（秒级构建、无需重编内核、支持热部署运行） |
+
+```mermaid
+flowchart LR
+    Entry["VS 2026 新建入口<br/>NuttX Project (WPF 向导)"] --> FW["NuttX 固件工程<br/>board.cs + CSConfig + app/*.c"]
+    Entry --> CS["NuttX C# 应用工程<br/>纯 C# + NuttX.Typed / NuttX.Lvgl"]
+    FW --> FWB["CMake + Ninja + GCC"]
+    FWB --> FWO["整机底座固件<br/>nuttx.elf/.hex/.bin + .dtb<br/>(+ 可选导出符号表)"]
+    FWO -. 预烧底座 + 板包导出符号表 .-> CSB
+    CS --> CSB["ILC (.o) → Linker 对照导出符号表链接"]
+    CSB --> CSO["轻量独立用户态 App ELF<br/>秒级构建 / 热部署运行"]
+```
+
+## 固件工程的 VS 2026 C/C++ 智能提示（D33）
+
+固件工程以 `.csproj` 承载强类型资源树与 NuGet 依赖管理，为同时给 C 应用与模块开发者提供满血 VS 2026 C/C++ 智能提示与 F12 跨模块头文件跳转，采用基于精确编译数据库的零污染伴生方案：
+
+1. **强制导出编译数据库**：`nuttx/cmake/nuttx_module_sdk.cmake` 向内层 `ExternalProject_Add` 固定传入 `-DCMAKE_EXPORT_COMPILE_COMMANDS:BOOL=ON`，由 Ninja / CMake 产出权威的 `build/kernel/compile_commands.json`。
+2. **自动生成 IntelliSense 属性表**：工具从 `build/kernel/compile_commands.json` 自动提取 `-I`、`-isystem`、`-D`、`-include` 等真实编译参数，写入 `build/intellisense/nuttx-native.props`（全部位于 `build/` 构建目录内，不污染 Git 源码树）。
+3. **极薄伴生 Makefile `.vcxproj`**：在解决方案 `.sln` 中与资源树 `.csproj` 共存一个极薄的 `ConfigurationType=Makefile` 伴生工程 `<ProjectName>.Native.vcxproj`，引入 `build/intellisense/nuttx-native.props` 驱动 VS C/C++ IntelliSense 引擎，同时其构建 / 清理命令 100% 转发给 `cmake --build build`，不引入第二套构建逻辑。
 
 ## 实施清单（粗粒度）
 

@@ -149,6 +149,7 @@ function(nuttx_add_firmware)
     VERBATIM)
 
   set(_cmake_args
+    "-DCMAKE_EXPORT_COMPILE_COMMANDS:BOOL=ON"
     "-DNUTTX_APPS_DIR:PATH=${_apps_root}"
     "-DNUTTX_CSCONFIG_DIR:PATH=${_csconfig_dir}")
   if(NOT _is_module_backed)
