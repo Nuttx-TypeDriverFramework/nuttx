@@ -52,7 +52,7 @@ IDENT_RE = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]*)\b")
 
 def build_code_index() -> set[str]:
     symbols: set[str] = set()
-    exts = {".h", ".c", ".cs", ".ld", ".cmake", ".py", ".json"}
+    exts = {".h", ".c", ".cs", ".ld", ".cmake", ".py", ".json", ".icsmod", ".icspkg"}
     for root in CODE_DIRS:
         if not root.exists():
             continue
@@ -138,7 +138,7 @@ def should_check_symbol(token: str) -> str | None:
         return m_mac.group(1)
 
     # Qualified C# member `BoardDefinition.Firmware`, `W25qxx.Support`
-    if "." in s and "/" not in s and not s.endswith((".c", ".h", ".cs", ".md", ".py", ".ld", ".json", ".hex", ".dtb", ".cmake")):
+    if "." in s and "/" not in s and not s.endswith((".c", ".h", ".cs", ".md", ".py", ".ld", ".json", ".icsmod", ".icspkg", ".hex", ".dtb", ".cmake")):
         parts = [p.split("<")[0] for p in s.split(".") if p]
         if parts and all(re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", p) for p in parts):
             return parts[-1]
@@ -155,7 +155,7 @@ def discover_module_include_roots() -> list[pathlib.Path]:
     modules_dir = REPO_ROOT / "modules"
     if not modules_dir.is_dir():
         return roots
-    for manifest in sorted(modules_dir.rglob("module.json")):
+    for manifest in sorted(modules_dir.rglob("module.icsmod")):
         if any(part.lower() in ("bin", "obj", "__pycache__") for part in manifest.parts):
             continue
         mod_root = manifest.parent
