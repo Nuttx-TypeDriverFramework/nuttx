@@ -415,4 +415,35 @@ function(nuttx_module_load_native)
             --unlink-on-error
     COMMENT "Deriving post-link on-chip free RAM heaps from ELF SHF_ALLOC sections"
     VERBATIM)
+
+  # Defer companion nuttx.icself rule until after nuttx_generate_outputs(nuttx)
+  # has declared nuttx.elf, nuttx-elf, and nuttx.manifest in root CMakeLists.txt.
+  if(NOT CONFIG_ARCH_SIM AND NUTTX_CSCONFIG_DIR)
+    cmake_language(DEFER CALL _nuttx_module_register_icself)
+  endif()
+endfunction()
+
+function(_nuttx_module_register_icself)
+  if(CONFIG_ARCH_SIM OR NOT NUTTX_CSCONFIG_DIR)
+    return()
+  endif()
+
+  set(_elf_metadata_staging "${NUTTX_CSCONFIG_DIR}/elf-metadata.staging.json")
+  add_custom_command(
+    OUTPUT "${CMAKE_BINARY_DIR}/nuttx.icself"
+    DEPENDS "${CMAKE_BINARY_DIR}/nuttx.elf"
+            "${_elf_metadata_staging}"
+    COMMAND "${CMAKE_COMMAND}" -E copy
+            "${_elf_metadata_staging}"
+            "${CMAKE_BINARY_DIR}/nuttx.icself"
+    COMMENT "Publishing nuttx.icself build manifest"
+    VERBATIM)
+  add_custom_target(nuttx-icself ALL DEPENDS "${CMAKE_BINARY_DIR}/nuttx.icself")
+  if(TARGET nuttx-elf)
+    add_dependencies(nuttx-icself nuttx-elf)
+  endif()
+  if(TARGET nuttx_post)
+    add_dependencies(nuttx_post nuttx-icself)
+  endif()
+  file(APPEND "${CMAKE_BINARY_DIR}/nuttx.manifest" "nuttx.icself\n")
 endfunction()
