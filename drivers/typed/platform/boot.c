@@ -21,6 +21,7 @@
 #ifdef __NuttX__
 #  include <assert.h>
 #  include <nuttx/board.h>
+#  include <nuttx/sched.h>
 #  if defined(CONFIG_FS_PROCFS) && !defined(CONFIG_DISABLE_MOUNTPOINT)
 #    include <errno.h>
 #    include <nuttx/fs/fs.h>
@@ -78,9 +79,10 @@ static bool g_hold_console_boot_clock = false;
 static const os_device_desc *g_console_boot_clock_dev;
 static os_platform_memory_init_fn g_memory_init_fn;
 static os_platform_memory_sync_fn g_memory_sync_fn;
-static os_platform_console_handoff_fn g_console_handoff_fn = NULL;
+static const os_platform_console_ops *g_console_ops = NULL;
 static os_platform_early_retire_fn g_early_retire_fn;
 static os_platform_board_late_fn g_board_late_fn;
+static const os_platform_chainload_ops *g_chainload_ops_override = NULL;
 static os_platform_boot_desc g_active_boot_copy;
 static const os_platform_boot_desc *g_active_boot_desc;
 static os_dtb_bundle *g_base_bundle;
@@ -408,10 +410,10 @@ void os_platform_set_memory_sync_hook(os_platform_memory_sync_fn fn)
   spin_unlock_irqrestore(&g_boot_lock, irq);
 }
 
-void os_platform_set_console_handoff_hook(os_platform_console_handoff_fn fn)
+void os_platform_set_console_ops(const os_platform_console_ops *ops)
 {
   irqstate_t irq = spin_lock_irqsave(&g_boot_lock);
-  g_console_handoff_fn = fn;
+  g_console_ops = ops;
   spin_unlock_irqrestore(&g_boot_lock, irq);
 }
 
@@ -427,6 +429,22 @@ void os_platform_set_board_late_hook(os_platform_board_late_fn fn)
   irqstate_t irq = spin_lock_irqsave(&g_boot_lock);
   g_board_late_fn = fn;
   spin_unlock_irqrestore(&g_boot_lock, irq);
+}
+
+void os_platform_set_chainload_ops(const os_platform_chainload_ops *ops)
+{
+  irqstate_t irq = spin_lock_irqsave(&g_boot_lock);
+  g_chainload_ops_override = ops;
+  spin_unlock_irqrestore(&g_boot_lock, irq);
+}
+
+static const os_platform_chainload_ops *resolve_chainload_ops(void)
+{
+  irqstate_t irq = spin_lock_irqsave(&g_boot_lock);
+  const os_platform_chainload_ops *ops = g_chainload_ops_override;
+  spin_unlock_irqrestore(&g_boot_lock, irq);
+
+  return ops != NULL ? ops : os_platform_arch_default_chainload_ops();
 }
 
 #ifdef __ELF__
@@ -1505,7 +1523,8 @@ static void teardown_device_array(os_device_desc *devs,
     }
 }
 
-/* Exact 7-step reset teardown sequence (base + overlay):
+/* Exact reset teardown sequence (base + overlay):
+ * 0. Quiesce active typed console (drain TX, unregister syslog, close console handle)
  * 1. Release console boot clock
  * 2. Reverse family reset() while runtime/drv_priv/storage_bufs/g_dma_bindings are live
  * 3. Detach g_overlay_bundle & g_base_bundle, clear base alias targets, clear active boot & flags
@@ -1517,6 +1536,7 @@ static void teardown_device_array(os_device_desc *devs,
 static void teardown_active_boot_resources(bool reset_dma_heaps,
                                            const os_platform_boot_desc *fallback_desc)
 {
+  void (*console_quiesce)(void) = NULL;
   const os_family_entry *active_fams = NULL;
   uint32_t active_fam_count = 0u;
   const os_family_entry *reset_fams = NULL;
@@ -1525,6 +1545,18 @@ static void teardown_active_boot_resources(bool reset_dma_heaps,
   os_dtb_bundle *base_bundle = NULL;
   dev_dma_binding *old_bindings;
   irqstate_t irq;
+
+  /* Step 0 */
+  irq = spin_lock_irqsave(&g_boot_lock);
+  if (g_console_ops != NULL)
+    {
+      console_quiesce = g_console_ops->quiesce;
+    }
+  spin_unlock_irqrestore(&g_boot_lock, irq);
+  if (console_quiesce != NULL)
+    {
+      console_quiesce();
+    }
 
   /* Step 1 */
   os_platform_release_console_boot_clock();
@@ -1895,7 +1927,7 @@ os_result os_platform_boot_late(const uint8_t *partition_blob,
                                 const os_platform_boot_desc *boot_desc)
 {
   os_platform_memory_init_fn mem_init_fn;
-  os_platform_console_handoff_fn console_fn;
+  os_result (*console_fn)(void);
   os_platform_early_retire_fn retire_fn;
   os_platform_board_late_fn board_fn;
   bool cold_mem_inited = false;
@@ -1936,7 +1968,7 @@ os_result os_platform_boot_late(const uint8_t *partition_blob,
 
   /* Step 3: Late console handoff strictly BEFORE retiring Stage-0 early UART */
   irq = spin_lock_irqsave(&g_boot_lock);
-  console_fn = g_console_handoff_fn;
+  console_fn = g_console_ops != NULL ? g_console_ops->handoff : NULL;
   spin_unlock_irqrestore(&g_boot_lock, irq);
 
   if (console_fn != NULL)
@@ -2007,6 +2039,129 @@ out:
   if (res.code != OS_OK) os_platform_release_console_boot_clock();
   boot_end();
   return res;
+}
+
+bool os_platform_chainload_valid(uintptr_t image_base)
+{
+  const os_platform_chainload_ops *ops;
+  const os_memory_window *windows = NULL;
+  uint32_t window_count = 0u;
+  bool active;
+  irqstate_t irq;
+  os_result res;
+
+  if (os_typed_in_bad_thread_context())
+    {
+      return false;
+    }
+
+  ops = resolve_chainload_ops();
+  if (ops == NULL || ops->validate == NULL || ops->jump == NULL)
+    {
+      return false;
+    }
+
+  if (!boot_try_begin(false, false))
+    {
+      return false;
+    }
+
+  irq = spin_lock_irqsave(&g_boot_lock);
+  active = (g_active_boot_desc != NULL);
+  if (active)
+    {
+      windows = g_active_boot_desc->memory_windows;
+      window_count = g_active_boot_desc->memory_window_count;
+    }
+  spin_unlock_irqrestore(&g_boot_lock, irq);
+
+  if (!active || windows == NULL || window_count == 0u)
+    {
+      boot_end();
+      return false;
+    }
+
+  res = ops->validate(image_base, windows, window_count);
+  boot_end();
+  return res.code == OS_OK;
+}
+
+os_result os_platform_chainload(uintptr_t image_base)
+{
+  const os_platform_chainload_ops *ops;
+  const os_memory_window *windows = NULL;
+  uint32_t window_count = 0u;
+  os_platform_early_retire_fn early_retire = NULL;
+  void (*console_quiesce)(void) = NULL;
+  bool active;
+  irqstate_t irq;
+  os_result res;
+
+  if (os_typed_in_bad_thread_context())
+    {
+      return os_plat_res(OS_INVALID_CONTEXT);
+    }
+
+  ops = resolve_chainload_ops();
+  if (ops == NULL || ops->validate == NULL || ops->jump == NULL)
+    {
+      return os_plat_res(OS_UNSUPPORTED);
+    }
+
+  if (!boot_try_begin(false, false))
+    {
+      return os_plat_res(OS_BUSY);
+    }
+
+  irq = spin_lock_irqsave(&g_boot_lock);
+  active = (g_active_boot_desc != NULL);
+  if (active)
+    {
+      windows = g_active_boot_desc->memory_windows;
+      window_count = g_active_boot_desc->memory_window_count;
+      early_retire = g_early_retire_fn;
+      console_quiesce = g_console_ops != NULL ? g_console_ops->quiesce : NULL;
+    }
+  spin_unlock_irqrestore(&g_boot_lock, irq);
+
+  if (!active || windows == NULL || window_count == 0u)
+    {
+      boot_end();
+      return os_plat_res(OS_UNAVAILABLE);
+    }
+
+  res = ops->validate(image_base, windows, window_count);
+  if (res.code != OS_OK)
+    {
+      boot_end();
+      return res;
+    }
+
+  if (early_retire != NULL)
+    {
+      early_retire();
+    }
+
+  if (console_quiesce != NULL)
+    {
+      console_quiesce();
+    }
+
+#ifdef __NuttX__
+  sched_lock();
+#endif
+
+  ops->jump(image_base);
+
+#ifdef __NuttX__
+  for (; ; )
+    {
+      __asm__ volatile ("");
+    }
+#else
+  boot_end();
+  return OS_RESULT_OK;
+#endif
 }
 
 os_result os_platform_apply_dtb(const uint8_t *blob, uint32_t blob_bytes)

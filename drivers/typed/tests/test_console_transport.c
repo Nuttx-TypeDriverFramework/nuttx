@@ -3551,6 +3551,55 @@ static int test_console_concurrent_late_init_serialized(void)
   return 0;
 }
 
+static int test_console_quiesce_symmetric_lifecycle(void)
+{
+  const struct file_operations *fops;
+  struct file f;
+  os_result res;
+  ssize_t n;
+
+  TEST_CHECK(boot_mock_uart_console("test-console-quiesce", OS_TRANSPORT_IRQ,
+                                    OS_UART_RX_RAW, true) == 0);
+  os_console_early_initialize();
+  res = os_console_late_initialize();
+  TEST_CHECK(res.code == OS_OK);
+  TEST_CHECK(os_console_host_syslog_registered());
+  TEST_CHECK(g_clk_active_count == 1);
+  TEST_CHECK(g_mock_uart.rx_started);
+
+  fops = os_console_host_fops();
+  memset(&f, 0, sizeof(f));
+  n = fops->write(&f, "hi", 2u);
+  TEST_CHECK(n == 2);
+  TEST_CHECK(g_mock_uart.tx_len == 2u);
+
+  /* os_platform_reset() runs teardown Step 0 -> console_quiesce(), unregistering
+   * syslog and closing the active UART session cleanly before family reset.
+   */
+  os_platform_reset();
+  TEST_CHECK(!os_console_host_syslog_registered());
+  TEST_CHECK(!g_mock_uart.rx_started);
+  TEST_CHECK(g_clk_active_count == 0);
+
+  /* Re-booting and calling os_console_late_initialize() succeeds cleanly. */
+  TEST_CHECK(boot_mock_uart_console("test-console-quiesce-re", OS_TRANSPORT_IRQ,
+                                    OS_UART_RX_RAW, true) == 0);
+  res = os_console_late_initialize();
+  TEST_CHECK(res.code == OS_OK);
+  TEST_CHECK(os_console_host_syslog_registered());
+  TEST_CHECK(g_clk_active_count == 1);
+  TEST_CHECK(g_mock_uart.rx_started);
+
+  os_platform_reset();
+  TEST_CHECK(!os_console_host_syslog_registered());
+  TEST_CHECK(!g_mock_uart.rx_started);
+  TEST_CHECK(g_clk_active_count == 0);
+
+  os_platform_set_console_ops(NULL);
+  os_console_host_reset();
+  return 0;
+}
+
 int main(void)
 {
   if (test_console_over_uart_ops() != 0)
@@ -3605,7 +3654,11 @@ int main(void)
     {
       return 1;
     }
+  if (test_console_quiesce_symmetric_lifecycle() != 0)
+    {
+      return 1;
+    }
 
-  printf("test_console_transport: ALL 13 TESTS PASSED\n");
+  printf("test_console_transport: ALL 14 TESTS PASSED\n");
   return 0;
 }

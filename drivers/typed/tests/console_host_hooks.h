@@ -30,6 +30,14 @@ int syslog_channel_register(FAR syslog_channel_t *channel)
   return 0;
 }
 
+int syslog_channel_unregister(FAR syslog_channel_t *channel)
+{
+  FAR syslog_channel_t *expected = channel;
+  (void)__atomic_compare_exchange_n(&g_host_syslog_channel, &expected, NULL,
+                                    false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+  return 0;
+}
+
 void os_console_host_set_lowputc(void (*fn)(uint8_t ch))
 {
   __atomic_store_n(&g_host_lowputc, fn, __ATOMIC_RELEASE);
@@ -147,6 +155,11 @@ ssize_t os_console_host_syslog_write(const char *buf, size_t buflen)
   (void)buflen;
   return -ENODEV;
 #endif
+}
+
+bool os_console_host_syslog_registered(void)
+{
+  return __atomic_load_n(&g_host_syslog_channel, __ATOMIC_ACQUIRE) != NULL;
 }
 
 #endif /* __DRIVERS_TYPED_TESTS_CONSOLE_HOST_HOOKS_H */

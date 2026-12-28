@@ -222,15 +222,32 @@ typedef os_result (*os_platform_memory_init_fn)(
     const os_platform_boot_desc *boot_desc);
 typedef os_result (*os_platform_memory_sync_fn)(const os_memory_window *windows,
                                                 uint32_t count);
-typedef os_result (*os_platform_console_handoff_fn)(void);
 typedef void (*os_platform_early_retire_fn)(void);
 typedef os_result (*os_platform_board_late_fn)(void);
 
+typedef struct os_platform_console_ops
+{
+  os_result (*handoff)(void);
+  void      (*quiesce)(void);
+} os_platform_console_ops;
+
+typedef struct os_platform_chainload_ops
+{
+  os_result (*validate)(uintptr_t image_base,
+                        const os_memory_window *windows,
+                        uint32_t window_count);
+  void      (*jump)(uintptr_t image_base);
+} os_platform_chainload_ops;
+
 void os_platform_set_memory_init_hook(os_platform_memory_init_fn fn);
 void os_platform_set_memory_sync_hook(os_platform_memory_sync_fn fn);
-void os_platform_set_console_handoff_hook(os_platform_console_handoff_fn fn);
+void os_platform_set_console_ops(const os_platform_console_ops *ops);
 void os_platform_set_early_retire_hook(os_platform_early_retire_fn fn);
 void os_platform_set_board_late_hook(os_platform_board_late_fn fn);
+void os_platform_set_chainload_ops(const os_platform_chainload_ops *ops);
+
+bool os_platform_chainload_valid(uintptr_t image_base);
+os_result os_platform_chainload(uintptr_t image_base);
 
 os_result os_board_late_hook(void);
 

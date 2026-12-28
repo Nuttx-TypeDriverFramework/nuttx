@@ -33,5 +33,6 @@ struct syslog_channel_s
 };
 
 int syslog_channel_register(FAR syslog_channel_t *channel);
+int syslog_channel_unregister(FAR syslog_channel_t *channel);
 
 #endif /* __CONSOLE_HOST_INCLUDE_NUTTX_SYSLOG_SYSLOG_H */

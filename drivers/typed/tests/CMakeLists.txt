@@ -101,6 +101,7 @@ set(TYPED_FAMILY_SRCS
   "${NUTTX_DIR}/drivers/typed/platform/dtb_decode.c"
   "${NUTTX_DIR}/drivers/typed/platform/boot.c"
   "${NUTTX_DIR}/drivers/typed/platform/resolve_checked.c"
+  "${NUTTX_DIR}/drivers/typed/arch/none/chainload.c"
   "${NUTTX_DIR}/drivers/typed/platform/dma_topology.c"
   "${NUTTX_DIR}/drivers/typed/platform/dma_heap.c"
   "${NUTTX_DIR}/drivers/typed/platform/dma_map.c"
@@ -226,6 +227,12 @@ typed_add_host_test(
   LIBS typed_firmware_core
 )
 
+typed_add_host_test(
+  NAME typed_chainload
+  SOURCES test_chainload.c
+  LIBS typed_firmware_core
+)
+
 file(READ "${CMAKE_CURRENT_SOURCE_DIR}/host_include/nuttx/config.h" _typed_host_cfg_h)
 string(REPLACE "#define CONFIG_OS_DMA 1" "/* #undef CONFIG_OS_DMA */" _typed_nodma_cfg_h "${_typed_host_cfg_h}")
 file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/nodma_include/nuttx/config.h" "${_typed_nodma_cfg_h}")
@@ -240,6 +247,7 @@ typed_add_host_test(
     "${NUTTX_DIR}/drivers/typed/platform/dtb_decode.c"
     "${NUTTX_DIR}/drivers/typed/platform/boot.c"
     "${NUTTX_DIR}/drivers/typed/platform/resolve_checked.c"
+    "${NUTTX_DIR}/drivers/typed/arch/none/chainload.c"
 )
 target_include_directories(typed_dtb_overlay_nodma BEFORE PRIVATE
   "${CMAKE_CURRENT_BINARY_DIR}/nodma_include"
@@ -479,6 +487,7 @@ typed_add_host_test(
     "${NUTTX_DIR}/drivers/typed/platform/dtb_decode.c"
     "${NUTTX_DIR}/drivers/typed/platform/boot.c"
     "${NUTTX_DIR}/drivers/typed/platform/resolve_checked.c"
+    "${NUTTX_DIR}/drivers/typed/arch/none/chainload.c"
     "${NUTTX_DIR}/drivers/typed/platform/dma_topology.c"
     "${NUTTX_DIR}/drivers/typed/platform/dma_heap.c"
     "${NUTTX_DIR}/drivers/typed/platform/dma_map.c"

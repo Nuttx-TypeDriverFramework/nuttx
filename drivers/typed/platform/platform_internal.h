@@ -93,5 +93,6 @@ os_result os_dma_validate_cpu_span_access(uintptr_t addr,
 void os_platform_set_console_boot_clock_hold(bool enable);
 void os_platform_release_console_boot_clock(void);
 void os_platform_reset(void);
+const os_platform_chainload_ops *os_platform_arch_default_chainload_ops(void);
 
 #endif /* __DRIVERS_TYPED_PLATFORM_PLATFORM_INTERNAL_H */

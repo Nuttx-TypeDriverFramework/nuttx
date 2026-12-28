@@ -2968,7 +2968,7 @@ static void w6_clear_all_hooks(void)
 {
   os_platform_set_memory_init_hook(NULL);
   os_platform_set_memory_sync_hook(NULL);
-  os_platform_set_console_handoff_hook(NULL);
+  os_platform_set_console_ops(NULL);
   os_platform_set_early_retire_hook(NULL);
   os_platform_set_board_late_hook(NULL);
   os_platform_set_console_boot_clock_hold(false);
@@ -3062,9 +3062,15 @@ static int test_w6_boot_1_running_gate_toctou(void)
   TEST_CHECK(dtb_len > 40u);
   bd = make_boot_desc(dtb_buf, dtb_len);
 
+  static const os_platform_console_ops w6_console_ops =
+  {
+    .handoff = w6_gate_console,
+    .quiesce = NULL
+  };
+
   os_platform_set_memory_init_hook(w6_gate_mem_init);
   os_platform_set_memory_sync_hook(w6_gate_mem_sync);
-  os_platform_set_console_handoff_hook(w6_gate_console);
+  os_platform_set_console_ops(&w6_console_ops);
   os_platform_set_board_late_hook(w6_gate_board);
   atomic_store(&g_w6_gate_fail_mem_init, false);
 
@@ -4743,10 +4749,16 @@ int main(void)
     g_fail_console_handoff = false;
     g_fail_board_late_hook = false;
 
+    static const os_platform_console_ops mock_console_ops =
+    {
+      .handoff = mock_console_handoff_hook,
+      .quiesce = NULL
+    };
+
     os_platform_set_console_boot_clock_hold(true);
     os_platform_set_memory_init_hook(mock_memory_init_hook);
     os_platform_set_memory_sync_hook(NULL);
-    os_platform_set_console_handoff_hook(mock_console_handoff_hook);
+    os_platform_set_console_ops(&mock_console_ops);
     os_platform_set_early_retire_hook(mock_early_retire_hook);
     os_platform_set_board_late_hook(mock_board_late_hook);
 
@@ -4904,7 +4916,7 @@ int main(void)
      *      (2 -> 1) BEFORE early_retire runs, and early_retire gates off unclaimed Stage-0
      *      UART clock cleanly (1 -> 0)!
      */
-    os_platform_set_console_handoff_hook(NULL);
+    os_platform_set_console_ops(NULL);
     reset_counters();
     TEST_CHECK(os_platform_boot_late(mut_dtb, tx_only_len, &bd).code == OS_OK);
     TEST_CHECK(g_lifecycle_count == 6u);
@@ -4914,7 +4926,7 @@ int main(void)
     TEST_CHECK(!g_stage0_early_held && !g_emergency_console_alive);
     TEST_CHECK(g_early_retire_clk_snapshot == 0);
     TEST_CHECK(g_clk_active_count == 0);
-    os_platform_set_console_handoff_hook(mock_console_handoff_hook);
+    os_platform_set_console_ops(&mock_console_ops);
 
     /* (v) Custom board_late_hook failure propagates cleanly after early_retire
      *     while active console UART session stays alive for PANIC!
@@ -5024,7 +5036,7 @@ int main(void)
     g_trace_lifecycle = false;
     os_platform_set_memory_init_hook(NULL);
     os_platform_set_memory_sync_hook(NULL);
-    os_platform_set_console_handoff_hook(NULL);
+    os_platform_set_console_ops(NULL);
     os_platform_set_early_retire_hook(NULL);
     os_platform_set_board_late_hook(NULL);
     os_platform_set_console_boot_clock_hold(false);

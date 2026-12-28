@@ -14,6 +14,7 @@ void os_console_host_reset(void);
 const struct file_operations *os_console_host_fops(void);
 void os_console_host_set_lowputc(void (*fn)(uint8_t ch));
 ssize_t os_console_host_syslog_write(const char *buf, size_t buflen);
+bool os_console_host_syslog_registered(void);
 
 #ifdef __cplusplus
 }

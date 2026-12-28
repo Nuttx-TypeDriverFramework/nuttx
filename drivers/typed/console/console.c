@@ -1031,6 +1031,14 @@ static const struct file_operations g_console_fops =
   .ioctl = console_ioctl, .poll = console_poll
 };
 
+static void console_quiesce(void);
+
+static const os_platform_console_ops g_console_platform_ops =
+{
+  .handoff = os_console_late_initialize,
+  .quiesce = console_quiesce
+};
+
 void os_console_early_initialize(void)
 {
   if (!g_console.early_registered)
@@ -1040,7 +1048,7 @@ void os_console_early_initialize(void)
                           &g_console) == 0)
         {
           g_console.early_registered = true;
-          os_platform_set_console_handoff_hook(os_console_late_initialize);
+          os_platform_set_console_ops(&g_console_platform_ops);
 #ifdef CONFIG_OS_CONSOLE
           os_platform_set_console_boot_clock_hold(true);
 #endif
@@ -1229,4 +1237,83 @@ out:
   os_platform_release_console_boot_clock();
 #endif
   return res;
+}
+
+static void console_quiesce(void)
+{
+#ifdef CONFIG_OS_CONSOLE
+  const os_console_transport_ops *ops = NULL;
+  uint32_t handle = 0u;
+  bool had_rx_listener = false;
+
+  if (os_typed_in_bad_thread_context())
+    {
+      return;
+    }
+
+  while (__atomic_exchange_n(&g_console.handoff_in_progress, true,
+                             __ATOMIC_ACQ_REL))
+    {
+      os_typed_force_wait_backoff();
+    }
+
+  os_typed_mutex_lock_force(&g_console.tx_lock);
+
+  if (console_is_handed_off())
+    {
+      if (g_console.ops != NULL && g_console.ops->drain != NULL)
+        {
+          (void)g_console.ops->drain(
+              &g_console.transport_ctx, g_console.handle,
+              os_typed_deadline_after_ms(CONSOLE_CLOSE_TIMEOUT_MS));
+        }
+
+#  ifdef CONFIG_SYSLOG_REGISTER
+      (void)syslog_channel_unregister(&g_console_syslog_channel);
+#  endif
+
+      os_typed_mutex_lock_force(&g_console.rx_lock);
+
+      ops = g_console.ops;
+      handle = g_console.handle;
+      had_rx_listener = g_console.rx_has_listener;
+
+      g_console.ops = NULL;
+      g_console.handle = 0u;
+      g_console.session_epoch++;
+      g_console.rx_len = 0u;
+      g_console.rx_offset = 0u;
+      g_console.rx_disabled = false;
+      g_console.rx_has_listener = false;
+      g_console.rx_blocking_read = false;
+      g_console.rx_maybe_more = false;
+      __atomic_store_n(&g_console.handed_off, false, __ATOMIC_RELEASE);
+
+      (void)nxmutex_unlock(&g_console.rx_lock);
+    }
+
+  (void)nxmutex_unlock(&g_console.tx_lock);
+
+  if (ops != NULL && handle != 0u)
+    {
+      console_wake_rx_waiters(&g_console);
+      if (had_rx_listener && ops->set_rx_listener != NULL)
+        {
+          (void)ops->set_rx_listener(&g_console.transport_ctx, handle, NULL);
+        }
+
+      {
+        irqstate_t flags = spin_lock_irqsave(&g_console.lowputc_lock);
+        spin_unlock_irqrestore(&g_console.lowputc_lock, flags);
+      }
+
+      if (ops->close != NULL)
+        {
+          (void)ops->close(&g_console.transport_ctx, handle,
+                           os_typed_deadline_after_ms(CONSOLE_CLOSE_TIMEOUT_MS));
+        }
+    }
+
+  __atomic_store_n(&g_console.handoff_in_progress, false, __ATOMIC_RELEASE);
+#endif
 }

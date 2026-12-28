@@ -8,6 +8,14 @@ if(CONFIG_TYPED_DRIVER_FRAMEWORK)
       "${CMAKE_CURRENT_LIST_DIR}/platform/boot.c"
       "${CMAKE_CURRENT_LIST_DIR}/platform/resolve_checked.c")
 
+  if(CONFIG_ARCH_ARMV7M)
+    list(APPEND TYPED_FAMILY_SRCS
+      "${CMAKE_CURRENT_LIST_DIR}/arch/armv7m/chainload.c")
+  else()
+    list(APPEND TYPED_FAMILY_SRCS
+      "${CMAKE_CURRENT_LIST_DIR}/arch/none/chainload.c")
+  endif()
+
   if(CONFIG_OS_DMA)
     list(APPEND TYPED_FAMILY_SRCS
       "${CMAKE_CURRENT_LIST_DIR}/platform/dma_topology.c"
