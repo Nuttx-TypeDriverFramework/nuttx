@@ -374,6 +374,10 @@ typedef struct mock_sdmmc_hc
   bool saw_cmd16;
   bool saw_cmd23;
   bool saw_cmd12;
+  bool saw_warm_reset_cmd12;
+  bool saw_warm_reset_cmd12_acked;
+  bool warm_data_spi_trap_armed;
+  bool card_locked_in_spi_mode;
   bool saw_acmd42;
   bool saw_acmd6;
   bool saw_sd_cmd6_check;
@@ -645,7 +649,10 @@ static os_result mock_hc_power_up_clocks(os_sdmmc_hc_backend *b)
     }
 
   hc->powered_on = true;
-  hc->card_state = 0u;
+  if (!hc->warm_data_spi_trap_armed)
+    {
+      hc->card_state = 0u;
+    }
   hc->app_cmd_next = false;
   return OS_RESULT_OK;
 }
@@ -794,15 +801,28 @@ static os_result mock_hc_exec_cmd(os_sdmmc_hc_backend *b,
 
   memset(cmd->resp, 0, sizeof(cmd->resp));
 
-  /* CMD0 always succeeds (broadcast, no response) and clears latched errors */
+  /* CMD0 always succeeds (broadcast, no response) and clears latched errors,
+   * EXCEPT if a warm card was still driving D3 low in DATA state (no prior
+   * CMD12), which latches it into SPI mode until power cycle (SD Spec §7.2.1).
+   */
   if (cmd->cmd_index == 0u)
     {
       hc->cmd0_calls++;
+      if (hc->warm_data_spi_trap_armed && hc->card_state == 5u)
+        {
+          hc->card_locked_in_spi_mode = true;
+          return OS_RESULT_OK;
+        }
       hc->card_state = 0u;
       hc->app_cmd_next = false;
       hc->latched_illegal_cmd = false;
       hc->open_drain_during_cmd1_to_3 = true;
       return OS_RESULT_OK;
+    }
+
+  if (hc->card_locked_in_spi_mode)
+    {
+      return mock_typed_res(OS_TIMEOUT, OS_DOMAIN_STORAGE, 0u, 0u);
     }
 
   if (cmd->cmd_index == 13u)
@@ -1032,7 +1052,20 @@ static os_result mock_hc_exec_cmd(os_sdmmc_hc_backend *b,
           }
         return OS_RESULT_OK;
 
-      case 12u: /* STOP_TRANSMISSION (ABORT_XFER) */
+      case 12u: /* STOP_TRANSMISSION (warm-reset quiesce OR transfer ABORT_XFER) */
+        if ((cmd->flags & OS_SDMMC_CMD_FLAG_ABORT_XFER) == 0u)
+          {
+            hc->saw_warm_reset_cmd12 = true;
+            if (hc->card_state == 0u)
+              {
+                /* Cold card in IDLE ignores CMD12 (SD Spec Table 4-2) */
+                return mock_typed_res(OS_TIMEOUT, OS_DOMAIN_STORAGE, 0u, 0u);
+              }
+            hc->saw_warm_reset_cmd12_acked = true;
+            hc->card_state = 4u; /* DATA/RCV -> TRAN, releasing D0..D3 HIGH */
+            cmd->resp[0] = make_r1(4u, 0u);
+            return OS_RESULT_OK;
+          }
         hc->saw_cmd12 = true;
         hc->saw_wait_busy_after_cmd12 = false;
         hc->in_post_cmd12 = true;
@@ -6406,6 +6439,44 @@ static int test_f1_abort_halt_false_pins_dma_mapping(void)
   return 0;
 }
 
+static int test_warm_reset_cmd12_prevents_spi_lockout(void)
+{
+  os_block blk = OS_BLOCK_INVALID;
+  os_block_info info;
+
+  TEST_CHECK(boot_sdmmc_env(CARD_SDHC_16G,
+                            true,
+                            OS_SDMMC_BUS_WIDTH_4B,
+                            OS_SDMMC_MEDIA_SD_ONLY,
+                            OS_TRANSPORT_DMA,
+                            50000000u,
+                            0u,
+                            NULL).code == OS_OK);
+
+  /* Simulate an SD card left powered in DATA state (card_state=5) after an
+   * MCU warm reset interrupted an active CMD18 multi-block read. Without a
+   * pre-CMD0 CMD12 stop, CMD0 would latch the card into permanent SPI mode.
+   */
+  g_hc.card_state = 5u;
+  g_hc.warm_data_spi_trap_armed = true;
+  g_hc.card_locked_in_spi_mode = false;
+  g_hc.saw_warm_reset_cmd12 = false;
+  g_hc.saw_warm_reset_cmd12_acked = false;
+  g_hc.saw_cmd12 = false;
+  g_hc.wait_busy_calls = 0u;
+
+  TEST_CHECK(os_block_open(&k_alias_sdcard, &blk).code == OS_OK);
+  TEST_CHECK(g_hc.saw_warm_reset_cmd12);
+  TEST_CHECK(g_hc.saw_warm_reset_cmd12_acked);
+  TEST_CHECK(g_hc.wait_busy_calls > 0u);
+  TEST_CHECK(!g_hc.card_locked_in_spi_mode);
+  TEST_CHECK(!g_hc.saw_cmd12);
+  TEST_CHECK(os_block_get_info(blk, &info).code == OS_OK);
+  TEST_CHECK(info.sector_count > 0u);
+  TEST_CHECK(os_block_close(blk, OS_DEADLINE_MS(500)).code == OS_OK);
+  return 0;
+}
+
 int main(void)
 {
   int rc = 0;
@@ -6514,6 +6585,12 @@ int main(void)
     }
 
   rc = test_f4_staged_info_no_partial_leak_on_enum_fail();
+  if (rc != 0)
+    {
+      goto cleanup;
+    }
+
+  rc = test_warm_reset_cmd12_prevents_spi_lockout();
   if (rc != 0)
     {
       goto cleanup;

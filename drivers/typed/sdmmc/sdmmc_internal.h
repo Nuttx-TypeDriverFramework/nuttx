@@ -16,6 +16,8 @@
 #define SDMMC_READ_DATA_TIMEOUT_MS     500u
 #define SDMMC_WRITE_DATA_TIMEOUT_MS    1000u
 #define SDMMC_RECOVERY_TIMEOUT_MS      50u
+#define SDMMC_WARM_STOP_TIMEOUT_MS     20u
+#define SDMMC_CMD_SETTLE_US            1000u
 #define SDMMC_MAX_BATCH_SECTORS        32768u
 
 /* Standard SD / JEDEC eMMC command indices (SSOT) */
@@ -337,6 +339,7 @@ os_result sdmmc_send_app_cmd_prefix(os_sdmmc_slot *slot, uint32_t rca,
 os_result sdmmc_exec_acmd_r1(os_sdmmc_slot *slot, uint32_t rca,
                              uint8_t index, uint32_t arg,
                              os_deadline deadline);
+os_result sdmmc_warm_reset_quiesce(os_sdmmc_slot *slot, os_deadline deadline);
 os_result sdmmc_cmd_go_idle(os_sdmmc_slot *slot, os_deadline deadline);
 os_result sdmmc_cmd_select_card(os_sdmmc_slot *slot, os_deadline deadline);
 

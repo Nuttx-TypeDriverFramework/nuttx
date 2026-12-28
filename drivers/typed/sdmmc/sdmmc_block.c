@@ -261,6 +261,7 @@ static os_result sdmmc_enumerate_card(os_sdmmc_slot *slot,
   OS_TRY(sdmmc_apply_bus(slot, &bcfg, staged_info, SDMMC_IDENT_HZ,
                          OS_SDMMC_BUS_WIDTH_1B, OS_SDMMC_TIMING_IDENT, false));
   OS_TRY(sdmmc_norm_res(slot->hc->ops->power_up_clocks(slot->hc)));
+  OS_TRY(sdmmc_warm_reset_quiesce(slot, deadline));
 
   if (slot->caps.media_policy == OS_SDMMC_MEDIA_SD_ONLY)
     {

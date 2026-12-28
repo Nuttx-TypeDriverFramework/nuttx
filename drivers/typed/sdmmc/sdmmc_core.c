@@ -546,13 +546,57 @@ os_result sdmmc_exec_acmd_r1(os_sdmmc_slot *slot, uint32_t rca, uint8_t index,
   return sdmmc_exec_cmd_r1(slot, index, OS_SDMMC_RESP_R1, arg, false, deadline);
 }
 
+/* Best-effort warm-reset recovery before CMD0 for boards without an SD VDD
+ * power switch: if an MCU reset interrupted an active CMD18/CMD25 transfer,
+ * the card remains powered in DATA/RCV state driving D3 low (~50% of bits),
+ * so a bare CMD0 can latch the card permanently into SPI mode (SD Spec §7.2.1).
+ * Issuing CMD12 first terminates any open stream so the card releases D0..D3
+ * (pulling D3 HIGH) before CMD0 executes.
+ */
+os_result sdmmc_warm_reset_quiesce(os_sdmmc_slot *slot, os_deadline deadline)
+{
+  os_sdmmc_cmd cmd12;
+  os_deadline stop_dl;
+  os_deadline busy_dl;
+  os_result res;
+
+  OS_TRY(sdmmc_check_deadline(slot, deadline));
+
+  stop_dl = sdmmc_clamp_deadline_ms(deadline, SDMMC_WARM_STOP_TIMEOUT_MS);
+  sdmmc_cmd_init(&cmd12, SDMMC_CMD_STOP_TRANSMISSION, OS_SDMMC_RESP_R1B,
+                 OS_SDMMC_CMD_FLAG_NONE, 0u);
+  res = sdmmc_exec_cmd(slot, &cmd12, stop_dl);
+  if (res.code == OS_CANCELLED || res.code == OS_MEDIA_CHANGED)
+    {
+      return res;
+    }
+
+  OS_TRY(sdmmc_check_deadline(slot, deadline));
+  busy_dl = sdmmc_clamp_deadline_ms(deadline, SDMMC_RECOVERY_TIMEOUT_MS);
+  res = sdmmc_wait_busy(slot, busy_dl);
+  if (res.code == OS_CANCELLED || res.code == OS_MEDIA_CHANGED)
+    {
+      return res;
+    }
+
+  OS_TRY(sdmmc_check_deadline(slot, deadline));
+  sdmmc_sleep_bounded_us(deadline, SDMMC_CMD_SETTLE_US);
+  return OS_RESULT_OK;
+}
+
 os_result sdmmc_cmd_go_idle(os_sdmmc_slot *slot, os_deadline deadline)
 {
   os_sdmmc_cmd cmd;
 
   sdmmc_cmd_init(&cmd, SDMMC_CMD_GO_IDLE_STATE, OS_SDMMC_RESP_NONE,
                  OS_SDMMC_CMD_FLAG_NONE, 0u);
-  return sdmmc_exec_cmd(slot, &cmd, deadline);
+  OS_TRY(sdmmc_exec_cmd(slot, &cmd, deadline));
+  /* SD Spec §4.7.2 N_CC >= 8 clocks (20 us @ 400 kHz); allow 1 ms (400 clocks)
+   * so warm cards exiting 4-bit/HS mode settle cleanly into IDLE before CMD8.
+   */
+  OS_TRY(sdmmc_check_deadline(slot, deadline));
+  sdmmc_sleep_bounded_us(deadline, SDMMC_CMD_SETTLE_US);
+  return OS_RESULT_OK;
 }
 
 os_result sdmmc_cmd_select_card(os_sdmmc_slot *slot, os_deadline deadline)
