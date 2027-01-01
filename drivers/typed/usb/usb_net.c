@@ -24,6 +24,7 @@ typedef struct usb_net_sync_priv
   bool                   tx_submitting;
   bool                   rx_peeking;
   bool                   rx_draining;
+  bool                   netif_up;
 } usb_net_sync_priv;
 
 typedef struct net_probe_ctx
@@ -471,11 +472,22 @@ static os_result usb_net_bridge_ifup(os_netdev_bridge *bridge)
 {
   struct os_usb_net_port *port =
     OS_CONTAINER_OF(bridge, struct os_usb_net_port, bridge);
+  usb_net_sync_priv *priv = net_priv(port);
+  irqstate_t flags;
 
-  if (!os_typed_dev_is_ready_acq(&net_priv(port)->sync.slot_state))
+  if (!os_typed_dev_is_ready_acq(&priv->sync.slot_state))
     {
       return usb_class_res(OS_UNAVAILABLE);
     }
+
+  flags = spin_lock_irqsave(&priv->sync.session.lock);
+  if (os_typed_session_is_resetting_locked(&priv->sync.session))
+    {
+      spin_unlock_irqrestore(&priv->sync.session.lock, flags);
+      return usb_class_res(OS_UNAVAILABLE);
+    }
+  priv->netif_up = true;
+  spin_unlock_irqrestore(&priv->sync.session.lock, flags);
 
   (void)net_arm_rx(port);
   return OS_RESULT_OK;
@@ -483,7 +495,36 @@ static os_result usb_net_bridge_ifup(os_netdev_bridge *bridge)
 
 static void usb_net_bridge_ifdown(os_netdev_bridge *bridge)
 {
-  (void)bridge;
+  struct os_usb_net_port *port =
+    OS_CONTAINER_OF(bridge, struct os_usb_net_port, bridge);
+  usb_net_sync_priv *priv = net_priv(port);
+  bool should_rearm = false;
+  irqstate_t flags;
+
+  if (!os_typed_dev_is_inited_or_ready_acq(&priv->sync.slot_state))
+    {
+      return;
+    }
+
+  flags = spin_lock_irqsave(&priv->sync.session.lock);
+  priv->netif_up = false;
+  if (!priv->rx_peeking && port->rx_dgram_count > port->rx_dgram_head)
+    {
+      port->rx_dropped_frames = os_typed_sat_add_u32(
+        port->rx_dropped_frames,
+        (uint32_t)(port->rx_dgram_count - port->rx_dgram_head));
+      port->rx_dgram_head = 0u;
+      port->rx_dgram_count = 0u;
+    }
+  should_rearm =
+    !os_typed_session_is_resetting_locked(&priv->sync.session) &&
+    net_need_rx_rearm_locked(port);
+  spin_unlock_irqrestore(&priv->sync.session.lock, flags);
+
+  if (should_rearm)
+    {
+      (void)net_arm_rx(port);
+    }
 }
 
 static os_result usb_net_bridge_tx_begin(os_netdev_bridge *bridge,
@@ -508,7 +549,7 @@ static os_result usb_net_bridge_tx_begin(os_netdev_bridge *bridge,
 
   flags = spin_lock_irqsave(&priv->sync.session.lock);
 
-  if (!port->configured || !port->link_up ||
+  if (!port->configured || !port->link_up || !priv->netif_up ||
       os_typed_session_is_resetting_locked(&priv->sync.session) ||
       port->active_mps == 0u || port->tx_busy || priv->tx_submitting)
     {
@@ -608,6 +649,7 @@ static os_result usb_net_bridge_tx_commit(os_netdev_bridge *bridge,
   mps = port->tx_pending_mps;
   max_in = port->tx_pending_max_in;
   if (port->conn_gen != token || !port->configured || !port->link_up ||
+      !priv->netif_up ||
       os_typed_session_is_resetting_locked(&priv->sync.session) || mps == 0u)
     {
       if (port->conn_gen == token)
@@ -685,7 +727,7 @@ static bool usb_net_bridge_rx_peek(os_netdev_bridge *bridge,
     }
 
   flags = spin_lock_irqsave(&priv->sync.session.lock);
-  if (!port->configured || !port->link_up ||
+  if (!port->configured || !port->link_up || !priv->netif_up ||
       os_typed_session_is_resetting_locked(&priv->sync.session) ||
       priv->rx_peeking || priv->rx_draining ||
       port->rx_dgram_head >= port->rx_dgram_count)
@@ -750,6 +792,13 @@ static bool usb_net_bridge_rx_consume(os_netdev_bridge *bridge,
         }
 
       port->rx_dgram_head++;
+      if (!priv->netif_up && port->rx_dgram_head < port->rx_dgram_count)
+        {
+          port->rx_dropped_frames = os_typed_sat_add_u32(
+            port->rx_dropped_frames,
+            (uint32_t)(port->rx_dgram_count - port->rx_dgram_head));
+          port->rx_dgram_head = port->rx_dgram_count;
+        }
       if (port->rx_dgram_head >= port->rx_dgram_count)
         {
           port->rx_dgram_head = 0u;
@@ -1713,14 +1762,28 @@ static void net_fn_on_ep_out_done(os_usb_function *fn,
           port->rx_ntb_count = os_typed_sat_add_u32(port->rx_ntb_count, 1u);
           port->rx_dropped_frames =
             os_typed_sat_add_u32(port->rx_dropped_frames, dropped);
-          if (count > 0u)
+          if (!priv->netif_up)
             {
-              memcpy(port->rx_dgrams, parsed,
-                     (size_t)count * sizeof(parsed[0]));
+              /* Upper netdev is DOWN: discard parsed datagrams and immediately
+               * re-arm Bulk OUT so the USB host never stalls on Bulk OUT NAKs
+               * and resets a shared composite USB device.
+               */
+              port->rx_dropped_frames =
+                os_typed_sat_add_u32(port->rx_dropped_frames, (uint32_t)count);
+              port->rx_dgram_head = 0u;
+              port->rx_dgram_count = 0u;
             }
-          port->rx_dgram_head = 0u;
-          port->rx_dgram_count = count;
-          notify_rxready = (count > 0u);
+          else
+            {
+              if (count > 0u)
+                {
+                  memcpy(port->rx_dgrams, parsed,
+                         (size_t)count * sizeof(parsed[0]));
+                }
+              port->rx_dgram_head = 0u;
+              port->rx_dgram_count = count;
+              notify_rxready = (count > 0u);
+            }
         }
     }
 
@@ -1847,6 +1910,7 @@ static os_result net_probe_init_port(os_typed_dev_sync *sync,
   priv->tx_submitting = false;
   priv->rx_peeking = false;
   priv->rx_draining = false;
+  priv->netif_up = false;
 
   port->parent = parent;
   port->config = *nctx->cfg;

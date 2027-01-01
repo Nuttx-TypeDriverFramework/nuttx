@@ -3410,6 +3410,54 @@ static int test_console_syslog_partial_tx_no_duplicate(void)
   TEST_CHECK(g_w6.lowputc_len == 5u);
   TEST_CHECK(memcmp(g_w6.lowputc_buf, "sig\r\n", 5u) == 0);
 
+  /* Case 9: Held tx_lock (simulating TSTATE_TASK_DEBUG_FROZEN holder) times
+   * out boundedly and falls back cleanly to lowputc without deadlocking.
+   */
+  {
+    const struct file_operations *fops = os_console_host_fops();
+    HANDLE w_ent = CreateEventW(NULL, TRUE, FALSE, NULL);
+    HANDLE w_rel = CreateEventW(NULL, TRUE, FALSE, NULL);
+    w6_write_arg wa;
+    irqstate_t flags;
+    uint64_t t0_ms;
+    uint64_t elapsed_ms;
+    ssize_t n;
+
+    TEST_CHECK(w_ent != NULL && w_rel != NULL);
+    w6_clear_captures();
+    flags = spin_lock_irqsave(&g_w6.lock);
+    g_w6.write_entered_ev = w_ent;
+    g_w6.write_release_ev = w_rel;
+    spin_unlock_irqrestore(&g_w6.lock, flags);
+
+    wa.fops = fops;
+    wa.data = "hold";
+    wa.len = 4u;
+    wa.ret = -1;
+    th = CreateThread(NULL, 0u, w6_write_thread, &wa, 0u, NULL);
+    TEST_CHECK(th != NULL);
+    TEST_CHECK(WaitForSingleObject(w_ent, 2000u) == WAIT_OBJECT_0);
+
+    t0_ms = (uint64_t)GetTickCount64();
+    n = os_console_host_syslog_write("frz\n", 4u);
+    elapsed_ms = (uint64_t)GetTickCount64() - t0_ms;
+
+    TEST_CHECK(n == 4);
+    TEST_CHECK(elapsed_ms < 1500u);
+    TEST_CHECK(g_w6.typed_len == 0u);
+    TEST_CHECK(g_w6.lowputc_len == 5u);
+    TEST_CHECK(memcmp(g_w6.lowputc_buf, "frz\r\n", 5u) == 0);
+
+    SetEvent(w_rel);
+    TEST_CHECK(WaitForSingleObject(th, 2000u) == WAIT_OBJECT_0);
+    CloseHandle(th);
+    CloseHandle(w_ent);
+    CloseHandle(w_rel);
+    TEST_CHECK(wa.ret == 4);
+    TEST_CHECK(g_w6.typed_len == 4u);
+    TEST_CHECK(memcmp(g_w6.typed_buf, "hold", 4u) == 0);
+  }
+
   os_console_host_reset();
   return 0;
 }

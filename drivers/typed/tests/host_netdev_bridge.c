@@ -348,7 +348,7 @@ void os_netdev_bridge_rxready(os_netdev_bridge *bridge)
 
   b = host_priv(bridge);
   flags = spin_lock_irqsave(&b->lock);
-  if (host_is_reg_locked(b))
+  if (host_is_reg_locked(b) && b->ifup)
     {
       b->rxready_count++;
     }
@@ -367,9 +367,9 @@ void os_netdev_bridge_txdone_n(os_netdev_bridge *bridge, uint32_t count)
 
   b = host_priv(bridge);
   flags = spin_lock_irqsave(&b->lock);
-  host_advance_tx_done_locked(b, count);
-  if (host_is_reg_locked(b))
+  if (host_is_reg_locked(b) && b->ifup)
     {
+      host_advance_tx_done_locked(b, count);
       b->txdone_count++;
     }
   spin_unlock_irqrestore(&b->lock, flags);
@@ -487,7 +487,7 @@ int os_netdev_bridge_host_transmit(os_netdev_bridge *bridge,
   os_netdev_bridge_host_reclaim(bridge);
 
   flags = spin_lock_irqsave(&b->lock);
-  busy = (!host_is_reg_locked(b) || b->tx_quota <= 0 ||
+  busy = (!host_is_reg_locked(b) || !b->ifup || b->tx_quota <= 0 ||
           b->tx_count >= b->tx_quota_max);
   spin_unlock_irqrestore(&b->lock, flags);
   if (busy)
@@ -516,7 +516,7 @@ int os_netdev_bridge_host_transmit(os_netdev_bridge *bridge,
   memcpy(dst, pkt->data, pkt->len);
 
   flags = spin_lock_irqsave(&b->lock);
-  if (!host_is_reg_locked(b) || b->tx_quota <= 0 ||
+  if (!host_is_reg_locked(b) || !b->ifup || b->tx_quota <= 0 ||
       b->tx_count >= b->tx_quota_max)
     {
       spin_unlock_irqrestore(&b->lock, flags);

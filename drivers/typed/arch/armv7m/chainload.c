@@ -1,7 +1,9 @@
 #include <nuttx/config.h>
 
+#include <arch/arm/src/armv7-m/fpb.h>
 #include <arch/arm/src/armv7-m/mpu.h>
 #include <arch/arm/src/armv7-m/nvic.h>
+#include <drivers/typed/arch/armv7m/mpu_range_eval.h>
 #include <drivers/typed/core/internal.h>
 #include <drivers/typed/platform/platform_internal.h>
 #include <nuttx/irq.h>
@@ -28,6 +30,17 @@ _Static_assert(NVIC_DCCISW == ARMV7M_SCB_ASM_BASE + UINT32_C(0x274),
                "NVIC_DCCISW offset mismatch");
 _Static_assert(NVIC_CFGCON_DC == UINT32_C(0x10000),
                "NVIC_CFGCON_DC bit mismatch");
+_Static_assert(MPU_RASR_ENABLE == UINT32_C(1),
+               "MPU_RASR_ENABLE bit mismatch");
+_Static_assert(MPU_RASR_SIZE_SHIFT == 1 &&
+               MPU_RASR_SIZE_MASK == (UINT32_C(0x1F) << 1),
+               "MPU_RASR_SIZE layout mismatch");
+_Static_assert(MPU_RASR_SRD_SHIFT == 8 &&
+               MPU_RASR_SRD_MASK == (UINT32_C(0xFF) << 8),
+               "MPU_RASR_SRD layout mismatch");
+_Static_assert(MPU_RASR_AP_SHIFT == 24 &&
+               MPU_RASR_AP_MASK == (UINT32_C(7) << 24),
+               "MPU_RASR_AP layout mismatch");
 
 static inline uint32_t armv7m_mmio_read32(uintptr_t addr)
 {
@@ -54,94 +67,14 @@ static size_t armv7m_vtor_align_bytes(size_t table_bytes)
                                              : align;
 }
 
-static bool armv7m_mpu_ap_priv_readable(uint32_t ap)
+bool os_platform_mem_range_accessible(uintptr_t start, size_t len, bool write)
 {
-  switch (ap)
-    {
-      case 1u: /* P:RW U:None */
-      case 2u: /* P:RW U:RO   */
-      case 3u: /* P:RW U:RW   */
-      case 5u: /* P:RO U:None */
-      case 6u: /* P:RO U:RO   */
-      case 7u: /* P:RO U:RO (architectural alias) */
-        return true;
-
-      default:
-        return false;
-    }
-}
-
-/* Check whether a single byte address is readable in privileged mode under
- * the live PMSAv7 MPU configuration (caller holds critical section and
- * saves/restores MPU_RNR).
- */
-static bool armv7m_mpu_addr_priv_readable_locked(uint32_t addr,
-                                                 uint32_t ctrl,
-                                                 uint32_t dregion)
-{
-  uint32_t r;
-
-  for (r = dregion; r > 0u; r--)
-    {
-      uint32_t idx = r - 1u;
-      uint32_t rbar;
-      uint32_t rasr;
-      uint32_t size_field;
-
-      armv7m_mmio_write32(MPU_RNR, idx);
-      rbar = armv7m_mmio_read32(MPU_RBAR);
-      rasr = armv7m_mmio_read32(MPU_RASR);
-
-      if ((rasr & MPU_RASR_ENABLE) == 0u)
-        {
-          continue;
-        }
-
-      size_field = (rasr & MPU_RASR_SIZE_MASK) >> MPU_RASR_SIZE_SHIFT;
-      if (size_field < 4u)
-        {
-          continue;
-        }
-
-      if (size_field < 31u)
-        {
-          uint32_t region_size = UINT32_C(1) << (size_field + 1u);
-          uint32_t region_mask = ~(region_size - 1u);
-
-          if ((addr & region_mask) != (rbar & region_mask))
-            {
-              continue;
-            }
-        }
-
-      /* Subregion disable bits apply only to regions >= 256 bytes (SIZE >= 7). */
-      if (size_field >= 7u)
-        {
-          uint32_t srd = (rasr & MPU_RASR_SRD_MASK) >> MPU_RASR_SRD_SHIFT;
-          uint32_t sr_idx = (addr >> (size_field - 2u)) & 7u;
-
-          if ((srd & (UINT32_C(1) << sr_idx)) != 0u)
-            {
-              continue;
-            }
-        }
-
-      /* Highest-numbered matching enabled region wins. */
-      return armv7m_mpu_ap_priv_readable(
-          (rasr & MPU_RASR_AP_MASK) >> MPU_RASR_AP_SHIFT);
-    }
-
-  /* No MPU region matched: fall back to background map iff PRIVDEFENA == 1. */
-  return (ctrl & MPU_CTRL_PRIVDEFENA) != 0u;
-}
-
-static bool armv7m_mpu_range_priv_readable(uintptr_t start, size_t len)
-{
+  armv7m_mpu_region_desc regions[ARMV7M_MPU_MAX_REGIONS];
   irqstate_t flags;
   uint32_t dregion;
   uint32_t ctrl;
   uint32_t saved_rnr;
-  bool ok;
+  uint32_t i;
 
   if (len == 0u || start > UINTPTR_MAX - (len - 1u))
     {
@@ -156,16 +89,35 @@ static bool armv7m_mpu_range_priv_readable(uintptr_t start, size_t len)
   if (dregion == 0u || (ctrl & MPU_CTRL_ENABLE) == 0u)
     {
       leave_critical_section(flags);
-      return true;
+      return armv7m_mpu_eval_range_accessible(
+          (uint32_t)start, (uint32_t)len, write,
+          false, false, NULL, 0u);
+    }
+
+  if (dregion > ARMV7M_MPU_MAX_REGIONS)
+    {
+      leave_critical_section(flags);
+      return false;
     }
 
   saved_rnr = armv7m_mmio_read32(MPU_RNR);
-  ok = armv7m_mpu_addr_priv_readable_locked((uint32_t)start, ctrl, dregion) &&
-       armv7m_mpu_addr_priv_readable_locked((uint32_t)(start + len - 1u),
-                                            ctrl, dregion);
+  for (i = 0u; i < dregion; i++)
+    {
+      uint32_t rbar;
+      uint32_t rasr;
+
+      armv7m_mmio_write32(MPU_RNR, i);
+      rbar = armv7m_mmio_read32(MPU_RBAR);
+      rasr = armv7m_mmio_read32(MPU_RASR);
+      armv7m_mpu_decode_region(rbar, rasr, &regions[i]);
+    }
   armv7m_mmio_write32(MPU_RNR, saved_rnr);
   leave_critical_section(flags);
-  return ok;
+
+  return armv7m_mpu_eval_range_accessible(
+      (uint32_t)start, (uint32_t)len, write,
+      true, (ctrl & MPU_CTRL_PRIVDEFENA) != 0u,
+      regions, dregion);
 }
 
 static const os_memory_window *find_exec_window(
@@ -283,7 +235,7 @@ static os_result armv7m_chainload_validate(uintptr_t image_base,
       return os_plat_res(OS_INVALID_ARGUMENT);
     }
 
-  if (!armv7m_mpu_range_priv_readable(image_base, 8u))
+  if (!os_platform_mem_range_accessible(image_base, 8u, false))
     {
       return os_plat_res(OS_INVALID_ARGUMENT);
     }
@@ -416,6 +368,17 @@ static void __attribute__((noinline)) armv7m_chainload_jump(
 
   armv7m_mmio_write32(MPU_CTRL, 0u);
   __asm__ volatile ("dsb sy\n\tisb sy" ::: "memory");
+
+  if ((armv7m_mmio_read32(NVIC_DHCSR) & NVIC_DHCSR_C_DEBUGEN) == 0u)
+    {
+      armv7m_mmio_write32(NVIC_DEMCR,
+                          armv7m_mmio_read32(NVIC_DEMCR) &
+                          ~(uint32_t)(NVIC_DEMCR_MONEN |
+                                      NVIC_DEMCR_MONPEND |
+                                      NVIC_DEMCR_MONSTEP));
+      armv7m_mmio_write32(FPB_CTRL, (uint32_t)FPB_CTRL_KEY);
+      __asm__ volatile ("dsb sy\n\tisb sy" ::: "memory");
+    }
 
 #ifdef CONFIG_ARCH_FPU
   armv7m_mmio_write32(NVIC_FPCCR,

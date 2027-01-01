@@ -654,6 +654,37 @@ int nxmutex_lock(mutex_t *mutex)
   return 0;
 }
 
+int nxmutex_ticklock(mutex_t *mutex, uint32_t delay)
+{
+  HANDLE h;
+  DWORD timeout_ms;
+  DWORD rc;
+  int inj_err = 0;
+
+  h = host_mutex_ensure_handle(mutex);
+  if (h == NULL)
+    {
+      return -EINVAL;
+    }
+
+  if (host_fault_consume_mutex_lock(&inj_err))
+    {
+      return inj_err;
+    }
+
+  timeout_ms = (delay == UINT32_MAX) ? (UINT32_MAX - 1u) : (DWORD)delay;
+  rc = WaitForSingleObject(h, timeout_ms);
+  if (rc == WAIT_OBJECT_0)
+    {
+      __atomic_store_n(&mutex->opaque[2], (uintptr_t)GetCurrentThreadId(),
+                       __ATOMIC_RELAXED);
+      __atomic_store_n(&mutex->opaque[1], 1u, __ATOMIC_RELEASE);
+      return 0;
+    }
+
+  return rc == WAIT_TIMEOUT ? -ETIMEDOUT : -EINVAL;
+}
+
 int nxmutex_trylock(mutex_t *mutex)
 {
   HANDLE h;

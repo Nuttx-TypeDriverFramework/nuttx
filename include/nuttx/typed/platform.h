@@ -248,6 +248,7 @@ void os_platform_set_chainload_ops(const os_platform_chainload_ops *ops);
 
 bool os_platform_chainload_valid(uintptr_t image_base);
 os_result os_platform_chainload(uintptr_t image_base);
+bool os_platform_mem_range_accessible(uintptr_t start, size_t len, bool write);
 
 os_result os_board_late_hook(void);
 

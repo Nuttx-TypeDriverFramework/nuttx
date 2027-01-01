@@ -3546,6 +3546,7 @@ static int test_s8_usb_dev_ep_and_classes_smp(void)
     TEST_CHECK(os_usb_bulk_driver.probe(&devs[2], NULL).code == OS_OK);
     TEST_CHECK(os_usb_msc_driver.probe(&devs[3], NULL).code == OS_OK);
     TEST_CHECK(os_usb_net_driver.probe(&devs[4], NULL).code == OS_OK);
+    TEST_CHECK(os_netdev_bridge_host_ifup(&s_net.port.bridge) == 0);
 
     TEST_CHECK(os_usb_dev_open_device(&devs[0], &udev_h).code == OS_OK);
     TEST_CHECK(os_usb_dev_connect(udev_h).code == OS_OK);

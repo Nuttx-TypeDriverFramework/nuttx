@@ -14,6 +14,7 @@ typedef struct host_mutex_s
 int nxmutex_init(mutex_t *mutex);
 int nxmutex_destroy(mutex_t *mutex);
 int nxmutex_lock(mutex_t *mutex);
+int nxmutex_ticklock(mutex_t *mutex, uint32_t delay);
 int nxmutex_trylock(mutex_t *mutex);
 int nxmutex_unlock(mutex_t *mutex);
 bool nxmutex_is_locked(mutex_t *mutex);

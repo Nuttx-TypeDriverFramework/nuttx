@@ -693,7 +693,9 @@ static int run_speed_suite(os_usb_speed speed)
   TEST_CHECK(os_netdev_bridge_host_get_stats(&g_usb_net_inst.port.bridge, &bstats));
   TEST_CHECK(bstats.registered);
   TEST_CHECK(!bstats.carrier_on);
+  TEST_CHECK(!bstats.ifup);
   TEST_CHECK(strcmp(bstats.ifname, "usb0") == 0);
+  TEST_CHECK(os_netdev_bridge_host_ifup(&g_usb_net_inst.port.bridge) == 0);
   {
     uint8_t expected_dev_mac[6];
     memcpy(expected_dev_mac, k_valid_mac, 6u);
@@ -1197,6 +1199,7 @@ static int bring_up_ncm_link(os_usb_speed speed, os_usb_net *out_handle)
   init_fixture(is_hs);
   TEST_CHECK(mock_udc_probe(&g_devs[0]).code == OS_OK);
   TEST_CHECK(os_usb_net_driver.probe(&g_devs[1], g_devs[1].hw_config).code == OS_OK);
+  TEST_CHECK(os_netdev_bridge_host_ifup(&g_usb_net_inst.port.bridge) == 0);
 
   TEST_CHECK(os_usb_net_open_device(&g_devs[1], out_handle).code == OS_OK);
 
@@ -1587,6 +1590,7 @@ static int test_two_stage_rx_unaligned_ntb_max_hs(void)
 
   TEST_CHECK(mock_udc_probe(&g_devs[0]).code == OS_OK);
   TEST_CHECK(os_usb_net_driver.probe(&g_devs[1], g_devs[1].hw_config).code == OS_OK);
+  TEST_CHECK(os_netdev_bridge_host_ifup(&g_usb_net_inst.port.bridge) == 0);
 
   TEST_CHECK(os_usb_net_open_device(&g_devs[1], &net_h).code == OS_OK);
 
@@ -2810,6 +2814,7 @@ static int test_d3_f03_ncm_rx_arm_fail_closed_and_self_heal(void)
   TEST_CHECK(!g_udc.ep_out_armed[NCM_EP_BULK_NUM]);
 
   /* Retry SET_INTERFACE(alt 1) succeeds and brings link UP cleanly */
+  TEST_CHECK(os_netdev_bridge_host_ifup(&g_usb_net_inst.port.bridge) == 0);
   send_ep0_out_setup(0x01u, OS_USB_REQ_SET_INTERFACE, 1u, NCM_DATA_IF,
                      NULL, 0u);
   TEST_CHECK(!g_udc.ep0_stalled);
@@ -2885,6 +2890,120 @@ static int test_d3_f03_ncm_rx_arm_fail_closed_and_self_heal(void)
   TEST_CHECK(g_udc.ep_out_armed[NCM_EP_BULK_NUM]);
 
   TEST_CHECK(os_usb_net_set_listener(net_h, NULL, 0u).code == OS_OK);
+  TEST_CHECK(os_usb_net_close(net_h, OS_DEADLINE_MS(500u)).code == OS_OK);
+  os_usb_net_family_reset();
+  os_usb_dev_family_reset();
+  os_platform_reset();
+  return 0;
+}
+
+/* [REAL-SILICON-REGRESSION] When netdev is DOWN (!ifup — boot default before
+ * `ifup usb0` or after `ifdown usb0`), Bulk OUT MUST discard incoming NTBs and
+ * immediately re-arm so the USB host (e.g. Win11 usbncm.sys) never hits a Bulk
+ * OUT NAK timeout and resets the entire shared composite USB device.
+ */
+static int test_ifdown_drops_rx_and_rearms_bulk_out(void)
+{
+  os_usb_net net_h = OS_USB_NET_INVALID;
+  os_usb_dev dev_h = OS_USB_DEV_INVALID;
+  os_usb_net_state st;
+  os_netdev_host_bridge_stats bstats;
+  os_netdev_host_pkt rx_out;
+  os_netdev_host_pkt tx_pkt;
+  uint8_t f0[64];
+  uint8_t f1[96];
+  uint8_t f2[48];
+  const uint8_t *frames[3] = { f0, f1, f2 };
+  uint16_t lens[3] = { sizeof(f0), sizeof(f1), sizeof(f2) };
+  uint8_t ntb_buf[512];
+  uint32_t ntb_len;
+
+  fill_pattern(f0, sizeof(f0), 0x11u);
+  fill_pattern(f1, sizeof(f1), 0x22u);
+  fill_pattern(f2, sizeof(f2), 0x33u);
+
+  /* 1. Boot default: netdev is DOWN (!ifup) when host selects Alt 1 */
+  init_fixture(false);
+  TEST_CHECK(mock_udc_probe(&g_devs[0]).code == OS_OK);
+  TEST_CHECK(os_usb_net_driver.probe(&g_devs[1], g_devs[1].hw_config).code == OS_OK);
+  TEST_CHECK(os_usb_net_open_device(&g_devs[1], &net_h).code == OS_OK);
+  TEST_CHECK(os_usb_dev_open_device(&g_devs[0], &dev_h).code == OS_OK);
+  TEST_CHECK(os_usb_dev_connect(dev_h).code == OS_OK);
+  TEST_CHECK(os_usb_dev_close(dev_h, OS_DEADLINE_MS(500u)).code == OS_OK);
+
+  os_usb_udc_on_reset(g_udc.port, OS_USB_SPEED_FULL);
+  send_ep0_out_setup(0x00u, OS_USB_REQ_SET_ADDRESS, 7u, 0u, NULL, 0u);
+  send_ep0_out_setup(0x00u, OS_USB_REQ_SET_CONFIGURATION, 1u, 0u, NULL, 0u);
+  send_ep0_out_setup(0x01u, OS_USB_REQ_SET_INTERFACE, 1u, NCM_DATA_IF, NULL, 0u);
+  TEST_CHECK(!g_udc.ep0_stalled && g_udc.ep_out_armed[NCM_EP_BULK_NUM]);
+  complete_ep_in(NCM_EP_INT_ADDR);
+  complete_ep_in(NCM_EP_INT_ADDR);
+
+  /* TX while !ifup rejected cleanly */
+  memset(&tx_pkt, 0, sizeof(tx_pkt));
+  tx_pkt.len = 60u;
+  TEST_CHECK(os_netdev_bridge_host_transmit(&g_usb_net_inst.port.bridge, &tx_pkt) == -EBUSY);
+
+  /* Send two consecutive multi-stage NTBs (3 frames each) while !ifup:
+   * Bulk OUT MUST stay armed after BOTH, never wedging, with rxready_count == 0.
+   */
+  ntb_len = build_valid_ntb16_multi(ntb_buf, sizeof(ntb_buf), 1u, frames, lens, 3u);
+  TEST_CHECK(ntb_len > OS_USB_FS_BULK_MPS);
+  inject_bulk_out(ntb_buf, ntb_len);
+  TEST_CHECK(g_udc.ep_out_armed[NCM_EP_BULK_NUM]);
+  TEST_CHECK(g_usb_net_inst.port.rx_dgram_count == 0u);
+
+  inject_bulk_out(ntb_buf, ntb_len);
+  TEST_CHECK(g_udc.ep_out_armed[NCM_EP_BULK_NUM]);
+  TEST_CHECK(g_usb_net_inst.port.rx_dgram_count == 0u);
+
+  TEST_CHECK(os_netdev_bridge_host_get_stats(&g_usb_net_inst.port.bridge, &bstats));
+  TEST_CHECK(!bstats.ifup && bstats.rxready_count == 0u);
+  TEST_CHECK(!os_netdev_bridge_host_receive(&g_usb_net_inst.port.bridge, &rx_out));
+  TEST_CHECK(os_usb_net_get_state(net_h, &st).code == OS_OK);
+  TEST_CHECK(st.rx_ntb_count == 2u && st.rx_frames == 0u && st.rx_dropped_frames == 6u);
+
+  /* 2. Bring netdev UP -> next NTB delivers normally with backpressure,
+   *    then ifdown BEFORE consumption MUST flush queue and re-arm Bulk OUT!
+   */
+  TEST_CHECK(os_netdev_bridge_host_ifup(&g_usb_net_inst.port.bridge) == 0);
+  inject_bulk_out(ntb_buf, ntb_len);
+  TEST_CHECK(!g_udc.ep_out_armed[NCM_EP_BULK_NUM]);
+  TEST_CHECK(g_usb_net_inst.port.rx_dgram_count == 3u);
+
+  os_netdev_bridge_host_ifdown(&g_usb_net_inst.port.bridge);
+  TEST_CHECK(g_udc.ep_out_armed[NCM_EP_BULK_NUM]);
+  TEST_CHECK(g_usb_net_inst.port.rx_dgram_count == 0u);
+  TEST_CHECK(os_usb_net_get_state(net_h, &st).code == OS_OK);
+  TEST_CHECK(st.rx_dropped_frames == 9u);
+
+  /* 3. Concurrent ifdown while rx_peek() is in progress on 3-frame NTB:
+   *    rx_consume() MUST discard remaining 2 frames and re-arm Bulk OUT!
+   */
+  TEST_CHECK(os_netdev_bridge_host_ifup(&g_usb_net_inst.port.bridge) == 0);
+  inject_bulk_out(ntb_buf, ntb_len);
+  TEST_CHECK(!g_udc.ep_out_armed[NCM_EP_BULK_NUM]);
+  {
+    const uint8_t *frame = NULL;
+    uint16_t flen = 0u;
+    uint32_t tok = 0u;
+    TEST_CHECK(g_usb_net_inst.port.bridge.ops->rx_peek(
+                 &g_usb_net_inst.port.bridge, &frame, &flen, &tok));
+    TEST_CHECK(flen == sizeof(f0) && memcmp(frame, f0, sizeof(f0)) == 0);
+
+    /* ifdown while peeking must NOT invalidate peeked frame or re-arm early */
+    os_netdev_bridge_host_ifdown(&g_usb_net_inst.port.bridge);
+    TEST_CHECK(!g_udc.ep_out_armed[NCM_EP_BULK_NUM]);
+
+    /* Consuming peeked frame drops remaining 2 datagrams & immediately re-arms */
+    TEST_CHECK(g_usb_net_inst.port.bridge.ops->rx_consume(
+                 &g_usb_net_inst.port.bridge, tok, true));
+    TEST_CHECK(g_udc.ep_out_armed[NCM_EP_BULK_NUM]);
+    TEST_CHECK(g_usb_net_inst.port.rx_dgram_count == 0u);
+  }
+  TEST_CHECK(os_usb_net_get_state(net_h, &st).code == OS_OK);
+  TEST_CHECK(st.rx_frames == 1u && st.rx_dropped_frames == 11u);
+
   TEST_CHECK(os_usb_net_close(net_h, OS_DEADLINE_MS(500u)).code == OS_OK);
   os_usb_net_family_reset();
   os_usb_dev_family_reset();
@@ -2972,6 +3091,12 @@ int main(void)
       return 1;
     }
 
-  printf("ALL test_usb_net_ncm (FS + HS + Two-Stage RX + Int IN Abort + Malformed Fuzz + Gate 6 + Reset + Wave 5B + R2 + D3-F2) PASSED!\n");
+  printf("Running test_usb_net_ncm ([IFDOWN-RX] netdev down drops RX and re-arms Bulk OUT)...\n");
+  if (test_ifdown_drops_rx_and_rearms_bulk_out() != 0)
+    {
+      return 1;
+    }
+
+  printf("ALL test_usb_net_ncm (FS + HS + Two-Stage RX + Int IN Abort + Malformed Fuzz + Gate 6 + Reset + Wave 5B + R2 + D3-F2 + IFDOWN-RX) PASSED!\n");
   return 0;
 }

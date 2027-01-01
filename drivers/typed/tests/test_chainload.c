@@ -1,3 +1,4 @@
+#include <drivers/typed/arch/armv7m/mpu_range_eval.h>
 #include <drivers/typed/platform/platform_internal.h>
 #include <nuttx/irq.h>
 #include <nuttx/typed/dma.h>
@@ -339,6 +340,120 @@ static const os_family_entry g_test_families[1] =
   }
 };
 
+static uint32_t make_rasr(uint8_t size_field, uint8_t ap, uint8_t srd, bool en)
+{
+  return (en ? UINT32_C(1) : UINT32_C(0)) |
+         ((uint32_t)(size_field & 0x1Fu) << 1u) |
+         ((uint32_t)srd << 8u) |
+         ((uint32_t)(ap & 7u) << 24u);
+}
+
+static int test_mpu_range_accessible(void)
+{
+  armv7m_mpu_region_desc regs[ARMV7M_MPU_MAX_REGIONS];
+
+  /* Arch/none stub overflow checks */
+  TEST_CHECK(!os_platform_mem_range_accessible(0x1000u, 0u, false));
+  TEST_CHECK(!os_platform_mem_range_accessible(UINTPTR_MAX - 3u, 8u, false));
+  TEST_CHECK(os_platform_mem_range_accessible(0x20000000u, 64u, true));
+
+  /* Setup H723-like MPU table:
+   *   MPU[0]: 0x00000000..4GB   SIZE=31 AP=0 (catch-all fault)
+   *   MPU[1]: 0x08000000..1MB   SIZE=19 AP=5 (internal Flash P:RO)
+   *   MPU[2]: 0x24000000..512KB SIZE=18 AP=3 (AXI SRAM P:RW)
+   *   MPU[15]: 0x080F9000..1KB  SIZE=9  AP=0 (interior VAC blob hole)
+   */
+  memset(regs, 0, sizeof(regs));
+  armv7m_mpu_decode_region(UINT32_C(0x00000000),
+                           make_rasr(31u, 0u, 0u, true), &regs[0]);
+  armv7m_mpu_decode_region(UINT32_C(0x08000000),
+                           make_rasr(19u, 5u, 0u, true), &regs[1]);
+  armv7m_mpu_decode_region(UINT32_C(0x24000000),
+                           make_rasr(18u, 3u, 0u, true), &regs[2]);
+  armv7m_mpu_decode_region(UINT32_C(0x080F9000),
+                           make_rasr(9u, 0u, 0u, true), &regs[15]);
+
+  /* Null page guard & Flash interior VAC hole */
+  TEST_CHECK(!armv7m_mpu_eval_range_accessible(0x00000000u, 4u, false,
+                                               true, false, regs, 16u));
+  TEST_CHECK(!armv7m_mpu_eval_range_accessible(0x080F8000u, 0x2000u, false,
+                                               true, false, regs, 16u));
+  TEST_CHECK(armv7m_mpu_eval_range_accessible(0x080F8000u, 0x1000u, false,
+                                              true, false, regs, 16u));
+  TEST_CHECK(!armv7m_mpu_eval_range_accessible(0x080F8000u, 0x1000u, true,
+                                               true, false, regs, 16u));
+  TEST_CHECK(!armv7m_mpu_eval_range_accessible(0x080F9000u, 0x400u, false,
+                                               true, false, regs, 16u));
+  TEST_CHECK(armv7m_mpu_eval_range_accessible(0x080F9400u, 0xC00u, false,
+                                              true, false, regs, 16u));
+
+  /* AXI SRAM RW ok, 4 bytes past end fails on catch-all MPU[0] */
+  TEST_CHECK(armv7m_mpu_eval_range_accessible(0x24000000u, 0x80000u, true,
+                                              true, false, regs, 16u));
+  TEST_CHECK(!armv7m_mpu_eval_range_accessible(0x24000000u, 0x80004u, false,
+                                               true, false, regs, 16u));
+
+  /* System PPB [0xE0000000, 0xE0100000) bypasses MPU; straddling rejected */
+  TEST_CHECK(armv7m_mpu_eval_range_accessible(0xE000ED00u, 0x100u, true,
+                                              true, false, regs, 16u));
+  TEST_CHECK(!armv7m_mpu_eval_range_accessible(0xDFFFFFFCu, 8u, false,
+                                               true, false, regs, 16u));
+  TEST_CHECK(!armv7m_mpu_eval_range_accessible(0xE00FFFFCu, 8u, false,
+                                               true, false, regs, 16u));
+
+  /* Top of 32-bit space & wraparound */
+  TEST_CHECK(!armv7m_mpu_eval_range_accessible(0xFFFFFFFCu, 4u, false,
+                                               true, false, regs, 16u));
+  TEST_CHECK(!armv7m_mpu_eval_range_accessible(0xFFFFFFFCu, 8u, false,
+                                               true, false, regs, 16u));
+  armv7m_mpu_decode_region(UINT32_C(0x00000000),
+                           make_rasr(31u, 3u, 0u, true), &regs[0]);
+  TEST_CHECK(armv7m_mpu_eval_range_accessible(0xFFFFFFFCu, 4u, true,
+                                              true, false, regs, 16u));
+
+  /* Subregion disable (SRD) holes on matched and higher-priority regions */
+  memset(regs, 0, sizeof(regs));
+  armv7m_mpu_decode_region(UINT32_C(0x20000000),
+                           make_rasr(15u, 3u, 0x04u, true), &regs[0]); /* SR2 off */
+  TEST_CHECK(armv7m_mpu_eval_range_accessible(0x20000000u, 0x4000u, true,
+                                              true, false, regs, 2u));
+  TEST_CHECK(!armv7m_mpu_eval_range_accessible(0x20000000u, 0x8000u, false,
+                                               true, false, regs, 2u));
+  TEST_CHECK(armv7m_mpu_eval_range_accessible(0x20000000u, 0x8000u, true,
+                                              true, true, regs, 2u));
+
+  /* Higher-priority AP=0 region active only in subregion 3 (SRD=0xF7) */
+  memset(regs, 0, sizeof(regs));
+  armv7m_mpu_decode_region(UINT32_C(0x20000000),
+                           make_rasr(15u, 3u, 0u, true), &regs[0]);
+  armv7m_mpu_decode_region(UINT32_C(0x20000000),
+                           make_rasr(15u, 0u, 0xF7u, true), &regs[1]);
+  TEST_CHECK(!armv7m_mpu_eval_range_accessible(0x20000000u, 0x10000u, false,
+                                               true, false, regs, 2u));
+  TEST_CHECK(armv7m_mpu_eval_range_accessible(0x20000000u, 0x6000u, true,
+                                              true, false, regs, 2u));
+  TEST_CHECK(armv7m_mpu_eval_range_accessible(0x20008000u, 0x8000u, true,
+                                              true, false, regs, 2u));
+
+  /* Region < 256B (SIZE=4, 32B) ignores SRD=0xFF; AP=4 reserved denied */
+  memset(regs, 0, sizeof(regs));
+  armv7m_mpu_decode_region(UINT32_C(0x20000000),
+                           make_rasr(4u, 0u, 0xFFu, true), &regs[0]);
+  TEST_CHECK(!armv7m_mpu_eval_range_accessible(0x20000000u, 32u, false,
+                                               true, true, regs, 1u));
+  armv7m_mpu_decode_region(UINT32_C(0x20000000),
+                           make_rasr(10u, 4u, 0u, true), &regs[0]);
+  TEST_CHECK(!armv7m_mpu_eval_range_accessible(0x20000000u, 32u, false,
+                                               true, true, regs, 1u));
+
+  /* MPU disabled allows normal ranges, still rejects straddling PPB / zero */
+  TEST_CHECK(armv7m_mpu_eval_range_accessible(0x00000000u, 64u, true,
+                                              false, false, NULL, 0u));
+  TEST_CHECK(!armv7m_mpu_eval_range_accessible(0xDFFFFFFCu, 8u, false,
+                                               false, false, NULL, 0u));
+  return 0;
+}
+
 int main(void)
 {
   uint8_t dtb_blob[1024];
@@ -481,6 +596,11 @@ int main(void)
   os_platform_set_console_ops(NULL);
   os_platform_set_early_retire_hook(NULL);
   os_platform_reset();
+
+  if (test_mpu_range_accessible() != 0)
+    {
+      return 1;
+    }
 
   printf("PASS: test_chainload\n");
   return 0;

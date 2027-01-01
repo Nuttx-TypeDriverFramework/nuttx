@@ -14,6 +14,7 @@
 #include <termios.h>
 #include <nuttx/arch.h>
 #include <nuttx/ascii.h>
+#include <nuttx/clock.h>
 #include <nuttx/compiler.h>
 #include <nuttx/fs/fs.h>
 #include <nuttx/fs/ioctl.h>
@@ -42,8 +43,9 @@ _Static_assert(CONFIG_OS_CONSOLE_MAX_POLLWAITERS > 0,
 #define CONSOLE_RX_BUF_BYTES     64u
 #define CONSOLE_ECHO_BUF_BYTES   64u
 #define CONSOLE_FLUSH_MAX_CHUNKS 256u
-#define CONSOLE_TX_TIMEOUT_MS    1000u
-#define CONSOLE_CLOSE_TIMEOUT_MS 200u
+#define CONSOLE_TX_TIMEOUT_MS             1000u
+#define CONSOLE_CLOSE_TIMEOUT_MS          200u
+#define CONSOLE_SYSLOG_TX_LOCK_TIMEOUT_MS 50u
 #define CONSOLE_DEFAULT_OFLAG    (OPOST | ONLCR)
 #define CONSOLE_DEFAULT_TERMIOS \
   { .c_iflag = ICRNL, .c_oflag = CONSOLE_DEFAULT_OFLAG, \
@@ -1057,6 +1059,30 @@ void os_console_early_initialize(void)
 }
 
 #if defined(CONFIG_OS_CONSOLE) && defined(CONFIG_SYSLOG_REGISTER)
+static bool console_tx_lock_holder_debug_frozen(void)
+{
+#  ifdef __NuttX__
+  irqstate_t flags;
+  pid_t holder;
+  bool frozen = false;
+
+  flags = enter_critical_section();
+  holder = nxmutex_get_holder(&g_console.tx_lock);
+  if (holder >= 0)
+    {
+      FAR struct tcb_s *htcb = nxsched_get_tcb(holder);
+      if (htcb != NULL && htcb->task_state == TSTATE_TASK_DEBUG_FROZEN)
+        {
+          frozen = true;
+        }
+    }
+  leave_critical_section(flags);
+  return frozen;
+#  else
+  return false;
+#  endif
+}
+
 static ssize_t console_syslog_write_bytes(FAR const char *buf, size_t buflen)
 {
   if (buflen == 0u)
@@ -1067,7 +1093,11 @@ static ssize_t console_syslog_write_bytes(FAR const char *buf, size_t buflen)
     {
       return -EINVAL;
     }
-  if (console_can_use_typed_tx() && nxmutex_lock(&g_console.tx_lock) >= 0)
+  if (console_can_use_typed_tx() &&
+      !console_tx_lock_holder_debug_frozen() &&
+      nxmutex_ticklock(
+          &g_console.tx_lock,
+          (uint32_t)MSEC2TICK(CONSOLE_SYSLOG_TX_LOCK_TIMEOUT_MS)) >= 0)
     {
       if (console_is_handed_off())
         {

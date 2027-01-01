@@ -111,7 +111,9 @@ void up_irqinitialize(void)
   up_enable_irq(NVIC_IRQ_BUSFAULT);
   irq_attach(NVIC_IRQ_USAGEFAULT, arm_usagefault, NULL);
   up_enable_irq(NVIC_IRQ_USAGEFAULT);
-  arm_enable_dbgmonitor();
+#endif
+#ifdef CONFIG_ARCH_HAVE_DEBUG
   irq_attach(NVIC_IRQ_DBGMONITOR, arm_dbgmonitor, NULL);
+  arm_enable_dbgmonitor();
 #endif
 }

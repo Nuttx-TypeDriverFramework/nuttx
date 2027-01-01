@@ -20,6 +20,7 @@
 
 #ifdef __NuttX__
 #  include <assert.h>
+#  include <nuttx/arch.h>
 #  include <nuttx/board.h>
 #  include <nuttx/sched.h>
 #  if defined(CONFIG_FS_PROCFS) && !defined(CONFIG_DISABLE_MOUNTPOINT)
@@ -2597,5 +2598,15 @@ void board_late_initialize(void)
              os_platform_last_boot_error());
       PANIC();
     }
+}
+#endif
+
+#if defined(__NuttX__) && defined(CONFIG_TYPED_DRIVER_FRAMEWORK) && \
+    defined(CONFIG_BOARDCTL_RESET) && defined(CONFIG_ARCH_HAVE_RESET)
+__attribute__((weak)) int board_reset(int status)
+{
+  (void)status;
+  up_systemreset();
+  return 0;
 }
 #endif

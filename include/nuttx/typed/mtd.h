@@ -36,6 +36,7 @@ typedef struct os_mtd_info
 {
   uint64_t  total_bytes;
   uint32_t  erase_size;
+  uint32_t  block_erase_size; /* Block erase granularity in bytes; 0 means equal to erase_size */
   uint32_t  page_size;
   uint32_t  jedec_id;
   uintptr_t xip_base;

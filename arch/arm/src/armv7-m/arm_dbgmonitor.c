@@ -51,12 +51,12 @@
  * Pre-processor Definitions
  ****************************************************************************/
 
-/* 4 watchpoint, 4 hardware breakpoint, 32 software breakpoint,
+/* 4 watchpoint, 8 hardware breakpoint, 32 software breakpoint,
  * 1 single step
  */
 
 #define ARM_SWBREAK_MAX 32
-#define ARM_DEBUG_MAX   (4 + 4 + ARM_SWBREAK_MAX + 1)
+#define ARM_DEBUG_MAX   (4 + 8 + ARM_SWBREAK_MAX + 1)
 
 #define ARM_FPB_NUM() \
         (((getreg32(FPB_CTRL) & FPB_CTRL_NUM_CODE2_MASK) >> \
@@ -156,7 +156,11 @@ typedef CODE void (*arm_interrupt_callback_t)(FAR void *arg);
  ****************************************************************************/
 
 static struct arm_debug_s g_arm_debug[ARM_DEBUG_MAX];
-static struct arm_step_state_s g_arm_step_state;
+static struct arm_step_state_s g_arm_step_state =
+{
+  .breakpoint_type = -1,
+};
+static bool g_arm_dbgmonitor_initialized;
 static FAR struct tcb_s *g_arm_dbgmonitor_stopped_tcb;
 static FAR struct task_group_s *g_arm_dbgmonitor_debug_group;
 static FAR void *g_arm_dbgmonitor_context[CONFIG_SMP_NCPUS];
@@ -226,6 +230,75 @@ static void arm_dwt_init(void)
       putreg32(0, DWT_MASK0 + 16 * i);
       putreg32(0, DWT_FUNCTION0 + 16 * i);
     }
+}
+
+/****************************************************************************
+ * Name: arm_dbgmonitor_ensure_enabled
+ *
+ * Description:
+ *   Idempotently ensure the DebugMonitor exception and FPB/DWT units are
+ *   enabled when no external halting debugger (DHCSR.C_DEBUGEN) owns the
+ *   debug hardware.  Uses up_irq_save()/up_irq_restore() rather than
+ *   enter_critical_section() because this helper is also reachable from
+ *   up_irqinitialize() before nx_start() initializes g_readytorun.
+ *
+ * Returned Value:
+ *   OK on success; -EBUSY if an external halting debugger is active.
+ *
+ ****************************************************************************/
+
+static int arm_dbgmonitor_ensure_enabled(void)
+{
+  irqstate_t flags;
+  uint32_t i;
+  bool has_active = false;
+
+  flags = up_irq_save();
+
+  if ((getreg32(NVIC_DHCSR) & NVIC_DHCSR_C_DEBUGEN) != 0)
+    {
+      up_irq_restore(flags);
+      return -EBUSY;
+    }
+
+  if (g_arm_dbgmonitor_initialized &&
+      (getreg32(NVIC_DEMCR) & NVIC_DEMCR_MONEN) != 0)
+    {
+      up_irq_restore(flags);
+      return OK;
+    }
+
+  for (i = 0; i < ARM_DEBUG_MAX; i++)
+    {
+      if (g_arm_debug[i].type != DEBUGPOINT_NONE)
+        {
+          has_active = true;
+          break;
+        }
+    }
+
+  if (!has_active)
+    {
+      memset(&g_arm_step_state, 0, sizeof(g_arm_step_state));
+      g_arm_step_state.breakpoint_type = -1;
+      putreg32(FPB_CTRL_KEY, FPB_CTRL);
+      modifyreg32(NVIC_DEMCR,
+                  NVIC_DEMCR_MONEN | NVIC_DEMCR_MONPEND | NVIC_DEMCR_MONSTEP,
+                  NVIC_DEMCR_TRCENA);
+      UP_DSB();
+      UP_ISB();
+      arm_fpb_init();
+      arm_dwt_init();
+      putreg32(getreg32(NVIC_DFAULTS), NVIC_DFAULTS);
+    }
+
+  modifyreg32(NVIC_DEMCR, 0, NVIC_DEMCR_MONEN | NVIC_DEMCR_TRCENA);
+  UP_DSB();
+  UP_ISB();
+  g_arm_dbgmonitor_initialized = true;
+
+  up_irq_restore(flags);
+  return OK;
 }
 
 /****************************************************************************
@@ -451,6 +524,11 @@ static int arm_breakpoint_add(uintptr_t addr)
 
   if (revision == 0)
     {
+      if (addr >= 0x20000000u)
+        {
+          return -ENOTSUP;
+        }
+
       replace = (addr & 0x2) == 0 ? 1 : 2;
       fpb_comp = (addr & ~0x3) | FPB_COMP0_ENABLE_MASK |
                  (replace << FPB_COMP0_REPLACE_SHIFT);
@@ -506,6 +584,11 @@ static int arm_breakpoint_remove(uintptr_t addr)
 
   if (revision == 0)
     {
+      if (addr >= 0x20000000u)
+        {
+          return -ENOTSUP;
+        }
+
       replace = (addr & 0x2) == 0 ? 1 : 2;
       fpb_comp = (addr & ~0x3) | FPB_COMP0_ENABLE_MASK |
                  (replace << FPB_COMP0_REPLACE_SHIFT);
@@ -701,6 +784,13 @@ void arm_dbgmonitor_set_interrupt_callback(arm_interrupt_callback_t cb,
 void arm_dbgmonitor_request_interrupt(void)
 {
   irqstate_t flags = enter_critical_section();
+
+  if (arm_dbgmonitor_ensure_enabled() < 0)
+    {
+      leave_critical_section(flags);
+      return;
+    }
+
   g_arm_dbgmonitor_interrupt_pending = true;
   putreg32(getreg32(NVIC_DEMCR) | NVIC_DEMCR_MONPEND, NVIC_DEMCR);
   leave_critical_section(flags);
@@ -1764,6 +1854,13 @@ int up_debugpoint_add(int type, void *addr, size_t size,
   uint32_t i;
   uint32_t slot;
   int ret = -EINVAL;
+  int en_ret;
+
+  en_ret = arm_dbgmonitor_ensure_enabled();
+  if (en_ret < 0)
+    {
+      return en_ret;
+    }
 
 
   // 这里管理的是“用户可见”的 debugpoint 注册表。
@@ -1834,6 +1931,24 @@ int up_debugpoint_add(int type, void *addr, size_t size,
   if (type == DEBUGPOINT_SWBREAKPOINT && size != sizeof(uint16_t))
     {
       return -ENOTSUP;
+    }
+
+  if (type == DEBUGPOINT_SWBREAKPOINT)
+    {
+      uint32_t sw_count = 0;
+
+      for (i = 0; i < ARM_DEBUG_MAX; i++)
+        {
+          if (g_arm_debug[i].type == DEBUGPOINT_SWBREAKPOINT)
+            {
+              sw_count++;
+            }
+        }
+
+      if (sw_count >= ARM_SWBREAK_MAX)
+        {
+          return -ENOSPC;
+        }
     }
 
   for (slot = 0; slot < ARM_DEBUG_MAX; slot++)
@@ -1924,6 +2039,11 @@ int up_debugpoint_remove(int type, void *addr, size_t size)
       addr = (void *)((uintptr_t)addr & ~0x1);
     }
 
+  if (type == DEBUGPOINT_BREAKPOINT)
+    {
+      size = sizeof(uint16_t);
+    }
+
   for (i = 0; i < ARM_DEBUG_MAX; i++)
     {
       if (g_arm_debug[i].type == type &&
@@ -2004,17 +2124,9 @@ int up_debugpoint_remove(int type, void *addr, size_t size)
 
 int arm_enable_dbgmonitor(void)
 {
-  memset(&g_arm_step_state, 0, sizeof(g_arm_step_state));
-  g_arm_step_state.breakpoint_type = -1;
+  int ret = arm_dbgmonitor_ensure_enabled();
 
-  if (getreg32(NVIC_DHCSR) & NVIC_DHCSR_C_DEBUGEN)
-    {
-      return OK; // 已经处在外部调试模式（jtag/swo）时，直接返回。
-    }
-  arm_fpb_init();
-  arm_dwt_init();
-  modifyreg32(NVIC_DEMCR, 0, NVIC_DEMCR_MONEN | NVIC_DEMCR_TRCENA);
-  return OK;
+  return (ret == -EBUSY) ? OK : ret;
 }
 
 /****************************************************************************
