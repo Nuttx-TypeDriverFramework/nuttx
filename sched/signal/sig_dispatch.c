@@ -390,7 +390,14 @@ static int nxsig_alloc_dyn_pending(FAR irqstate_t *flags)
 
       /* We can't do memory allocations in idle task or interrupt */
 
-      if (up_interrupt_context() || sched_idletask())
+      if (up_interrupt_context())
+        {
+          return ((alloc_signal && sq_empty(&g_sigpendingirqsignal)) ||
+                  (alloc_sigact && sq_empty(&g_sigpendingirqaction)))
+                 ? -EAGAIN : OK;
+        }
+
+      if (sched_idletask())
         {
           return -EAGAIN;
         }

@@ -29,6 +29,9 @@
 #include <assert.h>
 #include <nuttx/debug.h>
 #include <inttypes.h>
+#ifdef CONFIG_ENABLE_ALL_SIGNALS
+#  include <signal.h>
+#endif
 
 #include <arch/irq.h>
 
@@ -63,6 +66,28 @@
 int arm_memfault(int irq, void *context, void *arg)
 {
   uint32_t cfsr = getreg32(NVIC_CFAULTS);
+
+#ifdef CONFIG_ENABLE_ALL_SIGNALS
+  if (arg != (void *)0xffffffff)
+    {
+      uint32_t mmfsr = cfsr & NVIC_CFAULTS_MEMFAULTSR_MASK;
+
+      if ((mmfsr & (NVIC_CFAULTS_DACCVIOL | NVIC_CFAULTS_IACCVIOL)) != 0 &&
+          (mmfsr & (NVIC_CFAULTS_MSTKERR | NVIC_CFAULTS_MUNSTKERR |
+                    NVIC_CFAULTS_MLSPERR)) == 0)
+        {
+          void *si_addr = (mmfsr & NVIC_CFAULTS_MMARVALID) != 0 ?
+                          (void *)(uintptr_t)getreg32(NVIC_MEMMANAGE_ADDR) :
+                          NULL;
+
+          if (arm_fault_dispatch_signal(context, SIGSEGV, SEGV_ACCERR,
+                                        si_addr, mmfsr))
+            {
+              return OK;
+            }
+        }
+    }
+#endif
 
   /* Dump some memory management fault info */
 

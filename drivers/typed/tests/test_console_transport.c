@@ -32,6 +32,7 @@
 #include <nuttx/typed/types.h>
 #include <nuttx/typed/uart.h>
 #include <nuttx/typed/usb_dev.h>
+#include <nuttx/typed/usb_serial.h>
 #include <nuttx/typed/usb_spec.h>
 
 #include <drivers/typed/core/internal.h>
@@ -1112,6 +1113,7 @@ typedef struct console_mock_udc
   HANDLE             tx_ev;
   HANDLE             tx_thread;
   bool               tx_stop;
+  bool               stall_tx_in;
   udc_tx_item        q[16];
   uint32_t           q_head;
   uint32_t           q_tail;
@@ -1265,6 +1267,11 @@ static os_result udc_ep_tx_irq(os_usb_udc_backend *hw,
     }
 
   flags = spin_lock_irqsave(&u->lock);
+  if (n == 2u && u->stall_tx_in)
+    {
+      spin_unlock_irqrestore(&u->lock, flags);
+      return OS_RESULT_OK;
+    }
   if (n == 2u && len > 0u && buf != NULL)
     {
       uint32_t space = (uint32_t)sizeof(u->in_capture) - u->in_capture_len;
@@ -1586,6 +1593,337 @@ static int test_console_over_real_usb_serial_ops(void)
   TEST_CHECK(memcmp(rx_out, "ping\n", 5u) == 0);
 
   os_console_host_reset();
+  {
+    irqstate_t flags = spin_lock_irqsave(&g_udc.lock);
+    g_udc.tx_stop = true;
+    spin_unlock_irqrestore(&g_udc.lock, flags);
+    SetEvent(g_udc.tx_ev);
+  }
+  TEST_CHECK(WaitForSingleObject(g_udc.tx_thread, 2000) == WAIT_OBJECT_0);
+  CloseHandle(g_udc.tx_thread);
+  CloseHandle(g_udc.tx_ev);
+  return 0;
+}
+
+static int test_usb_console_offline_and_nodtr_silent_drop(void)
+{
+  static const os_driver_entry drvs[] =
+  {
+    { .compatible = "test,usb-udc",      .driver = &g_console_udc_drv,     .family = OS_FAMILY_USB_DEV },
+    { .compatible = "typed,usb-cdc-acm", .driver = &g_console_usb_ser_drv, .family = OS_FAMILY_USB_SERIAL }
+  };
+  static const os_family_entry fams[] =
+  {
+    {
+      .name = "usb_dev",
+      .family = OS_FAMILY_USB_DEV,
+      .family_config_size = 0u,
+      .family_config_align = 1u,
+      .family_fields = NULL,
+      .family_field_count = 0u,
+      .flags = 0u,
+      .dev_stride = (uint32_t)sizeof(os_usb_dev_instance),
+      .dev_align = (uint32_t)_Alignof(os_usb_dev_instance),
+      .reset = os_usb_dev_family_reset,
+      .console_ops = NULL
+    },
+    {
+      .name = "usb_serial",
+      .family = OS_FAMILY_USB_SERIAL,
+      .family_config_size = 0u,
+      .family_config_align = 1u,
+      .family_fields = NULL,
+      .family_field_count = 0u,
+      .flags = OS_FAMILY_FLAG_CONSOLE_CAPABLE,
+      .dev_stride = (uint32_t)sizeof(os_usb_serial_instance),
+      .dev_align = (uint32_t)_Alignof(os_usb_serial_instance),
+      .reset = os_usb_serial_family_reset,
+      .console_ops = &g_os_usb_serial_console_ops
+    }
+  };
+  static const uint8_t k_set_addr_1[8] =
+  {
+    0x00u, 0x05u, 0x01u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u
+  };
+  static const uint8_t k_set_cfg_1[8] =
+  {
+    0x00u, 0x09u, 0x01u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u
+  };
+  static const uint8_t k_set_dtr_1[8] =
+  {
+    0x21u, 0x22u, 0x01u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u
+  };
+  static const uint8_t k_set_dtr_0[8] =
+  {
+    0x21u, 0x22u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u
+  };
+  os_platform_boot_desc bd;
+  const struct file_operations *fops;
+  struct file f;
+  struct termios tc;
+  uint32_t dtb_len;
+  uint32_t wait_ms;
+  uint64_t t0_ms;
+  bool armed = false;
+  os_result res;
+  ssize_t n;
+
+  os_console_host_reset();
+  reset_console_shims();
+  os_platform_reset();
+  os_usb_serial_family_reset();
+  os_usb_dev_family_reset();
+
+  memset(&g_udc, 0, sizeof(g_udc));
+  spin_lock_init(&g_udc.lock);
+  g_udc.tx_ev = CreateEventA(NULL, FALSE, FALSE, NULL);
+  TEST_CHECK(g_udc.tx_ev != NULL);
+  g_udc.tx_thread = CreateThread(NULL, 0, udc_tx_worker, &g_udc, 0, NULL);
+  TEST_CHECK(g_udc.tx_thread != NULL);
+
+  memset(&g_usb_dev_fcfg, 0, sizeof(g_usb_dev_fcfg));
+  g_usb_dev_fcfg.device_desc.data = k_usb_dev_desc;
+  g_usb_dev_fcfg.device_desc.len = sizeof(k_usb_dev_desc);
+  g_usb_dev_fcfg.fs_config_desc.data = k_usb_fs_cfg_desc;
+  g_usb_dev_fcfg.fs_config_desc.len = sizeof(k_usb_fs_cfg_desc);
+  g_usb_dev_fcfg.string_table.data = k_usb_str_table;
+  g_usb_dev_fcfg.string_table.len = sizeof(k_usb_str_table);
+  g_usb_dev_fcfg.ep0_buf = g_usb_ep0_buf;
+  g_usb_dev_fcfg.ep0_buf_bytes = sizeof(g_usb_ep0_buf);
+  g_usb_dev_fcfg.setup_dma_buf = g_usb_setup_buf;
+  g_usb_dev_fcfg.setup_dma_buf_bytes = sizeof(g_usb_setup_buf);
+  g_usb_dev_fcfg.dma.tx_mode = OS_TRANSPORT_IRQ;
+  g_usb_dev_fcfg.dma.rx_mode = OS_TRANSPORT_IRQ;
+  g_usb_dev_fcfg.max_endpoints = 6u;
+  g_usb_dev_fcfg.hs_capable = false;
+
+  memset(&g_usb_ser_fcfg, 0, sizeof(g_usb_ser_fcfg));
+  g_usb_ser_fcfg.rx_ring_buf = g_usb_ser_rx_ring;
+  g_usb_ser_fcfg.rx_ring_bytes = sizeof(g_usb_ser_rx_ring);
+  g_usb_ser_fcfg.rx_pkt_buf = g_usb_ser_rx_pkt;
+  g_usb_ser_fcfg.rx_pkt_bytes = sizeof(g_usb_ser_rx_pkt);
+  g_usb_ser_fcfg.tx_buf = g_usb_ser_tx_buf;
+  g_usb_ser_fcfg.tx_buf_bytes = sizeof(g_usb_ser_tx_buf);
+  g_usb_ser_fcfg.fs_mps = 64u;
+  g_usb_ser_fcfg.hs_mps = 64u;
+  g_usb_ser_fcfg.first_interface = 0u;
+  g_usb_ser_fcfg.interface_count = 2u;
+  g_usb_ser_fcfg.ep_int_in = 1u;
+  g_usb_ser_fcfg.ep_bulk_in = 2u;
+  g_usb_ser_fcfg.ep_bulk_out = 2u;
+  g_usb_ser_fcfg.require_dtr = true;
+
+  fb_begin_root(&g_fb, "test-usb-console-silent-drop");
+  fb_begin(&g_fb, "chosen");
+    fb_prop_str(&g_fb, "console", "cdc0");
+  fb_end(&g_fb);
+  fb_begin(&g_fb, "aliases");
+  fb_end(&g_fb);
+  fb_begin(&g_fb, "providers");
+    fb_prop_u32(&g_fb, "count", 0u);
+  fb_end(&g_fb);
+  fb_begin(&g_fb, "devices");
+    fb_prop_u32(&g_fb, "count", 2u);
+    fb_begin(&g_fb, "usb0");
+      fb_prop_u32(&g_fb, "phandle", 1u);
+      fb_prop_str(&g_fb, "compatible", "test,usb-udc");
+      fb_prop_str(&g_fb, "family", "usb_dev");
+      fb_prop_u32(&g_fb, "init-level", 30u);
+      fb_begin(&g_fb, "hw-config");
+      fb_end(&g_fb);
+      fb_begin(&g_fb, "resources");
+        fb_prop_u32(&g_fb, "count", 0u);
+      fb_end(&g_fb);
+    fb_end(&g_fb);
+    fb_begin(&g_fb, "cdc0");
+      fb_prop_u32(&g_fb, "phandle", 2u);
+      fb_prop_u32(&g_fb, "parent", 1u);
+      fb_prop_str(&g_fb, "compatible", "typed,usb-cdc-acm");
+      fb_prop_str(&g_fb, "family", "usb_serial");
+      fb_prop_u32(&g_fb, "init-level", 40u);
+      fb_begin(&g_fb, "hw-config");
+      fb_end(&g_fb);
+      fb_begin(&g_fb, "resources");
+        fb_prop_u32(&g_fb, "count", 0u);
+      fb_end(&g_fb);
+    fb_end(&g_fb);
+  fb_end(&g_fb);
+  fb_end(&g_fb);
+  dtb_len = fb_finish(&g_fb, g_fdt_blob, (uint32_t)sizeof(g_fdt_blob));
+  TEST_CHECK(dtb_len > 0u);
+
+  memset(&bd, 0, sizeof(bd));
+  bd.drivers = drvs;
+  bd.driver_count = 2u;
+  bd.families = fams;
+  bd.family_count = 2u;
+
+  res = os_platform_boot(g_fdt_blob, dtb_len, &bd);
+  TEST_CHECK(res.code == OS_OK);
+  res = os_console_late_initialize();
+  TEST_CHECK(res.code == OS_OK);
+
+  fops = os_console_host_fops();
+  memset(&f, 0, sizeof(f));
+  memset(&tc, 0, sizeof(tc));
+  TEST_CHECK(fops->ioctl(&f, TCGETS, (unsigned long)(uintptr_t)&tc) == 0);
+
+  /* 1. Unconfigured (!configured): 0 ms silent drop & TCSETSW drain == 0 */
+  t0_ms = (uint64_t)GetTickCount64();
+  n = fops->write(&f, "off\n", 4u);
+  TEST_CHECK(n == 4);
+  TEST_CHECK(((uint64_t)GetTickCount64() - t0_ms) < 200u);
+  TEST_CHECK(fops->ioctl(&f, TCSETSW, (unsigned long)(uintptr_t)&tc) == 0);
+  {
+    irqstate_t flags = spin_lock_irqsave(&g_udc.lock);
+    uint32_t cap_len = g_udc.in_capture_len;
+    spin_unlock_irqrestore(&g_udc.lock, flags);
+    TEST_CHECK(cap_len == 0u);
+  }
+
+  /* Enumerate USB -> SET_CONFIGURATION(1), keep DTR = 0 */
+  {
+    os_usb_dev udev = OS_USB_DEV_INVALID;
+    TEST_CHECK(os_usb_dev_open_path("/dev/typed/usb0", &udev).code == OS_OK);
+    TEST_CHECK(os_usb_dev_connect(udev).code == OS_OK);
+    TEST_CHECK(os_usb_dev_close(udev, OS_DEADLINE_MS(500u)).code == OS_OK);
+  }
+  os_usb_udc_on_reset(g_udc.port, OS_USB_SPEED_FULL);
+  g_udc.ep0_in_armed = false;
+  os_usb_udc_on_setup(g_udc.port, k_set_addr_1);
+  TEST_CHECK(g_udc.ep0_in_armed && g_udc.ep0_in_len == 0u);
+  os_usb_udc_on_ep_in_done(g_udc.port, os_usb_ep_addr_in(0u), 0u);
+
+  g_udc.ep0_in_armed = false;
+  os_usb_udc_on_setup(g_udc.port, k_set_cfg_1);
+  TEST_CHECK(g_udc.ep0_in_armed && g_udc.ep0_in_len == 0u);
+  os_usb_udc_on_ep_in_done(g_udc.port, os_usb_ep_addr_in(0u), 0u);
+
+  for (wait_ms = 0u; wait_ms < 200u; wait_ms++)
+    {
+      irqstate_t flags = spin_lock_irqsave(&g_udc.lock);
+      armed = g_udc.out_armed;
+      spin_unlock_irqrestore(&g_udc.lock, flags);
+      if (armed)
+        {
+          break;
+        }
+      Sleep(1);
+    }
+  TEST_CHECK(armed);
+
+  /* 2. Configured + require_dtr=true + DTR=0: 0 ms silent drop & TCSETSW == 0 */
+  t0_ms = (uint64_t)GetTickCount64();
+  n = fops->write(&f, "nodtr\n", 6u);
+  TEST_CHECK(n == 6);
+  TEST_CHECK(((uint64_t)GetTickCount64() - t0_ms) < 200u);
+  TEST_CHECK(fops->ioctl(&f, TCSETSW, (unsigned long)(uintptr_t)&tc) == 0);
+  {
+    irqstate_t flags = spin_lock_irqsave(&g_udc.lock);
+    uint32_t cap_len = g_udc.in_capture_len;
+    spin_unlock_irqrestore(&g_udc.lock, flags);
+    TEST_CHECK(cap_len == 0u);
+  }
+
+  /* 3. SET_CONTROL_LINE_STATE(DTR = 1) -> delivers "hi\r\n" to host */
+  g_udc.ep0_in_armed = false;
+  os_usb_udc_on_setup(g_udc.port, k_set_dtr_1);
+  TEST_CHECK(g_udc.ep0_in_armed && g_udc.ep0_in_len == 0u);
+  os_usb_udc_on_ep_in_done(g_udc.port, os_usb_ep_addr_in(0u), 0u);
+
+  n = fops->write(&f, "hi\n", 3u);
+  TEST_CHECK(n == 3);
+  TEST_CHECK(fops->ioctl(&f, TCSETSW, (unsigned long)(uintptr_t)&tc) == 0);
+  {
+    irqstate_t flags = spin_lock_irqsave(&g_udc.lock);
+    bool match = (g_udc.in_capture_len == 4u &&
+                  memcmp(g_udc.in_capture, "hi\r\n", 4u) == 0);
+    g_udc.in_capture_len = 0u;
+    spin_unlock_irqrestore(&g_udc.lock, flags);
+    TEST_CHECK(match);
+  }
+
+  /* 4. DTR = 1 + host stops polling Bulk IN (timeout) -> silent drop, no error */
+  {
+    irqstate_t flags = spin_lock_irqsave(&g_udc.lock);
+    g_udc.stall_tx_in = true;
+    spin_unlock_irqrestore(&g_udc.lock, flags);
+  }
+  n = fops->write(&f, "stalled\n", 8u);
+  TEST_CHECK(n == 8);
+  TEST_CHECK(fops->ioctl(&f, TCSETSW, (unsigned long)(uintptr_t)&tc) == 0);
+  {
+    irqstate_t flags = spin_lock_irqsave(&g_udc.lock);
+    uint32_t cap_len = g_udc.in_capture_len;
+    g_udc.stall_tx_in = false;
+    g_udc.in_capture_len = 0u;
+    spin_unlock_irqrestore(&g_udc.lock, flags);
+    TEST_CHECK(cap_len == 0u);
+  }
+
+  /* 5. SET_CONTROL_LINE_STATE(DTR = 0) -> resumes immediate 0 ms silent drop */
+  g_udc.ep0_in_armed = false;
+  os_usb_udc_on_setup(g_udc.port, k_set_dtr_0);
+  TEST_CHECK(g_udc.ep0_in_armed && g_udc.ep0_in_len == 0u);
+  os_usb_udc_on_ep_in_done(g_udc.port, os_usb_ep_addr_in(0u), 0u);
+
+  t0_ms = (uint64_t)GetTickCount64();
+  n = fops->write(&f, "bye\n", 4u);
+  TEST_CHECK(n == 4);
+  TEST_CHECK(((uint64_t)GetTickCount64() - t0_ms) < 200u);
+  {
+    irqstate_t flags = spin_lock_irqsave(&g_udc.lock);
+    uint32_t cap_len = g_udc.in_capture_len;
+    spin_unlock_irqrestore(&g_udc.lock, flags);
+    TEST_CHECK(cap_len == 0u);
+  }
+
+  /* 6. Orthogonal contrast: direct os_usb_serial_write() (igdbxrpc path)
+   *    retains strict OS_UNAVAILABLE (DTR=0), OS_TIMEOUT (stalled Bulk IN),
+   *    and OS_DISCONNECTED (!configured).
+   */
+  os_console_host_reset();
+  {
+    os_usb_serial ser = OS_USB_SERIAL_INVALID;
+    uint32_t written = 99u;
+
+    TEST_CHECK(os_usb_serial_open_path("/dev/typed/cdc0", &ser).code == OS_OK);
+
+    res = os_usb_serial_write(ser, (const uint8_t *)"dbg", 3u,
+                              OS_DEADLINE_MS(200u), &written);
+    TEST_CHECK(res.code == OS_UNAVAILABLE);
+    TEST_CHECK(written == 0u);
+
+    g_udc.ep0_in_armed = false;
+    os_usb_udc_on_setup(g_udc.port, k_set_dtr_1);
+    TEST_CHECK(g_udc.ep0_in_armed && g_udc.ep0_in_len == 0u);
+    os_usb_udc_on_ep_in_done(g_udc.port, os_usb_ep_addr_in(0u), 0u);
+    {
+      irqstate_t flags = spin_lock_irqsave(&g_udc.lock);
+      g_udc.stall_tx_in = true;
+      spin_unlock_irqrestore(&g_udc.lock, flags);
+    }
+    written = 99u;
+    res = os_usb_serial_write(ser, (const uint8_t *)"dbg", 3u,
+                              OS_DEADLINE_MS(50u), &written);
+    TEST_CHECK(res.code == OS_TIMEOUT);
+    TEST_CHECK(written == 0u);
+    {
+      irqstate_t flags = spin_lock_irqsave(&g_udc.lock);
+      g_udc.stall_tx_in = false;
+      spin_unlock_irqrestore(&g_udc.lock, flags);
+    }
+
+    os_usb_udc_on_reset(g_udc.port, OS_USB_SPEED_FULL);
+    written = 99u;
+    res = os_usb_serial_write(ser, (const uint8_t *)"dbg", 3u,
+                              OS_DEADLINE_MS(200u), &written);
+    TEST_CHECK(res.code == OS_DISCONNECTED);
+    TEST_CHECK(written == 0u);
+
+    TEST_CHECK(os_usb_serial_close(ser, OS_DEADLINE_MS(500u)).code == OS_OK);
+  }
+
   {
     irqstate_t flags = spin_lock_irqsave(&g_udc.lock);
     g_udc.tx_stop = true;
@@ -3666,6 +4004,10 @@ int main(void)
     {
       return 1;
     }
+  if (test_usb_console_offline_and_nodtr_silent_drop() != 0)
+    {
+      return 1;
+    }
   if (test_dtb_decode_console_capability_gate() != 0)
     {
       return 1;
@@ -3707,6 +4049,6 @@ int main(void)
       return 1;
     }
 
-  printf("test_console_transport: ALL 14 TESTS PASSED\n");
+  printf("test_console_transport: ALL 15 TESTS PASSED\n");
   return 0;
 }

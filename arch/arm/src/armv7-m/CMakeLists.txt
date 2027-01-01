@@ -46,7 +46,7 @@ if(CONFIG_ARMV7M_COMMON_STARTUP)
 endif()
 
 if(CONFIG_ENABLE_ALL_SIGNALS)
-  list(APPEND SRCS arm_schedulesigaction.c arm_sigdeliver.c)
+  list(APPEND SRCS arm_fault_signal.c arm_schedulesigaction.c arm_sigdeliver.c)
 endif()
 
 if(NOT CONFIG_ARCH_HAVE_CUSTOM_VECTORS)

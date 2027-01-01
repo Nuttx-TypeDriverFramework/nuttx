@@ -30,6 +30,9 @@
 #include <string.h>
 #include <assert.h>
 #include <nuttx/debug.h>
+#ifdef CONFIG_ENABLE_ALL_SIGNALS
+#  include <signal.h>
+#endif
 
 #include <arch/irq.h>
 
@@ -62,6 +65,27 @@
 int arm_busfault(int irq, void *context, void *arg)
 {
   uint32_t cfsr = getreg32(NVIC_CFAULTS);
+
+#ifdef CONFIG_ENABLE_ALL_SIGNALS
+  {
+    uint32_t bfsr = cfsr & NVIC_CFAULTS_BUSFAULTSR_MASK;
+
+    if ((bfsr & (NVIC_CFAULTS_PRECISERR | NVIC_CFAULTS_IBUSERR)) != 0 &&
+        (bfsr & (NVIC_CFAULTS_IMPRECISERR | NVIC_CFAULTS_STKERR |
+                 NVIC_CFAULTS_UNSTKERR | NVIC_CFAULTS_LSPERR)) == 0)
+      {
+        void *si_addr = (bfsr & NVIC_CFAULTS_BFARVALID) != 0 ?
+                        (void *)(uintptr_t)getreg32(NVIC_BFAULT_ADDR) :
+                        NULL;
+
+        if (arm_fault_dispatch_signal(context, SIGBUS, BUS_ADRERR,
+                                      si_addr, bfsr))
+          {
+            return OK;
+          }
+      }
+  }
+#endif
 
   bfalert("PANIC!!! Bus Fault:\n");
   bfalert("\tIRQ: %d regs: %p\n", irq, context);

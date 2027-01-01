@@ -37,6 +37,7 @@
 #include <arch/board/board.h>
 
 #include "sched/sched.h"
+#include "psr.h"
 #include "arm_internal.h"
 
 /****************************************************************************
@@ -57,6 +58,8 @@ void arm_sigdeliver(void)
 {
   struct tcb_s *rtcb = this_task();
   uint32_t *regs = rtcb->xcp.saved_regs;
+  const uint32_t orig_pc = regs[REG_PC];
+  uint32_t *saved_regs;
 
 #ifdef CONFIG_SMP
   /* In the SMP case, we must terminate the critical section while the signal
@@ -152,6 +155,16 @@ retry:
 
   rtcb->sigdeliver = NULL;  /* Allows next handler to be scheduled */
 
+  saved_regs = rtcb->xcp.saved_regs;
+  if (saved_regs[REG_PC] != orig_pc)
+    {
+      saved_regs[REG_XPSR] &=
+        ~(ARMV7M_XPSR_ICIIT1_MASK | ARMV7M_XPSR_ICIIT2_MASK);
+    }
+
+  rtcb->xcp.regs = saved_regs;
+  rtcb->xcp.saved_regs = NULL;
+
   /* Then restore the correct state for this thread of
    * execution.
    */
@@ -163,7 +176,6 @@ retry:
   leave_critical_section(up_irq_save());
 #endif
 
-  rtcb->xcp.regs = rtcb->xcp.saved_regs;
   arm_fullcontextrestore();
   UNUSED(regs);
 }

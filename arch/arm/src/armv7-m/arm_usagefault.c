@@ -30,6 +30,9 @@
 #include <string.h>
 #include <assert.h>
 #include <nuttx/debug.h>
+#ifdef CONFIG_ENABLE_ALL_SIGNALS
+#  include <signal.h>
+#endif
 
 #include <arch/irq.h>
 
@@ -62,6 +65,47 @@
 int arm_usagefault(int irq, void *context, void *arg)
 {
   uint32_t cfsr = getreg32(NVIC_CFAULTS);
+
+#ifdef CONFIG_ENABLE_ALL_SIGNALS
+  {
+    uint32_t ufsr = cfsr & NVIC_CFAULTS_USGFAULTSR_MASK;
+
+    if ((ufsr & (NVIC_CFAULTS_INVPC | NVIC_CFAULTS_STKOF)) == 0)
+      {
+        int signo = 0;
+        int si_code = 0;
+
+        if ((ufsr & NVIC_CFAULTS_DIVBYZERO) != 0)
+          {
+            signo = SIGFPE;
+            si_code = FPE_INTDIV;
+          }
+        else if ((ufsr & (NVIC_CFAULTS_UNDEFINSTR | NVIC_CFAULTS_INVSTATE |
+                          NVIC_CFAULTS_NOCP)) != 0)
+          {
+            signo = SIGILL;
+            si_code = ILL_ILLOPC;
+          }
+        else if ((ufsr & NVIC_CFAULTS_UNALIGNED) != 0)
+          {
+            signo = SIGBUS;
+            si_code = BUS_ADRALN;
+          }
+
+        if (signo != 0 && context != NULL)
+          {
+            uint32_t *regs = (uint32_t *)context;
+            void *si_addr = (void *)(uintptr_t)regs[REG_PC];
+
+            if (arm_fault_dispatch_signal(context, signo, si_code,
+                                          si_addr, ufsr))
+              {
+                return OK;
+              }
+          }
+      }
+  }
+#endif
 
   /* Dump some usage fault info */
 

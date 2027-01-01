@@ -102,15 +102,18 @@ void up_irqinitialize(void)
 #endif
   irq_attach(NVIC_IRQ_SVCALL, arm_svcall, NULL);
   irq_attach(NVIC_IRQ_HARDFAULT, arm_hardfault, NULL);
-#ifdef CONFIG_ARM_MPU
+#if defined(CONFIG_ARM_MPU) || defined(CONFIG_ENABLE_ALL_SIGNALS)
   irq_attach(NVIC_IRQ_MEMFAULT, arm_memfault, NULL);
   up_enable_irq(NVIC_IRQ_MEMFAULT);
 #endif
-#ifdef CONFIG_DEBUG_FEATURES
+#if defined(CONFIG_DEBUG_FEATURES) || defined(CONFIG_ENABLE_ALL_SIGNALS)
   irq_attach(NVIC_IRQ_BUSFAULT, arm_busfault, NULL);
   up_enable_irq(NVIC_IRQ_BUSFAULT);
   irq_attach(NVIC_IRQ_USAGEFAULT, arm_usagefault, NULL);
   up_enable_irq(NVIC_IRQ_USAGEFAULT);
+#endif
+#ifdef CONFIG_ENABLE_ALL_SIGNALS
+  modifyreg32(NVIC_CFGCON, 0, NVIC_CFGCON_DIV0TRP);
 #endif
 #ifdef CONFIG_ARCH_HAVE_DEBUG
   irq_attach(NVIC_IRQ_DBGMONITOR, arm_dbgmonitor, NULL);

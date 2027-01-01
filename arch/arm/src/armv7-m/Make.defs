@@ -37,7 +37,7 @@ CMN_CSRCS += arm_start.c arm_nvic.c
 endif
 
 ifeq ($(CONFIG_ENABLE_ALL_SIGNALS),y)
-CMN_CSRCS += arm_schedulesigaction.c arm_sigdeliver.c
+CMN_CSRCS += arm_fault_signal.c arm_schedulesigaction.c arm_sigdeliver.c
 endif
 
 ifneq ($(CONFIG_ARCH_HAVE_CUSTOM_VECTORS),y)

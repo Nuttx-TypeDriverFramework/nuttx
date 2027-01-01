@@ -334,6 +334,24 @@ int  arm_memfault(int irq, void *context, void *arg);
 int  arm_busfault(int irq, void *context, void *arg);
 int  arm_usagefault(int irq, void *context, void *arg);
 int  arm_securefault(int irq, void *context, void *arg);
+#    ifdef CONFIG_ARCH_ARMV7M
+#      ifdef CONFIG_ENABLE_ALL_SIGNALS
+bool arm_fault_dispatch_signal(void *context, int signo, int si_code,
+                               void *si_addr, uint32_t cfsr_clear_mask);
+#      else
+static inline bool arm_fault_dispatch_signal(void *context, int signo,
+                                             int si_code, void *si_addr,
+                                             uint32_t cfsr_clear_mask)
+{
+  (void)context;
+  (void)signo;
+  (void)si_code;
+  (void)si_addr;
+  (void)cfsr_clear_mask;
+  return false;
+}
+#      endif
+#    endif
 
 #  endif /* CONFIG_ARCH_CORTEXM3,4,7 */
 

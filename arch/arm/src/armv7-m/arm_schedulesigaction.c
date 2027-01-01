@@ -91,7 +91,11 @@ void up_schedule_sigaction(struct tcb_s *tcb)
    * being delivered to the currently executing task.
    */
 
-  if (tcb == rtcb && ipsr != NVIC_IRQ_PENDSV)
+  if (tcb == rtcb &&
+      ipsr != NVIC_IRQ_PENDSV &&
+      ipsr != NVIC_IRQ_MEMFAULT &&
+      ipsr != NVIC_IRQ_BUSFAULT &&
+      ipsr != NVIC_IRQ_USAGEFAULT)
     {
       /* Context switch should be done in pendsv, for exception directly
        * last regs is not saved tcb->xcp.regs.
@@ -99,7 +103,7 @@ void up_schedule_sigaction(struct tcb_s *tcb)
 
       up_trigger_irq(NVIC_IRQ_PENDSV, 0);
     }
-  else /* ipsr == NVIC_IRQ_PENDSV || tcb != rtcb */
+  else /* ipsr in {PENDSV, MEMFAULT, BUSFAULT, USAGEFAULT} || tcb != rtcb */
     {
       /* Save the return PC, CPSR and either the BASEPRI or PRIMASK
        * registers (and perhaps also the LR).  These will be restored

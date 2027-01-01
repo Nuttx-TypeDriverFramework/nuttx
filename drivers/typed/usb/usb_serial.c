@@ -1689,6 +1689,15 @@ static os_result usb_serial_console_write(os_console_transport_ctx *ctx,
 
   res = os_usb_serial_write((os_usb_serial){ handle }, buf, len,
                             deadline, out_sent);
+  if (res.code == OS_DISCONNECTED || res.code == OS_UNAVAILABLE ||
+      res.code == OS_TIMEOUT)
+    {
+      if (out_sent != NULL)
+        {
+          *out_sent = len;
+        }
+      res = OS_RESULT_OK;
+    }
   os_console_ctx_leave_op(&u->base);
   return res;
 }
@@ -1753,6 +1762,11 @@ static os_result usb_serial_console_drain(os_console_transport_ctx *ctx,
     }
 
   res = os_usb_serial_drain((os_usb_serial){ handle }, deadline);
+  if (res.code == OS_DISCONNECTED || res.code == OS_UNAVAILABLE ||
+      res.code == OS_TIMEOUT)
+    {
+      res = OS_RESULT_OK;
+    }
   os_console_ctx_leave_op(&u->base);
   return res;
 }
